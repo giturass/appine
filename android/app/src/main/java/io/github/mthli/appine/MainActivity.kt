@@ -1,6 +1,7 @@
 package io.github.mthli.appine
 
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
