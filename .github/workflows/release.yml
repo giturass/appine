@@ -185,7 +185,7 @@ jobs:
 
       - name: Build release and compile Android tests
         working-directory: appine/android
-        run: ./gradlew --no-daemon --no-configuration-cache assembleRelease lintRelease testReleaseUnitTest compileDebugAndroidTestKotlin --console=plain
+        run: ./gradlew --no-daemon --no-configuration-cache assembleRelease lintRelease testDebugUnitTest compileDebugAndroidTestKotlin --console=plain
 
       - name: Restore Appine release signing key
         env:

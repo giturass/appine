@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-21 (full refresh: 16 claims independently verified — 13 confirmed, 2 partial patched, 1 refuted patched)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored exact-SHA signed releases gated on shared-storage and Android checks)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: kept signed-release storage gating and selected the available Android debug unit-test task)
 
 ## Responsibilities
 
@@ -81,7 +81,7 @@ Outside the module: host CLI (`appine-run`), cargo integration tests, and guest 
 `release.yml` checks out the same exact source SHA for an `ubuntu-24.04-arm` shared-storage
 job (30-minute limit, pinned Rust, fetched rootfs, `APPINE_REQUIRE_ROOTFS=1`, six both-tier
 cases) and an `ubuntu-24.04` release job (60-minute limit) that depends on it. Gradle runs
-`assembleRelease lintRelease testReleaseUnitTest compileDebugAndroidTestKotlin`; PKCS12
+`assembleRelease lintRelease testDebugUnitTest compileDebugAndroidTestKotlin`; PKCS12
 secrets sign the 16 KiB-aligned APK. The source-driven version, storage-last GUI JNI ABI,
 public Android audio/EGL/GLES dependencies, assets and certificate are checked by
 `verify_appine_release.py`. Artifacts contain APK/checksum, `SOURCE_SHA`, mapping and

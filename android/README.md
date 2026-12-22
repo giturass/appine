@@ -146,7 +146,7 @@ Do not use `adb shell settings delete global http_proxy`: deleting the setting l
 The manual `release.yml` workflow first runs the six live shared-storage integration cases on
 ARM64 Linux in both CPU tiers, with the pinned Rust toolchain and required Alpine rootfs. A failed
 case blocks the release job. The workflow then builds and lints the same exact Appine revision,
-runs release JVM unit tests, compiles debug instrumentation sources, aligns the APK for 16 KB
+runs debug JVM unit tests, compiles debug instrumentation sources, aligns the APK for 16 KB
 pages, and signs it with the established Appine PKCS12 key after Gradle finishes.
 Signing passwords stay out of Gradle, and the release build disables its configuration cache.
 The ordinary `android.yml` workflow keeps building debug APKs on matching pushes and pull requests.

@@ -45,7 +45,7 @@ Configures and packages the Android APK, `libappine.so` (`cargo-ndk`, Zig `libgh
 ### Signed fork distribution
 
 `harness`'s manual release workflow builds the requested source SHA, gates signing on six
-shared-storage tests covering both tiers, and runs release lint, unit tests and instrumentation
+shared-storage tests covering both tiers, and runs release lint, debug unit tests and instrumentation
 source compilation. It aligns to 16 KiB and signs with the configured PKCS12 release key.
 APK names and verifier version expectations follow the source; the production package stays
 fixed. Verification checks
