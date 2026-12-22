@@ -42,9 +42,14 @@
  * switch, and LLVM's fullfp16 is also one feature */
 #define FP16_SET (APPINE_HWCAP_FPHP | APPINE_HWCAP_ASIMDHP)
 
+/* Synthetic generic ARMv8 MIDR_EL1 (Architecture = 0xf CPUID scheme, Implementer = 0x00,
+ * PartNum = 0x000). Passing through the host's MIDR_EL1 causes LLVM/Gallivm (e.g. Mesa llvmpipe)
+ * and -mcpu=native toolchains on ARMv9 cores to infer SVE/SVE2/PAC/BTI defaults that the engine
+ * does not implement (causing SIGILL), and is nondeterministic on heterogeneous big.LITTLE SoCs. */
+#define GUEST_MIDR UINT64_C(0x000f0000)
+
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static uint64_t guest_hwcap, guest_hwcap2;
-static uint64_t host_midr;
 
 static void detect(void)
 {
@@ -77,8 +82,6 @@ static void detect(void)
         guest_hwcap2 &= ~APPINE_HWCAP2_FLAGM2;
     if (!(guest_hwcap & APPINE_HWCAP_DCPOP))
         guest_hwcap2 &= ~APPINE_HWCAP2_DCPODP;
-    if (host & APPINE_HWCAP_CPUID)
-        __asm__ volatile("mrs %0, midr_el1" : "=r"(host_midr));
 #endif
 }
 
@@ -96,8 +99,7 @@ uint64_t appine_guest_hwcap2(void)
 
 uint64_t appine_guest_midr(void)
 {
-    pthread_once(&once, detect);
-    return host_midr;
+    return GUEST_MIDR;
 }
 
 uint64_t appine_fpcr_write_mask(void)
@@ -117,7 +119,7 @@ bool appine_has2(uint64_t hwcap2)
 
 /*
  * The values returned when EL0 reads the ID register space (op0=3, op1=0, CRn=0), consistent
- * with what Linux 6.1 emulates for user mode (`is_emulated` / `emulate_id_reg` in
+ * with what Linux 6.12 emulates for user mode (`is_emulated` / `emulate_id_reg` in
  * `arch/arm64/kernel/cpufeature.c`): CRm=0 allows only MIDR_EL1 (op2=0), MPIDR_EL1 (op2=5, bit 31
  * only) and REVIDR_EL1 (op2=6, reads 0); CRm=1 and all other CRm=0 encodings are rejected
  * (SIGILL); CRm=2..7 expose the fields corresponding to HWCAP and read 0 otherwise. key is bits
@@ -133,7 +135,7 @@ bool appine_id_register(unsigned key, uint64_t *value)
     uint64_t v = 0;
     if (crm == 0) {
         if (op2 == 0)
-            v = host_midr;
+            v = GUEST_MIDR;
         else if (op2 == 5)
             v = UINT64_C(1) << 31; /* MPIDR_EL1 */
         else if (op2 == 6)

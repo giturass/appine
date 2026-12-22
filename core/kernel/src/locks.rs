@@ -255,11 +255,22 @@ impl Locks {
         locks.iter().find(|l| l.conflicts(req)).cloned()
     }
 
-    fn conflict_ref(&self, key: LockKey, req: &Lock) -> Option<&Lock> {
+    /// All live POSIX owners holding a lock on `key` that conflicts with `req`.
+    fn posix_blockers<'a>(
+        &'a self,
+        key: LockKey,
+        req: &'a Lock,
+    ) -> impl Iterator<Item = Weak<RefCell<FdTable>>> + 'a {
         self.by_key
-            .get(&key)?
-            .iter()
-            .find(|l| l.owner.alive() && l.conflicts(req))
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter_map(move |l| match &l.owner {
+                Owner::Posix(owner) if owner.strong_count() > 0 && l.conflicts(req) => {
+                    Some(owner.clone())
+                }
+                _ => None,
+            })
     }
 
     /// Sets (or, with `unlock`, removes) the locks in `req`'s range. The caller has already made
@@ -322,35 +333,28 @@ impl Locks {
         request_wake_locks();
     }
 
-    /// Whether waiting for `req` would deadlock: follow "whose lock blocks the waiting request"
-    /// along the chain; coming back to ourselves is a deadlock (`posix_locks_deadlock`). Checks
-    /// POSIX locks only.
+    /// Whether waiting for `req` would deadlock: follow every conflicting POSIX holder blocking
+    /// the request and each blocked POSIX waiter along the wait graph; coming back to ourselves is
+    /// a deadlock (`posix_locks_deadlock`). Ignores OFD locks and waiters.
     pub fn deadlock(&self, key: LockKey, req: &Lock) -> bool {
-        let Owner::Posix(_) = req.owner else {
+        let Owner::Posix(caller) = &req.owner else {
             return false;
         };
-        let mut stack = Vec::new();
-        let mut visited: Vec<Owner> = Vec::new();
-        if let Some(l) = self.conflict_ref(key, req) {
-            stack.push(l.owner.clone());
-        }
+        let mut stack: Vec<Weak<RefCell<FdTable>>> = self.posix_blockers(key, req).collect();
+        let mut visited: Vec<Weak<RefCell<FdTable>>> = Vec::new();
         while let Some(blocker) = stack.pop() {
-            if blocker.same(&req.owner) {
+            if blocker.ptr_eq(caller) {
                 return true;
             }
-            if visited.iter().any(|v| v.same(&blocker)) {
+            if visited.iter().any(|v| v.ptr_eq(&blocker)) {
                 continue;
             }
-            for w in self
-                .waiters
-                .iter()
-                .filter(|w| w.req.owner.same(&blocker) && w.req.owner.alive())
-            {
-                if let Some(l) = self.conflict_ref(w.key, &w.req) {
-                    stack.push(l.owner.clone());
-                }
+            visited.push(blocker.clone());
+            for w in self.waiters.iter().filter(|w| {
+                matches!(&w.req.owner, Owner::Posix(o) if o.ptr_eq(&blocker) && o.strong_count() > 0)
+            }) {
+                stack.extend(self.posix_blockers(w.key, &w.req));
             }
-            visited.push(blocker);
         }
         false
     }
@@ -365,6 +369,9 @@ impl Locks {
 
     /// These files in fd table `fds` were closed: release this fd table's POSIX locks on them.
     pub fn closed(&mut self, fds: &Rc<RefCell<FdTable>>, files: &[FileRef]) {
+        if self.by_key.is_empty() {
+            return;
+        }
         let owner = Owner::Posix(Rc::downgrade(fds));
         for file in files {
             let Some(key) = LockKey::of(&file.borrow()) else {
@@ -378,6 +385,9 @@ impl Locks {
                 }
                 if locks.is_empty() {
                     self.by_key.remove(&key);
+                    if self.by_key.is_empty() {
+                        break;
+                    }
                 }
             }
         }
@@ -750,6 +760,22 @@ mod tests {
     }
 
     #[test]
+    fn close_skips_remaining_files_when_the_lock_table_is_empty() {
+        let table = Rc::new(RefCell::new(FdTable::new()));
+        let mut locks = Locks::default();
+        let file = OpenFile::new(
+            FileKind::Path(crate::vfs::Node::Store(crate::vfs::ROOT_MOUNT, 7)),
+            0,
+        );
+        let other = OpenFile::new(FileKind::Host(1), 0);
+        let _borrowed = other.borrow_mut();
+        locks.closed(&table, std::slice::from_ref(&other));
+        locks.set(LockKey::Node(7), lock(&owner(&table), 0, 10, true), false);
+        locks.closed(&table, &[file, other.clone()]);
+        assert!(locks.by_key.is_empty());
+    }
+
+    #[test]
     fn waiting_in_a_cycle_is_a_deadlock() {
         let (a, b) = (
             Rc::new(RefCell::new(FdTable::new())),
@@ -772,6 +798,132 @@ mod tests {
             }),
         );
         assert!(l.deadlock(key, &lock(&ob, 0, 10, true)));
+    }
+
+    #[test]
+    fn deadlock_ignores_ofd_locks_and_waiters() {
+        let (a, b) = (
+            Rc::new(RefCell::new(FdTable::new())),
+            Rc::new(RefCell::new(FdTable::new())),
+        );
+        let (oa, ob) = (owner(&a), owner(&b));
+        let ofd_file = null_file(99);
+        let ofd = Owner::Ofd(Rc::downgrade(&ofd_file));
+
+        let (k1, k2, k3) = (LockKey::Node(1), LockKey::Node(2), LockKey::Node(3));
+        let mut l = Locks::default();
+
+        // Direct POSIX <-> OFD wait cycle must not report deadlock.
+        l.set(k1, lock(&oa, 0, 10, true), false);
+        l.set(k2, lock(&ofd, 0, 10, true), false);
+        l.set_waiting(
+            10,
+            Some(Waiter {
+                tid: 10,
+                key: k1,
+                req: lock(&ofd, 0, 10, true),
+            }),
+        );
+        assert!(!l.deadlock(k2, &lock(&oa, 0, 10, true)));
+
+        // Indirect POSIX -> POSIX -> OFD -> POSIX chain must also not report deadlock.
+        l.set(k3, lock(&ob, 0, 10, true), false);
+        l.set_waiting(
+            11,
+            Some(Waiter {
+                tid: 11,
+                key: k2,
+                req: lock(&ob, 0, 10, true),
+            }),
+        );
+        assert!(!l.deadlock(k3, &lock(&oa, 0, 10, true)));
+
+        // OFD requests never trigger deadlock detection.
+        assert!(!l.deadlock(k1, &lock(&ofd, 0, 10, true)));
+    }
+
+    #[test]
+    fn deadlock_detects_cycles_through_second_conflicting_holder() {
+        let (a, b, c, d, x, e) = (
+            Rc::new(RefCell::new(FdTable::new())),
+            Rc::new(RefCell::new(FdTable::new())),
+            Rc::new(RefCell::new(FdTable::new())),
+            Rc::new(RefCell::new(FdTable::new())),
+            Rc::new(RefCell::new(FdTable::new())),
+            Rc::new(RefCell::new(FdTable::new())),
+        );
+        let (oa, ob, oc, od, ox, oe) = (
+            owner(&a),
+            owner(&b),
+            owner(&c),
+            owner(&d),
+            owner(&x),
+            owner(&e),
+        );
+        let (k1, k2, k3) = (LockKey::Node(1), LockKey::Node(2), LockKey::Node(3));
+        let mut l = Locks::default();
+
+        // Case 1: initial request conflicts with two holders on k1; cycle runs through the second
+        // holder (`b`), while the first holder (`a`) is not waiting.
+        l.set(k1, lock(&oa, 0, 10, false), false);
+        l.set(k1, lock(&ob, 10, 20, false), false);
+        l.set(k2, lock(&oc, 0, 10, true), false);
+        l.set_waiting(
+            1,
+            Some(Waiter {
+                tid: 1,
+                key: k2,
+                req: lock(&ob, 0, 10, true),
+            }),
+        );
+        assert!(l.deadlock(k1, &lock(&oc, 0, 20, true)));
+
+        // Case 2: intermediate waiter conflicts with two holders on the same range of k2; cycle
+        // runs through the second holder (`b`).
+        let mut l2 = Locks::default();
+        l2.set(k1, lock(&oa, 0, 10, true), false);
+        l2.set(k2, lock(&ox, 0, 20, false), false);
+        l2.set(k2, lock(&ob, 0, 20, false), false);
+        l2.set(k3, lock(&od, 0, 10, true), false);
+        l2.set_waiting(
+            1,
+            Some(Waiter {
+                tid: 1,
+                key: k2,
+                req: lock(&oa, 0, 20, true),
+            }),
+        );
+        l2.set_waiting(
+            2,
+            Some(Waiter {
+                tid: 2,
+                key: k3,
+                req: lock(&ob, 0, 10, true),
+            }),
+        );
+        assert!(l2.deadlock(k1, &lock(&od, 0, 10, true)));
+
+        // Case 3: an unrelated existing cycle among other waiters terminates without hanging.
+        let mut l3 = Locks::default();
+        l3.set(k1, lock(&oa, 0, 10, true), false);
+        l3.set(k2, lock(&ob, 0, 10, true), false);
+        l3.set_waiting(
+            1,
+            Some(Waiter {
+                tid: 1,
+                key: k2,
+                req: lock(&oa, 0, 10, true),
+            }),
+        );
+        l3.set_waiting(
+            2,
+            Some(Waiter {
+                tid: 2,
+                key: k1,
+                req: lock(&ob, 0, 10, true),
+            }),
+        );
+        assert!(!l3.deadlock(k1, &lock(&oe, 0, 10, true)));
     }
 
     fn temp_vfs(tag: &str) -> (std::path::PathBuf, Vfs) {

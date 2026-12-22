@@ -285,8 +285,8 @@ pub(crate) const RLIMIT_SIGPENDING: u32 = 11;
 pub(crate) const RLIMIT_MSGQUEUE: u32 = 12;
 /// `RLIMIT_NICE`: the lowest nice value reachable without `CAP_SYS_NICE`, recorded as 20 - nice.
 pub(crate) const RLIMIT_NICE: u32 = 13;
-/// `RLIMIT_RTPRIO`.
-const RLIMIT_RTPRIO: u32 = 14;
+/// `RLIMIT_RTPRIO`: the highest real-time priority reachable without `CAP_SYS_NICE`.
+pub(crate) const RLIMIT_RTPRIO: u32 = 14;
 /// The number of resource kinds (`RLIM_NLIMITS`).
 pub(crate) const RLIM_NLIMITS: usize = 16;
 
@@ -348,10 +348,6 @@ pub(crate) struct ThreadGroup {
     /// `leader_exit` so that CPU-clock reads and POSIX timers on the zombie leader's thread clock
     /// stay valid (stopped) until the process is reaped or a non-leader execve replaces it.
     pub leader_serial: Option<u64>,
-    /// Weak reference to the main thread's network namespace captured when it exits, so
-    /// `/proc/<pid>/net/*` keeps resolving to the process's network namespace while other threads
-    /// run or while that namespace lives.
-    pub leader_net: Option<std::rc::Weak<crate::nsproxy::NetNs>>,
     /// The signal sent to the parent on exit (the low 8 bits of clone, usually SIGCHLD), 0 meaning
     /// none.
     pub exit_signal: i32,
@@ -489,7 +485,6 @@ impl ThreadGroup {
             zombie: None,
             leader_exit: None,
             leader_serial: None,
-            leader_net: None,
             exit_signal: Signal::CHLD.number(),
             ctty: None,
             tty_old_pgrp: None,
@@ -687,6 +682,22 @@ impl Rusage {
 
 // ---- execve ----
 
+/// Pinned FUSE program identity kept on [`ExeFile`] so `/proc/<pid>/exe` follows the executed
+/// node across renames, replacements, and unlinks instead of re-resolving by path.
+#[derive(Clone)]
+pub(crate) struct FuseExe {
+    pub mnt: MountId,
+    pub id: crate::vfs::fuse::FuseId,
+    /// Pins the FUSE cache node against eviction while this `ExeFile` lives.
+    pub _pin: Rc<()>,
+    /// Daemon attributes captured at exec time (used if unlinked or after connection teardown).
+    pub stat: Stat,
+    pub blksize: u32,
+    /// Raw `security.capability` bytes seen at exec time, used as fallback when re-execing a
+    /// deleted FUSE program whose daemon refuses `FUSE_GETXATTR` on unlinked nodes.
+    pub caps: Option<Vec<u8>>,
+}
+
 /// The program file a process is executing (Linux's `mm->exe_file`): reading `/proc/<pid>/exe`
 /// gives its path, and following it leads straight to this file without resolving the path
 /// again. After the program file is renamed, deleted or replaced (dpkg upgrades replace running
@@ -703,23 +714,28 @@ pub struct ExeFile {
     /// The last directory passed through and the name: the path of a program executed through exe
     /// is computed from it ([`Pseudo::follow_dentry`]).
     pub dentry: Option<Dentry>,
-    /// The open host file (the object in the store): after the program file is deleted the object
-    /// is deleted too, and reopening or executing relies on it ([`open_exe_file`]).
+    /// The open host file (the object in the store, or the FUSE memfd snapshot): after the program
+    /// file is deleted the object is deleted too, and reopening or executing relies on it
+    /// ([`open_exe_file`]).
     pub host: Option<Arc<File>>,
     /// A program found through an overlay (its `node` is then None, as an overlay file's store
     /// inode must not be reached directly): the mount and the overlay node, kept while recorded,
     /// so the link leads to the node and shows ` (deleted)` once its name is removed.
     pub ovl: Option<(MountId, OvlId, Hold)>,
+    /// A program found on a FUSE mount ([`FuseExe`]).
+    pub(crate) fuse: Option<FuseExe>,
 }
 
 impl ExeFile {
-    /// The just-executed program `file` (inode `ino` in the store). `walked` is the node and the
-    /// last directory entry obtained by walking the path at execution again ([`Vfs::walk`]); when
-    /// that fails (executing a deleted file through an fd), the opened node `opened` is used
-    /// (absent when a script was executed: the program is the interpreter). When a deleted program
-    /// is executed through another process's exe ([`crate::pseudo::PseudoNode::OpenExe`]), the
-    /// mount and inode are taken over from that process's `from`. `ovl` is the overlay node the
-    /// program was found as ([`ExeFile::ovl`]).
+    /// The just-executed program `file` (inode `ino` in the store, or FUSE key). `walked` is the
+    /// node and the last directory entry obtained by walking the path at execution again
+    /// ([`Vfs::walk`]); when that fails (executing a deleted file through an fd), the opened node
+    /// `opened` is used (absent when a script was executed: the program is the interpreter). When
+    /// a deleted program is executed through another process's exe
+    /// ([`crate::pseudo::PseudoNode::OpenExe`]), the mount and inode are taken over from that
+    /// process's `from`. `ovl` is the overlay node the program was found as ([`ExeFile::ovl`]),
+    /// and `fuse` is the FUSE program record ([`ExeFile::fuse`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         path: Rc<[u8]>,
         walked: Option<(Node, Option<Dentry>)>,
@@ -728,9 +744,13 @@ impl ExeFile {
         ino: Option<Ino>,
         file: &Executable,
         ovl: Option<(MountId, OvlId)>,
+        fuse: Option<FuseExe>,
     ) -> ExeFile {
         let (node, dentry) = match (walked, opened, from) {
             (Some((Node::Store(mnt, i), found)), ..) if Some(i) == ino => (Some((mnt, i)), found),
+            (Some((Node::Fuse(_, id), found)), ..) if Some(crate::vfs::fuse::key(id)) == ino => {
+                (None, found)
+            }
             (Some((Node::Pseudo(..), found)), _, Some(from)) => (from.node, found),
             (_, Some(&Node::Store(mnt, i)), _) if Some(i) == ino => (Some((mnt, i)), None),
             (_, Some(Node::Pseudo(..)), Some(from)) => (from.node, from.dentry.clone()),
@@ -742,6 +762,7 @@ impl ExeFile {
             dentry,
             host: file.host(),
             ovl: ovl.map(|(mnt, o)| (mnt, o, Hold::new(o))),
+            fuse,
         }
     }
 
@@ -757,11 +778,12 @@ impl ExeFile {
         }
     }
 
-    /// The mount the program file was executed through (store or overlay), when known.
+    /// The mount the program file was executed through (store, overlay or FUSE), when known.
     pub(crate) fn mnt(&self) -> Option<MountId> {
         self.node
             .map(|(mnt, _)| mnt)
             .or_else(|| self.ovl.as_ref().map(|(mnt, _, _)| *mnt))
+            .or_else(|| self.fuse.as_ref().map(|f| f.mnt))
     }
 }
 
@@ -773,15 +795,69 @@ impl Drop for ExeFile {
     }
 }
 
+/// Checks FUSE execute permission, `MS_NOEXEC` and `mnt_may_suid` for a deleted FUSE program
+/// snapshot (`OpenExe` or `FileKind::FuseSnapshot`).
+fn open_fuse_snapshot(
+    vfs: &Vfs,
+    cred: &Cred,
+    mnt: MountId,
+    id: crate::vfs::fuse::FuseId,
+    snap: &Stat,
+    host: &File,
+) -> Result<(Executable, Stat, bool), Errno> {
+    use crate::vfs::fuse;
+    let node = Node::Fuse(mnt, id);
+    let conn = vfs.fuse().conn_of(id).ok();
+    let mut st = vfs
+        .fuse()
+        .get(id)
+        .map(|n| n.attr.stat())
+        .unwrap_or_else(|| snap.clone());
+    if st.kind() != mode::S_IFREG {
+        return Err(Errno::EACCES);
+    }
+    if let Some(c) = &conn {
+        let c = c.borrow();
+        if !c.allows(cred) {
+            return Err(Errno::EACCES);
+        }
+        if c.opts.default_permissions {
+            cred.permission(&st, MAY_EXEC)?;
+        } else if st.mode & 0o111 == 0 {
+            return Err(Errno::EACCES);
+        }
+    } else if st.mode & 0o111 == 0 {
+        return Err(Errno::EACCES);
+    }
+    let flags = vfs.mount_flags(&node).unwrap_or(0);
+    if flags & crate::vfs::ms::NOEXEC != 0 {
+        return Err(Errno::EACCES);
+    }
+    let nosuid = flags & crate::vfs::ms::NOSUID != 0
+        || conn
+            .as_ref()
+            .is_none_or(|c| !c.borrow().user_ns().is_ancestor_of(&cred.user_ns));
+    st.ino = fuse::key(id);
+    st.nlink = 0;
+    let file = host
+        .try_clone()
+        .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
+    Ok((Executable::open(file)?.ephemeral(), st, nosuid))
+}
+
 /// A deleted program file ([`crate::pseudo::PseudoNode::OpenExe`], obtained by following
 /// `/proc/<pid>/exe`): opened through the recorded host file, with the same checks as
-/// [`open_node`]. A program from an overlay whose name was removed is run the same way, from the
-/// store inode behind its overlay node and with its overlay mount's flags.
+/// [`open_node`]. A program from an overlay or FUSE mount whose name was removed is run the same
+/// way, with its mount's flags.
 pub(crate) fn open_exe_file(
     vfs: &Vfs,
     cred: &Cred,
     exe: &ExeFile,
 ) -> Result<(Executable, Stat, bool), Errno> {
+    if let Some(f) = &exe.fuse {
+        let host = exe.host.as_deref().ok_or(Errno::ENOENT)?;
+        return open_fuse_snapshot(vfs, cred, f.mnt, f.id, &f.stat, host);
+    }
     let (node, ino, host) = exe.backing(vfs)?;
     let st = vfs.store().stat_open(ino, host)?;
     if st.kind() != mode::S_IFREG {
@@ -793,10 +869,7 @@ pub(crate) fn open_exe_file(
         return Err(Errno::EACCES);
     }
     let nosuid = flags & crate::vfs::ms::NOSUID != 0;
-    let file = host
-        .try_clone()
-        .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    Ok((reopen_store_executable(vfs, ino, host)?, st, nosuid))
 }
 
 /// Executing through an open file (fexecve, execveat's `AT_EMPTY_PATH`, `/proc/<pid>/fd/<n>`):
@@ -809,6 +882,9 @@ pub(crate) fn open_open_file(
     cred: &Cred,
     f: &crate::fd::OpenFile,
 ) -> Result<(Executable, Stat, bool), Errno> {
+    if let crate::fd::FileKind::FuseSnapshot(s) = &f.kind {
+        return open_fuse_snapshot(vfs, cred, f.mnt, s.id, &s.stat, &s.file);
+    }
     let Some((ino, file, _)) = f.regular_backing() else {
         return Err(Errno::EACCES);
     };
@@ -826,10 +902,19 @@ pub(crate) fn open_open_file(
         return Err(Errno::EACCES);
     }
     let nosuid = flags & crate::vfs::ms::NOSUID != 0;
-    let file = file
+    Ok((reopen_store_executable(vfs, ino, file)?, st, nosuid))
+}
+
+fn reopen_store_executable(vfs: &Vfs, ino: Ino, host: &File) -> Result<Executable, Errno> {
+    let file = host
         .try_clone()
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    let exe = Executable::open(file)?;
+    Ok(if vfs.store().is_ephemeral(ino) {
+        exe.ephemeral()
+    } else {
+        exe
+    })
 }
 
 /// [`open_executable`], keeping only the file itself.
@@ -892,8 +977,9 @@ pub(crate) fn open_node(
 /// A program in a FUSE filesystem: the checks [`open_node`] makes, with execute permission as
 /// [`Vfs::fuse_permission`] decides, then a copy of the file read in this syscall (a retry reads
 /// it, [`crate::vfs::fuse::Query::Program`]). Its inode number is the node's key, which no store
-/// file has (the checks for programs open for writing and being executed compare them), and set-id
-/// bits and file capabilities never take effect, as on the nosuid mounts fusermount makes.
+/// file has (the checks for programs open for writing and being executed compare them). Set-id
+/// bits and file capabilities follow Linux 6.1's `mnt_may_suid`: allowed unless the mount has
+/// `MS_NOSUID` or the caller is not inside the FUSE connection's user namespace (`s_user_ns`).
 fn open_fuse(
     vfs: &Vfs,
     cred: &Cred,
@@ -907,13 +993,16 @@ fn open_fuse(
         _ => return Err(Errno::EACCES),
     }
     vfs.fuse_permission(cred, id, MAY_EXEC)?;
-    if vfs.mount_flags(node).unwrap_or(0) & crate::vfs::ms::NOEXEC != 0 {
+    let flags = vfs.mount_flags(node).unwrap_or(0);
+    if flags & crate::vfs::ms::NOEXEC != 0 {
         return Err(Errno::EACCES);
     }
+    let conn_ns = vfs.fuse().conn_of(id)?.borrow().user_ns().clone();
+    let nosuid = flags & crate::vfs::ms::NOSUID != 0 || !conn_ns.is_ancestor_of(&cred.user_ns);
     let mut st = fuse::cached_attr(vfs, id)?.stat();
     st.ino = fuse::key(id);
     let file = fuse::program(id).ok_or_else(|| fuse::need(fuse::Query::Program(id)))?;
-    Ok((Executable::open(file)?, st, true))
+    Ok((Executable::open(file)?.ephemeral(), st, nosuid))
 }
 
 /// The last component of a program path, truncated to 15 bytes (`comm`).
@@ -963,6 +1052,7 @@ pub(crate) fn finish_group(
         let g = group.borrow();
         (g.tgid, g.pgid, g.sid)
     };
+    k.console_meta_changed();
     step(k, tgid, 1, "releasing AIO contexts", |k| {
         let contexts = std::mem::take(&mut group.borrow_mut().aio);
         crate::syscall::aio_released(k, contexts);
@@ -1012,6 +1102,7 @@ pub(crate) fn finish_group(
         // those handed to it when other threads exited)
         orphaned = pdeath_signals(k, &group.borrow().children);
         let children = std::mem::take(&mut group.borrow_mut().children);
+        let mut reparented = false;
         for c in children {
             let Some(child) = k.groups.get(&c).cloned() else {
                 continue;
@@ -1021,6 +1112,9 @@ pub(crate) fn finish_group(
             }
             let zombie = {
                 let mut cg = child.borrow_mut();
+                if cg.ppid != reaper && !cg.threads.is_empty() {
+                    reparented = true;
+                }
                 cg.ppid = reaper;
                 cg.parent_thread = reaper_thread;
                 cg.exit_signal = Signal::CHLD.number();
@@ -1049,6 +1143,10 @@ pub(crate) fn finish_group(
                 None if reaper == INIT => k.groups[&INIT].borrow_mut().children.push(c),
                 None => {}
             }
+        }
+        // Invalidate cached Fast::ns_ppid for live reparented children (getppid fast path).
+        if reparented {
+            k.fast_changed();
         }
     });
     // PR_SET_PDEATHSIG: notify the children that lost their parent
@@ -1166,9 +1264,11 @@ fn release_ctty(k: &Kernel, group: &Rc<RefCell<ThreadGroup>>) {
         if t.session != Some(sid) {
             return;
         }
-        t.session = None;
-        t.fg.take()
+        let fg = t.fg;
+        t.set_session_fg(None, None);
+        fg
     };
+    k.console_meta_changed();
     for g in k.groups.values() {
         let mut g = g.borrow_mut();
         if g.sid == sid {

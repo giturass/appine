@@ -40,8 +40,8 @@ android {
         applicationId = "io.github.mthli.appine"
         minSdk = 30
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.1.0"
+        versionCode = 6
+        versionName = "1.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "ALPINE_BRANCH", "\"${alpineBranch.get()}\"")
     }
@@ -68,6 +68,8 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    androidResources.noCompress += "tgz"
 
     packaging {
         // Native libraries are stored uncompressed and page-aligned in the APK and mapped directly

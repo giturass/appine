@@ -7,6 +7,7 @@
 #define APPINE_ENGINE_EMIT_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 
@@ -31,9 +32,24 @@ static inline uint32_t enc_ldr_w(unsigned rt, unsigned rn, size_t off)
     return 0xb9400000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
 }
 
+static inline uint32_t enc_ldrsw_x(unsigned rt, unsigned rn, size_t off)
+{
+    return 0xb9800000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
+}
+
 static inline uint32_t enc_str_w(unsigned rt, unsigned rn, size_t off)
 {
     return 0xb9000000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
+}
+
+static inline uint32_t enc_ldr_h(unsigned rt, unsigned rn, size_t off)
+{
+    return 0x79400000u | (uint32_t)(off / 2) << 10 | rn << 5 | rt;
+}
+
+static inline uint32_t enc_str_h(unsigned rt, unsigned rn, size_t off)
+{
+    return 0x79000000u | (uint32_t)(off / 2) << 10 | rn << 5 | rt;
 }
 
 /* LDRB/LDRH/LDR Wt/LDR Xt, [Xn] (size = log2 of the byte count) */
@@ -94,6 +110,12 @@ static inline uint32_t enc_stlxr(unsigned size, unsigned rs, unsigned rt, unsign
     return 0x0800fc00u | size << 30 | rs << 16 | rn << 5 | rt;
 }
 
+/* CASALB/CASALH/CASAL Rs, Rt, [Xn] (LSE acquire-release compare-and-swap) */
+static inline uint32_t enc_casal(unsigned size, unsigned rs, unsigned rt, unsigned rn)
+{
+    return 0x08e0fc00u | size << 30 | rs << 16 | rn << 5 | rt;
+}
+
 static inline uint32_t enc_clrex(void)
 {
     return 0xd503305fu;
@@ -147,6 +169,17 @@ static inline uint32_t enc_movz(unsigned rd, uint32_t imm16, unsigned hw)
 static inline uint32_t enc_movk(unsigned rd, uint32_t imm16, unsigned hw)
 {
     return 0xf2800000u | hw << 21 | imm16 << 5 | rd;
+}
+
+static inline uint32_t enc_movn(unsigned rd, uint32_t imm16, unsigned hw)
+{
+    return 0x92800000u | hw << 21 | imm16 << 5 | rd;
+}
+
+/* ORR Xd, XZR, #bitmask (64-bit logical immediate, rd < 31; NZCV-free) */
+static inline uint32_t enc_orr_imm_xzr(unsigned rd, unsigned n, unsigned immr, unsigned imms)
+{
+    return 0xb20003e0u | n << 22 | immr << 16 | imms << 10 | rd;
 }
 
 /* AND Xd, Xn, #((1 << bits) - 1) */
@@ -204,6 +237,13 @@ static inline uint32_t enc_ldst_regoff(unsigned size, unsigned opc, unsigned rt,
     return size << 30 | 0x38206800u | opc << 22 | rm << 16 | rn << 5 | rt;
 }
 
+/* LDR (literal): GPR (opc 0=Wt, 1=Xt, 2=SWt) or SIMD&FP (opc 0=St, 1=Dt, 2=Qt). */
+static inline uint32_t enc_ldr_lit(unsigned opc, bool simd, unsigned rt, intptr_t off)
+{
+    return (simd ? 0x1c000000u : 0x18000000u) | (opc << 30) |
+           (((uint32_t)(off >> 2) & 0x7ffffu) << 5) | rt;
+}
+
 static inline uint32_t enc_b(intptr_t off)
 {
     return 0x14000000u | ((uint32_t)(off >> 2) & 0x3ffffff);
@@ -254,6 +294,14 @@ static inline uint32_t enc_tbnz(unsigned rt, unsigned bit)
 static inline uint32_t enc_adr(unsigned rd, intptr_t off)
 {
     return 0x10000000u | ((uint32_t)off & 3) << 29 | ((uint32_t)(off >> 2) & 0x7ffff) << 5 | rd;
+}
+
+/* ADRP Xd, label: PC-relative 4 KiB page address (±4 GiB). `imm_pages` is the signed difference
+ * ((target & ~0xfff) - (pc & ~0xfff)) >> 12. */
+static inline uint32_t enc_adrp(unsigned rd, intptr_t imm_pages)
+{
+    return 0x90000000u | ((uint32_t)imm_pages & 3) << 29 |
+           ((uint32_t)(imm_pages >> 2) & 0x7ffff) << 5 | rd;
 }
 
 static inline uint32_t enc_adr_self(unsigned rd)
@@ -403,6 +451,11 @@ static inline uint32_t enc_mrs_fpsr(unsigned rt)
 static inline uint32_t enc_msr_fpsr(unsigned rt)
 {
     return 0xd51b4420u | rt;
+}
+
+static inline uint32_t enc_nop(void)
+{
+    return 0xd503201fu;
 }
 
 static inline uint32_t enc_ret(void)

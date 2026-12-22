@@ -3,268 +3,97 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/cred.md` for the paired decision history.
 >
-> Verified: 2026-11-03 (full mapping: 4 research concerns; 15 claims checked by 2 independent verifiers — 11 confirmed and 4 partial; bugs and debts recorded)
->
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: `setgroups` and `PR_CAPBSET_DROP` check permissions (`EPERM`) before argument validation (`EINVAL`/`EFAULT`), matching Linux 6.1)
+> Verified: 2026-12-20 (full refresh: 15 claims independently verified — 13 confirmed, 2 partial patched, 0 refuted)
 
 ## Responsibilities
 
 `kernel/cred` implements Linux credentials for guest processes:
 
-- the credential structure (four uids, four gids, supplementary groups, five capability sets,
-  securebits, user namespace) and the id syscalls (`set*uid`, `set*gid`, `setfs*`, groups);
+- the credential structure (four uids, four gids, supplementary groups, five capability sets, securebits, user namespace, and committed `FileCred` opener identity) and the id syscalls (`set*uid`, `set*gid`, `setfs*`, groups);
 - capability checks in their different scopes, `capget`/`capset` and the capability prctls;
-- the execve credential transition (setuid/setgid bits, file capabilities, ambient sets,
-  no_new_privs and tracer suppression, `AT_SECURE`);
-- access-decision helpers: DAC `permission`, ownership, sticky deletion, new-file ownership,
-  faccessat credentials, signal permission, ptrace access;
-- guest seccomp: strict mode, cBPF filters, actions, inheritance, TSYNC, user notifications and the
-  always-allow cache.
+- Linux Security Module (LSM) enumeration and self-attribute queries and updates for a capability-only stack;
+- the execve credential transition (setuid/setgid bits, file capabilities, ambient sets, `no_new_privs` and tracer suppression, `AT_SECURE`, `PER_CLEAR_ON_SETID`, `mm_user_ns`);
+- access-decision helpers: DAC `permission` (including POSIX access ACLs), ownership, sticky deletion, new-file ownership, `faccessat` credentials, signal permission, ptrace access;
+- guest seccomp: strict mode, cBPF filters, actions, inheritance, `TSYNC`, user notifications (`ReservedFd`, `ADDFD`), `klog` audit logging, and the `always_allowed` fast-path cache.
 
-Root: `core/kernel/src/cred.rs` (except user namespaces), `syscall/cred.rs`, `seccomp.rs`.
+Root: `core/kernel/src/cred.rs` (except user namespaces), `core/kernel/src/syscall/cred.rs`, `core/kernel/src/seccomp.rs`.
 
-Outside the module: user namespace creation, id maps and namespace entry (`kernel/ns`); the syscalls
-that call the access helpers and their error ordering, xattr storage of `security.capability`
-(`kernel/vfs`, `kernel/files`, `kernel/xattr`); signal delivery (`kernel/signal`) and ptrace stops (`kernel/ptrace`);
-procfs views of credentials (`kernel/procfs`); the cgroup device eBPF (`kernel/cgroup`).
+Outside the module: user namespace creation, id maps and namespace entry (`kernel/ns`); the syscalls that call the access helpers and their error ordering, xattr storage of `security.capability` (`kernel/vfs`, `kernel/files`, `kernel/xattr`); signal delivery (`kernel/signal`) and ptrace stops (`kernel/ptrace`); procfs views of credentials (`kernel/procfs`); the cgroup device eBPF (`kernel/cgroup`).
 
 ## Key types
 
-- `Cred` — `ruid`/`euid`/`suid`/`fsuid`, the four gids, sorted `groups`, `cap_effective`,
-  `cap_permitted`, `cap_inheritable`, `cap_bounding`, `cap_ambient` (u64), `securebits`,
-  `user_ns`. All ids are kernel (initial-namespace) ids. Kept per thread (`Task.cred`), as on
-  Linux; the thread group keeps a copy of its main thread's (`ThreadGroup.cred`), which is what
-  other processes go by and outlives the main thread. `dumpable` belongs to the thread group and umask to the fs context.
-  Each task holds its own sticky `no_new_privs`, inherited from the calling thread on clone or fork
-  and preserved across exec.
-- `cap` constants (`LAST` = 40, `CAP_FULL`), `secbit` (NOROOT, NO_SETUID_FIXUP, KEEP_CAPS,
-  NO_CAP_AMBIENT_RAISE and their locks), `MAY_EXEC`/`MAY_WRITE`/`MAY_READ`.
-- `FileCaps` — parsed `security.capability` (permitted, inheritable, effective).
-- `Seccomp` — per-thread `mode` (disabled, strict, filter, dead) and `chain`; `Filter` (checked
-  program, converted length, `allow` bitmap, original bytes, log and wait-killable flags, `prev`,
-  user count, optional `Notif`); `Chain` (a thread's handle on its newest filter); `Notif`/
-  `Knotif` (notification queue; states Init, Sent, Replied); `Listener` (the notify fd's object);
-  `Verdict` (`Run(nr)`, `Skip`, `Restart`, `Exit`). `Task::seccomp_on` and `seccomp_allow` are lock-free copies
-  for the fast path.
+- `Cred` — immutable-by-convention credential snapshot holding `ruid`/`euid`/`suid`/`fsuid`, the four gids, sorted `groups: Rc<[u32]>`, `cap_effective`, `cap_permitted`, `cap_inheritable`, `cap_bounding`, `cap_ambient` (`u64`), `securebits`, `user_ns: Rc<UserNs>`, and `identity: Rc<()>` (ignored by `PartialEq` so `Cred == Cred` compares field values while `Rc::ptr_eq` distinguishes committed credential objects). All ids are kernel (initial-namespace) ids. Kept per thread (`Task.cred`); `ThreadGroup.cred` keeps the main thread's copy (outliving the leader). `dumpable`/`dumpable_root` belong to `ThreadGroup`, `umask` to fs context, and sticky `no_new_privs` per task (saved to `ThreadGroup::leader_no_new_privs` on leader exit).
+- `FileCred` — `(identity: Rc<()>, user_ns: Rc<UserNs>)` captured into `OpenFile::f_cred` by `Cx::record_opener` when installing an fd, checked by `FileCred::allows_link` (`OpenFile::allows_link`) for `linkat(..., AT_EMPTY_PATH)` (`LOOKUP_LINKAT_EMPTY`).
+- `cap` constants (`LAST = 40`, `CAP_FULL`, `CAP_FS_MASK`), `secbit` (`NOROOT`, `NO_SETUID_FIXUP`, `KEEP_CAPS`, `NO_CAP_AMBIENT_RAISE` and locks `ALL_LOCKS`), `MAY_EXEC`/`MAY_WRITE`/`MAY_READ`.
+- `FileCaps` — parsed `security.capability` (`permitted`, `inheritable`, `effective`).
+- `Seccomp` — per-thread `mode` (`DISABLED`, `STRICT`, `FILTER`, `DEAD`) and `chain`; `Filter` (checked program, `converted_len`, `allow: [u64; 8]` bitmap for syscalls `0..512`, `orig` bytes, `log`, `wait_killable_recv`, `prev`, `users`, `notif`); `Chain` (`Option<Rc<Filter>>`, moved into `ThreadGroup::leader_seccomp` when the group leader exits); `Notif`/`Knotif` (`State::{Init, Sent, Replied}`, `requests`, `arrivals: [u64; 2]`); `Listener` (notify fd backing); `Verdict` (`Run(nr)`, `Skip`, `Restart`, `Exit`). `Task::seccomp_on` (`AtomicBool`) and `Task::seccomp_allow` (`[AtomicU64; 8]`) publish lock-free copies for `syscall::fast`.
 
 ## Public entry points
 
-- Id syscalls: `getuid`…`getresgid`, `setuid`, `setreuid`, `setresuid`, `setfsuid` and the gid
-  forms, `getgroups`, `setgroups`; `capget`, `capset`; prctl `PR_*KEEPCAPS`, `PR_*SECUREBITS`,
-  `PR_CAPBSET_READ/DROP`, `PR_CAP_AMBIENT`, `PR_*NO_NEW_PRIVS`.
-- Checks: `Cred::capable` (initial namespace), `capable_here` (own namespace), `ns_capable`,
-  `capable_wrt` (with respect to an inode's owner), `caps_subset_of`, `permission`, `owns`,
-  `may_delete`, `new_owner`, `for_access`, `searches_all`, `in_group`, `may_signal`, `may_ptrace`;
-  id translation `uid_in`/`uid_out`/`gid_in`/`gid_out`.
-- Exec: `Cred::exec` with `FileCaps` from the program file.
-- Seccomp: `seccomp(2)` (277), prctl `PR_SET/GET_SECCOMP`, `seccomp::check` (syscall entry),
-  `always_allowed` (fast path), the notify-fd ioctls, `get_filter`/`get_metadata` (ptrace),
-  `actions_avail`/`actions_logged` sysctls.
+- Id syscalls: `getuid`..`getresgid`, `setuid`, `setreuid`, `setresuid`, `setfsuid` and gid forms, `getgroups`, `setgroups`; `capget`, `capset`; prctl `PR_*KEEPCAPS`, `PR_*SECUREBITS`, `PR_CAPBSET_READ/DROP`, `PR_CAP_AMBIENT`, `PR_*NO_NEW_PRIVS`, `PR_*DUMPABLE`, `PR_*PDEATHSIG`.
+- LSM syscalls: `lsm_get_self_attr` (459), `lsm_set_self_attr` (460), `lsm_list_modules` (461).
+- Checks & helpers: `Cred::in_init_user_ns`, `Cred::capable` (init user ns), `capable_here` (own ns), `ns_capable`, `capable_wrt` (owner + group mapped), `root_owns`, `caps_subset_of`, `permission`, `owns`, `may_delete`, `new_owner`, `for_access`, `searches_all`, `in_group`, `may_signal`, `may_ptrace`, `FileCred::allows_link`, `uid_in`/`uid_out`/`gid_in`/`gid_out`.
+- Exec: `Cred::exec`, `FileCaps::{parse, parse_in, valid_xattr, xattr_to_store, xattr_for_reader}`.
+- Seccomp: `seccomp(2)` (277), prctl `PR_SET/GET_SECCOMP`, `seccomp::{check, exited, always_allowed, ioctl, get_filter, get_metadata, actions_avail, actions_logged, set_actions_logged}`.
 
 ## Data flow / lifecycle
 
-### Credentials and id syscalls
+### Credentials, `FileCred`, and id syscalls
 
-- The first process gets root credentials (all ids 0, permitted/effective/bounding full) in the
-  initial user namespace. Readers take a cheap by-value snapshot (`Cx::cred`, the calling
-  thread's); clone gives a new thread or process the creating thread's credentials (moved into a
-  new user namespace with `CLONE_NEWUSER`). Every change goes through `Cx::set_cred`, which also
-  updates `ThreadGroup.cred` when the caller is the main thread (tid equal to tgid) and marks the
-  no-BKL path's snapshot stale; execve sets both, the caller being the main thread by then.
-  libc's set*id functions run the syscall on every thread, so they change all threads; raw
-  syscalls and `setfsuid`/`setfsgid` change only the caller.
-- Whose credentials a check uses: the caller's own thread for its permission checks, new-file
-  owners, `SO_PEERCRED`/`SCM_CREDENTIALS`, procfs's reader, the no-BKL resolver and the core file
-  name; a target
-  thread's own (`Kernel::cred_of`: the live thread, else the process's copy) for tgkill and
-  F_SETOWN to a thread, ptrace access (attach, process_vm, kcmp, procfs views and memory files
-  under `task/<tid>`), capget, prlimit, get_robust_list, the sched and priority calls and
-  `PRIO_USER`/`IOPRIO_WHO_USER` matching, `RLIMIT_NPROC` counting, and procfs status and owners
-  (under `task/<tid>` the thread's, under `/proc/<pid>` the main thread's); the process's copy (its
-  main thread's) for kill and signals to a process, wait's `si_uid`, OOM reports and the core
-  file's process info.
-- Set syscalls map guest ids through the caller's user namespace (`-1` means unchanged; unmapped
-  `EINVAL`), apply Linux 6.1's rules with `capable_here` (`CAP_SETUID`/`CAP_SETGID` in the caller's
-  own namespace), and commit through `update`, which — like `commit_creds` — sets the process's
-  dumpable mode to `/proc/sys/fs/suid_dumpable` (0/1/2) and clears the calling thread's pdeathsig
-  when effective or filesystem ids change or
-  permitted grows. The capability prctls commit without these side effects, as Linux's do not
-  trigger them. `unshare(CLONE_NEWUSER)` (single-threaded only) replaces the credential without
-  them (as in Linux); `setns` into a user namespace sets `dumpable` to `fs.suid_dumpable` and
-  clears `pdeathsig` when the new
-  credentials' capabilities are not a subset of the old ones (`!new.caps_subset_of(&old)`, i.e.
-  entering a foreign user namespace, matching Linux's `commit_creds`). Both `0` (`SUID_DUMP_DISABLE`)
-  and `2` (`SUID_DUMP_ROOT`) leave `ThreadGroup.dumpable = false` so procfs ownership and ptrace
-  checks treat them as non-user-dumpable.
-- Capability fixups on uid changes (`cap_emulate_setxuid`, root meaning uid 0 of the credential's
-  namespace): leaving root on all three uids clears permitted and effective unless `KEEP_CAPS`
-  and always clears ambient; euid root → non-root clears effective, non-root → root sets
-  effective = permitted; `setfsuid` drops or raises the filesystem capabilities;
-  `SECBIT_NO_SETUID_FIXUP` disables all of it.
-- `setfsuid`/`setfsgid` never fail: bad values are ignored and the old value is returned.
-  `getgroups` (negative size `EINVAL`, 0 returns the count, too small `EINVAL`); `setgroups` checks
-  `CAP_SETGID` and the namespace's setgroups permission with a written gid map (`Cred::may_setgroups`,
-  `EPERM`) before size `0..=65536` (`EINVAL`), full user-list read (`EFAULT`), and gid mapping
-  (`EINVAL`), then stores the list sorted.
+- The initial process gets root credentials in `UserNs::init()`. Readers take `Cx::cred` (calling thread); `clone` copies caller credentials (minting a fresh `identity` for new processes while `CLONE_THREAD` shares the caller's `identity`, moving into a new `UserNs` on `CLONE_NEWUSER`, inheriting `no_new_privs` and `Seccomp` + `publish`). Every commit via `Cx::set_cred` unconditionally mints a new `identity`, updates `ThreadGroup.cred` when `tid == tgid`, updates `Task.cred`, and calls `shared.fast_changed()`. `Kernel::cred_of` returns a live task's cred or falls back to `ThreadGroup.cred` after exit.
+- Credential selection: caller's own thread for DAC, `new_owner`, `SO_PEERCRED`/`SCM_CREDENTIALS`, procfs reader, `Fast::paths` (`CachedCred` built only when `cred.in_init_user_ns()`), and core file name; `Kernel::cred_of` for `tgkill`, `F_SETOWN` to a thread, ptrace access (`task/<tid>`), `capget`, `prlimit`, `get_robust_list`, sched/priority/`IOPRIO_WHO_USER`, `RLIMIT_NPROC`, and `/proc/<pid>` vs `task/<tid>` status/owners; `ThreadGroup.cred` for process-wide `kill`, `wait`'s `si_uid`, OOM reports, and core dump process info.
+- Set syscalls map guest ids via `uid_in`/`gid_in` (`-1` unchanged; unmapped `EINVAL`), authorize via `capable_here(SETUID|SETGID)`, and commit via `syscall::cred::apply`: on value changes (`cred != old`, ignoring `identity`) when `euid`/`egid`/`fsuid`/`fsgid` changed or `cap_permitted` gained bits, sets `dumpable_mode(suid_dumpable)` and clears caller's `pdeathsig`, then calls `Cx::set_cred`. `setresuid`/`setresgid`/`setfsuid`/`setfsgid` use `update_if_changed` (`commit_noop = false`) so no-op calls preserve `fsuid`/`fsgid`, `FileCred` identity, `dumpable`, and `pdeathsig`; `setuid`/`setgid`/`setreuid`/`setregid`/`setgroups`/`capset` use `update` (`commit_noop = true`), and `setre*` always sync `fs*id = e*id`. Capability prctls use `cx.set_cred` directly without dumpable/`pdeathsig` side effects; `unshare(CLONE_NEWUSER)` replaces credentials without them; `setns(CLONE_NEWUSER)` resets `dumpable`/`pdeathsig` when `!cred.caps_subset_of(&old)`. `ThreadGroup::dumpable` is `true` only for `SUID_DUMP_USER` (`1`), leaving `0` and `SUID_DUMP_ROOT` (`2`) non-user-dumpable.
+- `FileCred::allows_link` (for `linkat(..., AT_EMPTY_PATH)` on non-`AT_FDCWD`, non-`/` fds) accepts callers matching `Rc::ptr_eq(&f_cred.identity, &caller.identity)` or `caller.ns_capable(&f_cred.user_ns, CAP_DAC_READ_SEARCH)`.
+- Capability fixups (`fix_caps` / `cap_emulate_setxuid`, `fix_fs_caps`): skipped under `SECBIT_NO_SETUID_FIXUP`. Losing the last root (own ns uid 0) among `ruid`/`euid`/`suid` clears `cap_ambient` and (unless `KEEP_CAPS`) `cap_permitted`/`cap_effective`; `euid` leaving root clears `cap_effective`; `euid` gaining root sets `cap_effective = cap_permitted`; `fsuid` transitions drop/restore `CAP_FS_MASK` in `cap_effective`.
+- `setfsuid`/`setfsgid` ignore invalid/unmapped IDs and return the old value. `getgroups` returns count on `size == 0`, `EINVAL` on negative/undersized; `setgroups` checks `Cred::may_setgroups` (`EPERM`) before `0..=65536` (`EINVAL`), user read (`EFAULT`), gid mapping (`EINVAL`), and `sort_unstable()`.
 
-### Capabilities
+### Capabilities and LSM syscalls
 
-- Scopes: `capable` only in the initial user namespace; `capable_here` in the caller's own;
-  `ns_capable` in a given namespace (including the parent-owner rule); `capable_wrt` additionally
-  requires the inode's uid and gid to be mapped in the caller's namespace.
-- `capset`: v1 (one word) or v2/v3 (two); unknown versions write v3 back and fail `EINVAL`; null
-  data is a probe; another pid `EPERM`; bits above `cap::LAST` (`CAP_FULL`) are masked and ignored
-  before checking; new permitted ⊆ old permitted, effective ⊆ new permitted,
-  inheritable ⊆ old inheritable ∪ (`CAP_SETPCAP` ? all : old permitted) and ⊆ old inheritable ∪
-  bounding; ambient is then masked to permitted ∩ inheritable.
-- prctl: bounding drop checks `CAP_SETPCAP` (`EPERM`) before capability range `<= 40` (`EINVAL`);
-  ambient raise needs the capability in permitted and
-  inheritable and no `NO_CAP_AMBIENT_RAISE`; securebits need `CAP_SETPCAP`, cannot change locked
-  bits or unlock; keepcaps fails when locked.
+- Scopes: `capable` (`in_init_user_ns() && capable_here`), `capable_here`, `ns_capable` (target ns or creator/owner ancestor step), `capable_wrt` (own ns + both inode uid and gid mapped), `root_owns` (current or ancestor ns maps `root` to `0`).
+- `capget` with `data == 0` probes header version (writing v3 on unknown); with `data != 0` requires valid v1/v2/v3 and `pid >= 0`. `capset` requires `pid == 0 || tid`, masks inputs with `& CAP_FULL` (`cap::LAST = 40`), checks `permitted <= old`, `effective <= new_permitted`, `inheritable <= old_inh | (SETPCAP ? CAP_FULL : old_perm)` and `<= old_inh | bounding`, and masks `cap_ambient &= permitted & inheritable`.
+- `prctl`: `PR_CAPBSET_DROP` checks `capable_here(SETPCAP)` (`EPERM`) before `arg <= 40` (`EINVAL`); `PR_CAP_AMBIENT_RAISE` requires `permitted & inheritable` and `!NO_CAP_AMBIENT_RAISE`; `PR_SET_SECUREBITS` enforces `SETPCAP` and lock bits; `PR_SET_KEEPCAPS` fails when `KEEP_CAPS_LOCKED`.
+- Linux 6.12 LSM syscalls expose capability-only (`LSM_ID_CAPABILITY = 100`): `lsm_list_modules` (461) rejects `flags != 0` (`EINVAL`), writes required size `8` (`E2BIG` if short), else writes `[100]` and returns `1`. `lsm_get_self_attr` (459) rejects `attr == 0` or null `size` pointer (`EINVAL`), reads `size` (`EFAULT`) before checking `flags`, reads the 32-byte `lsm_ctx` header when `LSM_FLAG_SINGLE` is set even when `*size == 0`, writes `0` to `size`, and returns `EOPNOTSUPP`. `lsm_set_self_attr` (460) rejects `flags != 0`, `size > PAGE_SIZE` (`E2BIG`), `size < 32` (`EINVAL`), reads the full buffer (`EFAULT`), validates `32 + ctx_len <= len <= size` (`EINVAL`), and returns `EOPNOTSUPP`.
 
-### execve
+### `execve` transition and access helpers
 
-- Inputs: the final interpreter's stat; setuid/setgid apply only with the mode bit, no
-  no_new_privs, a mount without nosuid, owner and group mapped in the caller's namespace (setgid
-  also needs group exec); file caps are read unless the mount is nosuid (parse errors fail exec with
-  `EINVAL`) and apply only when their root (kernel uid 0 for v1/v2, the rootid for v3) is the root
-  of the caller's user namespace or an ancestor's (`rootid_owns_currentns`). The execution is
-  unsafe (Linux's `bprm->unsafe`) when traced by a tracer whose credentials when tracing began
-  (`ptracer_cred`) lack `CAP_SYS_PTRACE` over the caller's user namespace (`ptracer_capable`),
-  or when a task of another thread group shares the caller's fs context (clone with `CLONE_FS`
-  but not `CLONE_THREAD`; `LSM_UNSAFE_SHARE`), found by scanning the tasks when the context has
-  more references than one thread's two.
-- `Cred::exec` (Linux 6.1 `bprm_fill_uid` + `cap_bprm_creds_from_file`): euid/egid from the file;
-  permitted = (bounding ∩ file permitted) | (inheritable ∩ file inheritable), `EPERM` when the file's
-  effective bit is set and not all file permitted capabilities were granted; root emulation unless
-  `NOROOT` (and not for a non-root running a setuid-root binary that has file caps): a root euid or
-  ruid gives permitted = bounding | inheritable, a root euid sets the effective bit; gains (setid or
-  more permitted) under no_new_privs or an unsafe execution limit permitted to the old set and
-  reset euid/egid (unsafe ones only without `CAP_SETUID`); saved and filesystem ids follow the effective ones; ambient is cleared for setid
-  or file-caps programs, then permitted |= ambient and effective = file effective ? permitted :
-  ambient; `KEEP_CAPS` is cleared; secureexec = setid or (non-root real uid and (file effective or
-  permitted ⊄ ambient)).
-- After the transition: secureexec sets `AT_SECURE` and caps the stack rlimit at 8 MB; dumpable is
-  set to `fs.suid_dumpable` when ids differ, permitted grew, or the caller cannot read the program
-  file or its interpreter, else set to `1` (`SUID_DUMP_USER`); pdeathsig is cleared on id/cap
-  changes or secureexec. The address space's user namespace
-  (`ThreadGroup::mm_user_ns`, Linux's `mm->user_ns`, kept by fork) is the caller's, raised for a
-  file it cannot read to the nearest ancestor where that file's owner and group are mapped
-  (`UserNs::holding`, `would_dump`). A setuid or setgid program, or one whose file capabilities
-  would grant more than the caller had (judged before no_new_privs or an unsafe execution takes
-  the gain away), clears the personality flags in `PER_CLEAR_ON_SETID` (Linux's
-  `bprm->per_clear`).
-- Writes, truncation and chown remove file caps (and set-id bits) from the inode (in the store).
+- Inputs: final interpreter's `Stat` and `nosuid` (FUSE also forces `nosuid` if `!conn.user_ns().is_ancestor_of(&cred.user_ns)`). Setuid/setgid apply with mode bits, `!no_new_privs`, `!nosuid`, and mapped owner/group; file caps (`FileCaps::parse`/`parse_in`) are read unless `nosuid` (v1–v3, checked via `root_owns`, failing exec with `EINVAL` on bad xattr). `unsafe_exec` holds when traced without `Trace::tracer_capable` or when another `tgid` shares `cx.t.fs` (`CLONE_FS` without `CLONE_THREAD`).
+- `Cred::exec` computes `cap_permitted = (bounding & f.perm) | (inheritable & f.inh)` (`EPERM` if `f.effective` and not all `f.perm` granted), applies root emulation (unless `NOROOT` or non-root running a setuid-root binary with `fcaps`), suppresses gains under `no_new_privs || unsafe_exec`, sets `suid`/`fsuid` and `sgid`/`fsgid`, clears `cap_ambient` on `fcaps` or `setid`, updates `cap_effective`, clears `SECBIT_KEEP_CAPS`, and returns `secure` (`AT_SECURE`, clamping stack rlimit).
+- Post-exec: clears `PER_CLEAR_ON_SETID` if `setid` or an un-suppressed `Cred::exec` would gain `cap_permitted` bits; sets `dumpable` to `fs.suid_dumpable` on id/cap gain or unreadable main binary/interpreter (else `1`), clears `pdeathsig`, raises `ThreadGroup::mm_user_ns` via `UserNs::holding` for unreadable main binary/interpreter, mints `identity`, writes `ThreadGroup.cred` and `Task.cred`, clears `leader_no_new_privs`/`leader_seccomp` on non-leader exec, and calls `fast_changed()`.
+- `FileCaps::valid_xattr` rejects v1 on non-empty `security.capability` `setxattr` writes (empty writes skip conversion, require `CAP_SETFCAP` over the inode, and store `b""` which reads back as `EINVAL`); `xattr_to_store` preserves v2 for initial-ns `CAP_SETFCAP` else converts to v3 via `uid_in(root)`; `xattr_for_reader` returns v3 for nonzero `uid_map.up(root)`, else v2 if `root_owns(root)`, else `EOVERFLOW`.
+- Access helpers: `permission` checks `fsuid == st.uid`, else `st.access_acl` via `vfs::acl::allows`, else `in_group(st.gid)`, else other bits, before `capable_wrt(st, DAC_READ_SEARCH / DAC_OVERRIDE)`; `owns` checks `fsuid == st.uid || (capable_here(FOWNER) && uid_map.up(st.uid).is_some())` (group need not be mapped); `may_delete` adds sticky dir checks; `new_owner` strips `S_ISGID` on non-dir group-exec for non-members without `CAP_FSETID` before `!umask` (applied only when `default_acl.is_none()`); `for_access` sets `fs*id = r*id` and updates `cap_effective` unless `NO_SETUID_FIXUP`; `searches_all` delegates to `capable(DAC_READ_SEARCH) || capable(DAC_OVERRIDE)` (always false outside init ns); `may_signal` checks `[euid, ruid]` vs target `[suid, ruid]` or `ns_capable(KILL)`; `may_ptrace` compares `(fsuid, fsgid, cap_effective)` (`PTRACE_MODE_FSCREDS` for `/proc/<pid>` views/mem/pidfd getters) or `(ruid, rgid, cap_permitted)` (`REALCREDS` for `ptrace`, `process_vm_*`, `pidfd_getfd`, `kcmp`, `setns`), checking target ids, `dumpable || ns_capable(mm_ns, SYS_PTRACE)`, and same `user_ns` + `target.cap_permitted <= selected_caps` (or `ns_capable(SYS_PTRACE)`).
 
-### Access decisions
+### Guest `seccomp` and fast-path cache
 
-- `permission(stat, mask)`: owner class if fsuid matches, otherwise a store access ACL checks named users and group entries under its mask;
-  without one the owning group or other class applies; if the class allows everything requested, allow; otherwise directories
-  allow with `CAP_DAC_READ_SEARCH` (no write) or `CAP_DAC_OVERRIDE`, non-directories allow with
-  `CAP_DAC_READ_SEARCH` (read only) or `CAP_DAC_OVERRIDE` (no exec, or some exec bit set), all via
-  `capable_wrt`; else `EACCES`. Immutable and append flags are unsupported.
-- `owns`: fsuid is the owner, or `CAP_FOWNER` in the caller's namespace with the owner mapped there
-  (Linux's `inode_owner_or_capable`; the group need not be mapped). `may_delete`: write and search
-  on the directory, then for sticky directories the owner of file or directory or `CAP_FOWNER`
-  (`EPERM`). `new_owner` (Linux 6.1's `vfs_prepare_mode` and `inode_init_owner`) takes the mode
-  and the umask: uid fsuid; gid the directory's when it is setgid, else fsgid; in a setgid
-  directory a non-member without `CAP_FSETID` loses `S_ISGID` on a group-executable file before
-  the umask applies when the parent has no default ACL; a directory keeps only its permissions and the sticky bit and inherits the
-  setgid bit of a setgid parent. `for_access`: filesystem ids set to the real ids; unless
-  `SECBIT_NO_SETUID_FIXUP` is set, effective capabilities become permitted when the real uid is
-  root in the namespace and 0 otherwise (Linux's `access_override_creds`). `searches_all`: `CAP_DAC_READ_SEARCH`
-  or `CAP_DAC_OVERRIDE` in the initial namespace (gates the no-BKL resolver).
-- `may_signal` (Linux `kill_ok_by_cred`): sender's real or effective uid equals the target's real
-  or saved uid, or `CAP_KILL` over the target's namespace; callers add same group and SIGCONT
-  within the session.
-- `may_ptrace(target, (dumpable, mm namespace), fscreds)` (Linux's `__ptrace_may_access` and
-  `cap_ptrace_access_check`): all three target uids and gids equal the caller's filesystem or real
-  ids, or `CAP_SYS_PTRACE` over the target's namespace; and the target is dumpable or the caller
-  has `CAP_SYS_PTRACE` over its address space's namespace; and the same namespace with the target's
-  permitted ⊆ the caller's effective set with filesystem credentials (its permitted set with real
-  ones), or `CAP_SYS_PTRACE` over the target's namespace; procfs links and the opens of
-  `/proc/<pid>/mem`, `auxv`, `environ`, `maps`, `smaps` and `pagemap` use filesystem credentials,
-  ptrace attach, process_vm, pidfd_getfd, kcmp and setns through a pidfd real ones.
-
-### seccomp
-
-- Installing (`seccomp(2)`/prctl, Linux order): flag combinations `EINVAL`; length 0 or over 4096
-  `EINVAL`; without the caller's no_new_privs or `CAP_SYS_ADMIN` in the caller's
-  namespace `EACCES`; the classic and seccomp checkers (aligned loads of `seccomp_data`, forward
-  jumps, packet loads and MOD rejected); mode must be disabled or filter; a second listener
-  `EBUSY`; total converted length plus 4 per filter over 32768 `ENOMEM`; TSYNC requires every other
-  thread to be disabled or on an ancestor chain (else that thread's tid in the caller's pid
-  namespace, or `ESRCH` with `TSYNC_ESRCH` or when the caller cannot see it). The always-allow bitmap is built (ANDed with the previous filter's) and the filter
-  pushed. Successful TSYNC copies the chain to other threads and sets their no_new_privs if
-  the caller has it. The listener fd is close-on-exec.
-- Filters belong to threads, are copied by clone/fork and kept across execve; an exiting leader's
-  chain is held until the group is reaped.
-- At syscall entry (after a `PTRACE_SYSCALL` entry stop): disabled, `PTRACE_O_SUSPEND_SECCOMP` and
-  the vDSO clock stubs (an svc from a stub at a vDSO clock entry, for gettimeofday and the clocks
-  Linux's vDSO reads in user space; the host's vDSO code makes only real syscalls,
-  `kernel/vdso`) skip; strict mode allows read, write, exit and rt_sigreturn and kills otherwise;
-  in filter mode a number in the top filter's bitmap runs at once, otherwise every filter runs
-  (newest first) on `seccomp_data` (nr, `AUDIT_ARCH_AARCH64`, pc, original x0 and x1..x5) and the
-  most severe action wins (ties: the newer filter). Actions: ERRNO (capped at 4095), TRAP (`SIGSYS`
-  with syscall/arch/address), TRACE (`PTRACE_EVENT_SECCOMP` stop and re-check, or `ENOSYS` without
-  a tracer), USER_NOTIF, LOG, ALLOW, KILL_THREAD (or KILL_PROCESS when it is the last live
-  thread), KILL_PROCESS and unknown actions (fatal `SIGSYS` with core dump). Logged actions
-  (including `USER_NOTIF` and `TRACE` when `SECCOMP_FILTER_FLAG_LOG` is set, filtered by
-  `actions_logged`) emit Linux-style `audit: type=1326` records at `KERN_NOTICE` to the guest
-  kernel log (`klog`) in addition to Appine's host debug stderr (`APPINE_LOG`).
-- User notifications: the waiting thread is woken by replies, ends on fatal signals, and returns
-  `ERESTARTSYS` on other signals (unless `WAIT_KILLABLE_RECV` and already received, where a signal
-  costs one spurious wakeup before blocking again). RECV (zeroed struct, blocks even when
-  nonblocking, `ENOENT` for withdrawn; the `pid` field is the notified thread as the receiver's pid
-  namespace sees it, 0 when invisible), SEND (flags, `CONTINUE`, `ENOENT`, `EINPROGRESS` for a
-  second answer), ID_VALID, ADDFD (installs into the target's table, optionally replacing an fd,
-  closed as the target's, and answering); closing the listener answers waiters with `ENOSYS`; poll
-  readiness and `POLLHUP` when no thread uses the filter.
-- The cache: for numbers 0..511, a filter whose evaluation with only nr/arch known reaches
-  `RET ALLOW` marks the number always allowed; such calls skip the interpreter and keep the no-BKL
-  fast path.
+- `set_filter` validates flags (`TSYNC | NEW_LISTENER` requires `TSYNC_ESRCH`; `WAIT_KILLABLE_RECV` requires `NEW_LISTENER`), reads `sock_fprog` (`1..=4096`), checks `no_new_privs` or `ns_capable(SYS_ADMIN)`, runs `check_classic`/`check_seccomp` (forbidding packet loads and `ALU|MOD`, verifying scratch init), wraps `Cx::reserve_fd()` in `ReservedFd` before checking `mode`, existing listener (`EBUSY`), path limit (`MAX_INSNS_PER_PATH = 32768`, `ENOMEM`), and `TSYNC` (ancestor chain check; returns caller-pidns tid or `ESRCH` on `TSYNC_ESRCH`/invisible; copies `no_new_privs` on success), computes the `[u64; 8]` `always_allowed` bitmap (`0..512`, ANDed with `prev`), pushes `Filter`, calls `publish(task)`, and installs `Listener` via `ReservedFd::fill(..., O_CLOEXEC)`.
+- `task::exit` moves a group leader's `Chain` into `ThreadGroup::leader_seccomp` (cleared on `de_thread` execve or group reap) so zombie leaders keep `Listener`s alive without `POLLHUP`.
+- `seccomp::check` (after `ptrace::syscall_entry`) skips when `PTRACE_O_SUSPEND_SECCOMP` or `vdso::clock_stub`; `STRICT` allows `[read, write, exit, rt_sigreturn]`; `FILTER` short-circuits on `top.always_allows(nr)` else runs `run_filters` newest-first picking the strictest signed action. `ERRNO` caps at `4095`; `TRAP` forces `SIGSYS`; `TRACE` (with `PTRACE_O_TRACESECCOMP`, else `-ENOSYS`) stops via `ptrace::seccomp_stop` and recurses `filter(..., true)` if `new_nr >= 0`; `KILL_PROCESS` / last-thread `KILL_THREAD` sets `mode = DEAD`, restores `orig_x0`, and calls `signal::force_fatal(Signal::SYS, sigsys(...))`. Logged actions (`KILL_*`/`LOG` always; others with `SECCOMP_FILTER_FLAG_LOG`, gated by `Kernel::seccomp_logged`) write both `debug::log` and `klog::printk(NOTICE, "audit: type=1326 ...")`.
+- User notifications: `notify` waits in `State::Init` (`WAIT_KILLABLE_RECV` ignores signals once `State::Sent`, returning at most a spurious wakeup); `NOTIF_RECV` ignores `O_NONBLOCK`, translates `pid` via `cx.pid_out`, and on `EFAULT` writeback restores `State::Init`, increments `requests`/`arrivals[0]`, wakes `object()`, and signals `wait_killable_recv` waiters; `NOTIF_ADDFD` installs directly into target `FdTable` using target `nofile()`/`Kernel::nr_open` and closes replaced fds via `syscall::close_replaced`; `Listener::drop` fails pending notifications with `-ENOSYS`.
+- `Fast::syscall` checks `!self.seccomp_allows(task, cpu)` (`!task.seccomp_on`, `vdso::clock_stub_at`, or `always_allowed(task, nr)` in `Task::seccomp_allow`).
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/vfs`, `kernel/files` and `kernel/fileio` (permission/ownership checks and file-cap removal),
-  `kernel/xattr` (xattr capability rules), `kernel/process` (fork/clone copies, setpriority/ioprio
-  `PRIO_USER`, `RLIMIT_NPROC`), `kernel/exec` (execve), `kernel/ns` (namespaces), `kernel/signal`
-  (kill), `kernel/ptrace` (ptrace access), `kernel/procfs` (status lines, ownership), `kernel/sysctl`
-  (sysctls), `kernel/unix`
-  (credentials), `kernel/net`/`kernel/netns`/`kernel/nft` (capability checks), the syscall dispatcher and fast
-  path (seccomp).
+- `kernel/vfs`, `kernel/files`, `kernel/fileio` (`permission`, `owns`, `may_delete`, `new_owner`, `for_access`, `searches_all`, `may_ptrace_fs`, `FileCred::allows_link`), `kernel/xattr` (`FileCaps::{valid_xattr, xattr_to_store, xattr_for_reader}`), `kernel/process` (`clone`, `cred_of`, `set_cred`, `PRIO_USER`, `RLIMIT_NPROC`), `kernel/exec` (`Cred::exec`, `FileCaps::parse`), `kernel/ns` (`setns`, `unshare`, `caps_subset_of`, `pidfd_ioctl`), `kernel/signal` (`may_signal`), `kernel/ptrace` (`may_ptrace`, `get_filter`, `get_metadata`), `kernel/procfs` (`View::may_read_as`, status, owners, `actions_avail`/`actions_logged`), `kernel/unix` (`SO_PEERCRED`/`SCM_CREDENTIALS`), `kernel/net`/`kernel/netns`/`kernel/nft` (capability checks), `syscall/mod.rs` and `syscall/fast.rs` (seccomp & cached IDs).
 
 ### Outbound
 
-- User namespaces and id maps (`kernel/ns`); `Stat` and modes (`kernel/store`); ptrace stops (`kernel/ptrace`),
-  `signal::force`/`force_fatal` (`kernel/signal`); the vDSO stub check (`kernel/vdso`); fd tables; the kernel's
-  waits and wake objects; `appine_hal::fill_random` (notification ids); the guest kernel log (`klog`) and host debug log.
+- `kernel/ns` (`UserNs`, `IdMap`, `UserNs::holding`), `kernel/store` (`Stat`, `mode`, `remove_privs`), `kernel/xattr` (`vfs::acl::allows`), `kernel/ptrace` (`Trace::tracer_capable`, `seccomp_stop`), `kernel/signal` (`force`, `force_fatal`, `suid_dumpable`), `kernel/vdso` (`clock_stub`, `clock_stub_at`), `kernel/files` (`FdTable::{reserve, fill, unreserve, install_at_capped}`, `close_replaced`), `kernel/process` (`ThreadGroup`, `Cx`, `Kernel`), `kernel/poll` (`readiness`, `arrivals`, `wake_objects`), `hal` (`fill_random`), `klog` & `debug::log`.
 
 ## Invariants and gotchas
 
-- Stored ids are kernel ids; translation happens only at syscall and procfs boundaries (unmapped
-  ids show as 65534).
-- Capability checks must use the right scope: `capable` is false inside any child user namespace
-  even with a full effective set.
-- `Seccomp` is touched only under the BKL; the fast path reads the published atomics (a stale
-  bitmap during TSYNC belongs to the older, looser chain).
-- `in_group` relies on `setgroups` keeping the list sorted.
-- Credentials change only through `Cx::set_cred` (or execve, which sets both copies): writing
-  `Task.cred` alone leaves the process's copy stale when the main thread changes, and writing
-  `ThreadGroup.cred` alone changes nothing the caller's own checks see.
+- Stored ids are kernel ids; translation happens at syscall/procfs boundaries (unmapped reads as `65534`; unmapped inputs give `EINVAL` except `setfsuid`/`setfsgid`).
+- `Cred::PartialEq` ignores `identity: Rc<()>` so `apply` detects value changes only, while `Cx::set_cred` unconditionally mints a new `identity`; `setres*` and `setfs*` must stay on `update_if_changed` so no-ops preserve `FileCred` identity, `dumpable`, and `pdeathsig`.
+- `Cred::searches_all` is always false outside the initial user namespace (`capable` checks `in_init_user_ns()`); `Fast::paths` constructs `CachedCred` only when `cred.in_init_user_ns()`.
+- Capability checks must use the matching scope (`capable` vs `capable_here` vs `ns_capable` vs `capable_wrt`); `owns` requires only owner uid mapped, whereas `capable_wrt` requires both uid and gid mapped.
+- `Seccomp` is mutated only under the BKL; `Task::seccomp_on`/`seccomp_allow` publish `Relaxed` copies (a concurrent thread during `TSYNC` observes at most the older, looser chain).
+- `in_group` binary-searches `Cred.groups`, relying on `setgroups` calling `sort_unstable()`.
+- Credentials change only through `Cx::set_cred` (or `execve` updating both `Task.cred` and `ThreadGroup.cred` + `fast_changed()`).
 
 ## Confirmed bugs / technical debt
 
-None.
+- `/proc/<pid>/status` reads `task.as_ref()` for `Seccomp` and `Seccomp_filters` without consulting `ThreadGroup::leader_seccomp`, reporting `0` for zombie group leaders that exited with active seccomp filters (unlike `NoNewPrivs`, which falls back to `ThreadGroup::leader_no_new_privs`).
 
 ## Open questions
 
 None.
-
-## To verify
-
-- The Linux 6.1 comparisons above (`access_override_creds`, `cap_ptrace_access_check`,
-  `inode_owner_or_capable`, `vfs_prepare_mode`, `ptracer_capable`) come from the
-  verifiers' knowledge of the kernel source, not from a side-by-side reading or a differential test.

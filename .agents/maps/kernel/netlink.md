@@ -1,258 +1,99 @@
 # kernel/netlink Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/netlink.md` for the paired decision history; decisions from before the split are D3, D24, D26 and the netlink halves of D19 and D23 in `.agents/decisions/kernel/net.md`.
+> See `.agents/decisions/kernel/netlink.md` for the paired decision history (pre-split decisions remain in `.agents/decisions/kernel/net.md`: D3, D24, D26, and the netlink halves of D19 and D23).
 >
-> Verified: 2026-11-11 (split out of the kernel/net full mapping of 2026-11-11; the boundary was checked against the source at the split)
->
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: `NETLINK_GET_STRICT_CHK` header checks and dump filtering, query/attribute validation, `NETLINK_CAP_ACK`/`EXT_ACK` on query/genl errors, single IPv6 `RTM_GETADDR`, and `nlctrl` `GETPOLICY` dumps)
+> Verified: 2026-12-20 (full refresh: 4 research concerns, 14 claims independently verified — 13 confirmed, 1 partial patched, 0 refuted)
 
 ## Responsibilities
 
-`kernel/netlink` implements AF_NETLINK sockets in process, with every reply synthesized and queued
-on the socket:
+The guest's `AF_NETLINK` transport runs in process: assigning ports, validating socket options, dispatching kernel requests across `NETLINK_ROUTE`, `NETLINK_GENERIC`, `NETLINK_NETFILTER`, `NETLINK_SOCK_DIAG`, and `NETLINK_KOBJECT_UEVENT`, delivering peer unicast datagrams, and queuing replies, resumable dumps, and multicast notifications.
 
-- `NETLINK_ROUTE`: queries answered from the host's interfaces, the routing table and the virtual
-  devices; change requests handed to `kernel/netns`'s device layer; link, address and route
-  notifications;
-- `NETLINK_GENERIC` with `nlctrl` only;
-- the `NETLINK_NETFILTER` entry point to nftables;
-- `NETLINK_SOCK_DIAG`, refusing every query as a 6.1 kernel without its diag modules does;
-- `NETLINK_KOBJECT_UEVENT` sockets that never receive.
+Root: the netlink sections (`NetlinkSocket`, `NetlinkItem`, `NetlinkDump`, `DumpMessages`, `route_request`, `generic_request`, `sock_diag_request`, `configure_host_link`, `Snapshot`, `NotifyCause`, `RtnlNote`, `message`/`attr`) in `core/kernel/src/net.rs`, plus the `netlink_*` functions, `rtnl_*`/`nft_notify`/`notify_netlink`/`CHANGING_IOCTLS`/`KernelHost`, and `Socket::Netlink` dispatch arms in `core/kernel/src/syscall/net.rs` (alongside the `write_proc` `disable_ipv6` hook in `core/kernel/src/syscall/fs.rs`, poll integration in `core/kernel/src/syscall/poll.rs`, and `mq_notify` integration in `core/kernel/src/syscall/mqueue.rs`).
 
-Root: in `core/kernel/src/net.rs` the sections netlink, rtnetlink notifications,
-`NETLINK_GENERIC`, Netlink messages and `NETLINK_SOCK_DIAG`; in `core/kernel/src/syscall/net.rs`
-the `netlink_*` socket functions (`netlink_bind`, `netlink_connect`, `netlink_autobind`,
-`netlink_admin`, `netlink_listen_unprivileged`, `netlink_setsockopt`, `netlink_getsockopt`), the
-netlink section (`netlink_send`, `rtnl_watched`, `CHANGING_IOCTLS`, `rtnl_notify`, `KernelHost`)
-and the `Socket::Netlink` arms of the socket calls.
-
-Outside the module: the socket syscalls' dispatch, the generic `SOL_SOCKET` options (`SockOpts`),
-traffic counters, the timeout parser and the ioctls that changing ioctls wrap (`kernel/net`); the
-routing table with its route and rule messages and `ip route get` (`kernel/route`); the device
-layer and namespace ids (`kernel/netns`), nftables (`kernel/nft`); mq_notify (`kernel/ipc`); readiness plumbing
-(`kernel/poll`). `net.rs`'s unit-test module, which also tests netlink, stays with `kernel/net`.
+Outside the module: shared socket syscall dispatch, ioctl implementation, `SockOpts`, and the `net.rs` unit-test module (`kernel/net`); virtual devices, address/route configuration, and `nsid` (`kernel/netns`); host routes, `route_message`, `route::get`, and `rule_messages` (`kernel/route`); nftables transactions and `SetElemDump` (`kernel/nft`); `mq_notify` timers/queues (`kernel/ipc`); `appine_hal::net` (`hal`).
 
 ## Key types
 
-- `NetlinkSocket` — protocol, type, `pid`, connected `dst_pid`/`dst_group`, reply/notification
-  queue (`VecDeque<NetlinkItem>`: atomic `Datagram(Vec<u8>, group)` entries or resumable
-  `Dump(NetlinkDump)` entries—either `DumpMessages` or `nft::SetElemDump`—packed on demand to
-  each receive buffer) and `queued_bytes` (capped against `SO_RCVBUF`), arrival counter,
-  `overrun`, `rcvtimeo`/`sndtimeo`, namespace, `ext_ack`/`cap_ack`, joined groups, the other
-  `SOL_NETLINK` flags (bit n for option n), `passcred`, `SockOpts`. `Kernel::rtnl_sockets` holds
-  every netlink socket weakly (for unique `nl_pid` checks and peer delivery across protocols, as
-  well as `NETLINK_ROUTE` notifications).
-- `Host` trait (interfaces, stats, routes, `tx_queue_len`, `ip_forward`, `route_localnet`, uid;
-  with defaults configure, `peer_net`, links, tables, `all_interfaces`, `init_net`, `net_admin`,
-  netfilter), implemented by `KernelHost` (kernel, credentials, namespace, pid namespace, fds, the
-  namespaces `watched` for notifications and the `notes` a request caused); `Link` (host interface
-  or virtual device); `Snapshot` (a namespace's link, address and route message bodies);
-  `NotifyCause`, `RtnlNote` and `ConfigureResult` (carrying per-request seq/port/flags and
-  `NLM_F_ECHO` messages).
+- `NetlinkSocket` (`net.rs`) — stores `protocol`, `ty` (`SOCK_RAW` or `SOCK_DGRAM`), `pid` (0 until bound/autobound), `dst_pid`, `dst_group` (1-based, 0 none), creation `net: Option<Rc<NetNs>>`, `uid`/`gid`, `groups: Option<u64>`, `flags: u32` (`SOL_NETLINK` bits), `ext_ack`/`cap_ack`, `passcred`, `filter: Option<Vec<u8>>` + `filter_locked`, `opts: SockOpts`, `rcvtimeo`/`sndtimeo`, FIFO `queue: VecDeque<NetlinkItem>`, `queued_bytes`, `arrivals`, and `overrun: Cell<bool>`.
+- `NetlinkItem` & `NetlinkDump` (`net.rs`) — `Datagram(Vec<u8>, u32)` (payload + multicast group) or `Dump(NetlinkDump::{Messages(DumpMessages), SetElems(nft::SetElemDump)})`.
+- `Kernel::rtnl_sockets` (`kernel.rs`) — `Vec<Weak<RefCell<Socket>>>` across all five netlink protocols, shared by port lookup, `rtnl_watched`, `rtnl_notify`, and `nft_notify`.
+- `KernelHost` (`syscall/net.rs`) — implements `Host` with `net`, `cred`, `pid_ns`, `fds`, `proc_pid`, `comm`, `watched`, and staged `RtnlNote`/`NftNote` buffers; `Link` pairs base host interfaces or virtual `netdev::View`s with optional peer NSID.
+- `Snapshot`, `NotifyCause`, `RtnlNote`, & `ConfigureResult` (`net.rs`) — encoded link/address/route snapshots, request cause metadata (`wants_echo`), `(group, msg, echo)` diffs, and configuration result carrying sender echoes.
 
 ## Public entry points
 
-- The `Socket::Netlink` arms of `socket`, `bind` (`netlink_bind`), `connect`
-  (`netlink_connect`), `getsockname`/`getpeername`, `listen`, `accept4`, `shutdown`,
-  `setsockopt`/`getsockopt` (`netlink_setsockopt`/`netlink_getsockopt`), send (`netlink_send`),
-  recv, `FIONREAD` and readiness.
-- `NetlinkSocket::handle` (`route_request`, `generic_request`, `sock_diag_request`,
-  `Host::netfilter`); `NetlinkSocket::{subscribed, notify, ngroups, sockaddr}`.
-- Notifications: `rtnl_watched` and `rtnl_notify` (around rtnetlink sends and the changing
-  socket ioctls), `KernelHost::{snapshots, changed_since, configure}`, `Snapshot::{take,
-  changes}`.
-- Helpers other modules use: `configure_host_link` (`kernel/netns`'s device layer), `message`
-  and `attr` (the device layer, namespace routes and `kernel/route`).
+- **Syscall handlers (`syscall/net.rs`, `net.rs`)**: `netlink_bind`, `netlink_connect`, `netlink_setsockopt`, `netlink_getsockopt`, `netlink_send`, `NetlinkSocket::{enqueue, enqueue_item, dequeue, handle, readiness, arrivals, wake_objects}`.
+- **Route/device helpers & broadcasters (`net.rs`, `syscall/net.rs`)**: `configure_host_link`, `message`, `attr`, `rtnl_watched`, `rtnl_notify`, `rtnl_snapshot_ns`, `rtnl_notify_ns`, `nft_notify`, `CHANGING_IOCTLS`.
 
 ## Data flow / lifecycle
 
-### Sockets
+### Creation, port ownership, and socket names
 
-- `socket`: `SOCK_RAW`/`SOCK_DGRAM` with ROUTE, SOCK_DIAG, NETFILTER, KOBJECT_UEVENT or GENERIC
-  (others `EPROTONOSUPPORT`, other types `ESOCKTNOSUPPORT`); netlink sockets join `rtnl_sockets`.
-  socketpair is `EOPNOTSUPP` (`kernel/net`).
-- bind (Linux's `netlink_bind`): a whole `sockaddr_nl` of `AF_NETLINK` (`EINVAL`); groups need a
-  protocol anyone may join (all but `NETLINK_NETFILTER`) or `CAP_NET_ADMIN` over the namespace
-  owner, as do rtnetlink's multicast-routing groups (`EPERM`), and are cut to the protocol's
-  count (36 for `NETLINK_ROUTE`, 32 for the others); a bound socket must keep its `nl_pid`
-  (`EINVAL`); an unbound one takes the given id (`EADDRINUSE` if another socket of the same
-  protocol and namespace already holds it) or, for 0, an unused autobind id (the caller's tgid in
-  its pid namespace first, then a distinct negative id starting at `-4097`); the groups replace the
-  first 32 joined, and getsockname reports them. connect (`netlink_connect`): `AF_UNSPEC`
-  disconnects (clearing `dst_pid` and `dst_group`), otherwise a whole
-  `sockaddr_nl` (`EINVAL`), a port or group needing `CAP_NET_ADMIN` (`EPERM`); `dst_pid` and
-  `dst_group` (lowest set bit, 1-based) are recorded and reported by getpeername. connect and send
-  autobind an unbound socket via the same unique allocator. shutdown returns `EOPNOTSUPP`; listen
-  and accept `EOPNOTSUPP`.
-- send validates `msg_name` (`EINVAL` on short or non-`AF_NETLINK` addresses; `EPERM` without
-  `CAP_NET_ADMIN` when targeting a non-zero port or group), falling back to the connected
-  `(dst_pid, dst_group)` when no address is given; control data and flags are ignored. Messages
-  addressed to the kernel `(0, 0)` are handled synchronously (a message under 16 bytes or
-  overrunning the datagram ends the batch), queuing reply datagrams with group 0; unicast
-  `dst_pid != 0` delivers to the matching peer netlink socket (`ECONNREFUSED` if none);
-  `NETLINK_NETFILTER` hands the whole datagram to nftables (and a
-  change of the initial namespace's ruleset re-runs the inbound forwarding hooks);
-  `NETLINK_KOBJECT_UEVENT` swallows it. recv first takes a pending overrun (`ENOBUFS` once), then
-  dequeues one datagram (`dequeue(max, peek)`): atomic `Datagram` items pop whole (cloned on
-  `MSG_PEEK`), while resumable `Dump` items pack as many consecutive messages from the current
-  section as fit in `min(max, 32768)` bytes on demand (always emitting at least one atomic
-  message so an oversized single message reports `MSG_TRUNC` and its full length without losing
-  subsequent dump entries, and leaving state intact on `MSG_PEEK`, including 0-byte
-  `MSG_PEEK|MSG_TRUNC` probes; advancing a non-empty dump bumps `arrivals` for `EPOLLET`); source
-  `{AF_NETLINK, 0, group mask}`; with `NETLINK_PKTINFO` a pktinfo control
-  message (the group, 0 for answers), then with `SO_PASSCRED` the kernel's credentials (pid 0, uid
-  and gid 0 as the receiver sees them), cut as `put_cmsg` cuts them; with nothing queued,
-  nonblocking, `MSG_DONTWAIT`, `MSG_ERRQUEUE` or an expired `SO_RCVTIMEO` give `EAGAIN` and a
-  signal `ERESTARTSYS`. Readiness: `POLLOUT` always, `POLLIN` with data, `POLLERR` while an
-  overrun is pending. `FIONREAD` is `ENOTTY`, as on Linux.
-- Options: `SOL_SOCKET` reports the type, protocol, `AF_NETLINK`, `SO_PASSCRED`, the timeouts
-  (`SO_SNDTIMEO` only recorded), `SO_ERROR` (takes a pending overrun's `ENOBUFS`, else 0),
-  `SO_ACCEPTCONN` 0, `SO_PEERCRED` pid 0 and uid/gid -1, and the `SockOpts` ones; other names are
-  accepted and ignored by setsockopt and `ENOPROTOOPT` to getsockopt. `SOL_NETLINK` (value read
-  only when a whole int): `NETLINK_ADD_MEMBERSHIP`/`DROP` (permission as for bind; the set is
-  allocated first, then group 0 or beyond the count `EINVAL`), `NETLINK_LIST_MEMBERSHIPS` (32-bit
-  words while they fit, optlen the whole set's size, 0 before any group), and the flags
-  `NETLINK_PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`, `LISTEN_ALL_NSID` (`CAP_NET_BROADCAST` over
-  the namespace owner), `CAP_ACK`, `EXT_ACK`, `GET_STRICT_CHK` (reading one needs room for an int,
-  `EINVAL`); `NETLINK_PKTINFO` adds the control message, `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK`
-  shape error acks across rtnetlink changes and queries, `NETLINK_GENERIC`, nftables and
-  `NETLINK_SOCK_DIAG` (plus `NLMSG_DONE` dump-error extack TLVs), `NETLINK_GET_STRICT_CHK`
-  enforces Linux 6.1/6.8 header/attribute checks and header-based dump filtering, and
-  `NETLINK_NO_ENOBUFS` affects overruns; the others are only recorded; other names and levels
-  `ENOPROTOOPT`.
+- `socket` accepts `SOCK_RAW` or `SOCK_DGRAM` with `NETLINK_ROUTE`, `NETLINK_GENERIC`, `NETLINK_NETFILTER`, `NETLINK_SOCK_DIAG`, or `NETLINK_KOBJECT_UEVENT` (unknown type flags -> `EINVAL`, unsupported base types -> `ESOCKTNOSUPPORT`, unsupported protocols on valid types -> `EPROTONOSUPPORT`), sets `uid`/`gid` and `net` (`None` for boot ns), prunes dead `Kernel::rtnl_sockets`, and registers weakly. `listen`, `accept4`, `shutdown`, and `socketpair` return `EOPNOTSUPP`; `FIONREAD` returns `ENOTTY`.
+- `netlink_bind` requires `>= 12`-byte `AF_NETLINK` address (`EINVAL`), rejects explicit held ports in `(net, protocol)` (`EADDRINUSE`), and requires rebinds to repeat the exact bound `pid` (even `0` fails `EINVAL` once bound). Unbound zero `pid` and `netlink_autobind` call `netlink_alloc_pid`, trying the caller's PID-ns TGID before a shared descending atomic `ROVER` starting at `-4097`. Nonzero `NETFILTER` masks and `ROUTE` groups `30`/`31` require ns-owner `CAP_NET_ADMIN`; binding `0` keeps `s.groups == None`, while nonzero masks replace the low 32 bits preserving groups `33–36` on `ROUTE`. `getsockname` reports `(pid, low32_groups)`.
+- `netlink_connect` handles a 2-byte `AF_UNSPEC` disconnect (`dst_pid = 0, dst_group = 0`) without autobinding; otherwise `netlink_dst` checks `>= 12` bytes/`AF_NETLINK`, selects the lowest 1-based group bit (`0` if empty), requires ns-owner `CAP_NET_ADMIN` when `pid != 0 || group != 0`, autobinds, and saves `(dst_pid, dst_group)`. `getpeername` encodes `dst_pid` and `1 << (dst_group - 1)` (or `0, 0`).
 
-### rtnetlink notifications
+### Socket options
 
-- Every `NETLINK_ROUTE` socket is registered (weakly) in `Kernel::rtnl_sockets`. A send on
-  `NETLINK_ROUTE` first collects the namespaces that have a socket in the link, IPv4/IPv6 address
-  or IPv4/IPv6 route groups (1, 5, 7, 9, 11), the sender included; for a change request
-  (`RTM_NEW`/`DEL`/`SETLINK`, `NEW`/`DELADDR`, `NEW`/`DELROUTE`) `KernelHost::configure`
-  snapshots each watched namespace (plus the caller's own namespace when an address or route
-  request sets `NLM_F_ECHO`)
-  before and after the device layer runs it, even when it fails (a request
-  can change another namespace: moving a link, a veth's peer); a socket ioctl that may change an
-  interface, address or route (`SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDRT`/`SIOCDELRT`) is wrapped the
-  same way.
-- The difference becomes messages in Linux's order: new or changed links (`RTM_NEWLINK`,
-  statistics ignored), addresses gone and new, routes gone and new (an address with the same
-  family, prefix length, interface and addresses, or a route with the same family, destination
-  length, TOS, table, destination and priority, that changed in place is only new, as `ip route
-  replace` is), links gone. `Snapshot::changes` attaches Linux 6.1 header metadata from
-  `NotifyCause`: IPv4 `RTM_NEWADDR`/`RTM_DELADDR` and IPv4+IPv6 `RTM_NEWROUTE`/`RTM_DELROUTE`
-  directly caused by the netlink request copy `(req.seq, sender.pid)` and honour `NLM_F_ECHO`,
-  whereas all link notifications (`RTM_NEWLINK`/`RTM_DELLINK`), side-effect kernel notifications
-  (e.g. routes added by `RTM_NEWADDR`) and IPv6 address notifications keep `seq=0, port=0` and
-  are not echoed. `RTM_NEWROUTE` carries `NLM_F_REPLACE` on an in-place replace with `NLM_F_REPLACE`,
-  `NLM_F_CREATE|NLM_F_APPEND` on append, and `NLM_F_CREATE|NLM_F_EXCL` otherwise (including
-  kernel-added routes). Echoed `(msg, group)` datagrams are queued on the sender before the
-  `NLMSG_ERROR` ACK; after the sender's borrow ends, `rtnl_notify` broadcasts each notification to
-  every registered socket of that namespace that joined the group (skipping the sender for already
-  echoed notifications so subscribed senders do not receive duplicates) and wakes them.
-- All queued messages (rtnetlink notifications, query answers, nftables replies, peer unicast
-  deliveries and mq_notify cookies) are charged `len + 256` bytes against `SO_RCVBUF` (an empty
-  queue still accepts one message); overflow drops the message and, unless `NETLINK_NO_ENOBUFS` is
-  set, records `overrun` (`ENOBUFS`).
+- **`SOL_SOCKET` (`syscall/net.rs`, `net.rs`)**:
+  - Reports `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN`, `SO_ACCEPTCONN` (`0`), `SO_PEERCRED` (`0, -1, -1`), `SO_PEERPIDFD` (`ENODATA`), `SO_PASSCRED` (`>= 4` B on set), `SO_PASSPIDFD` (stored in `SockOpts`, emits no ancillary data), and `SO_ERROR` (consumes `s.overrun.take()` as positive `ENOBUFS`).
+  - `SO_ATTACH_FILTER` validates classic BPF on a temporary host `AF_INET`/`SOCK_DGRAM` socket without capabilities and retains `s.filter`; `SO_GET_FILTER` treats `optlen` as instruction count (`0` queries count, `0 < room < n` -> `EINVAL`, else `n * 8` B); `SO_DETACH_FILTER` clears or returns `ENOENT`; `SO_LOCK_FILTER` permanently blocks attach/detach/unlock/`SO_ATTACH_BPF` (`EPERM`); `SO_ATTACH_BPF` validates `len == 4` and open guest fd (`EBADF`) before returning `EINVAL`.
+  - `SO_RCVTIMEO`/`SO_SNDTIMEO` (plus `*_NEW`) map `<= 0` seconds `< 0` -> `Some(Duration::ZERO)` (immediate expiry, reads back `0`), zero or `>= KTIME_MAX` -> `None`. `SO_RCVBUF` defaults to `212,992` B (`BUF_DEFAULT`), capping plain unsigned input at `212,992` before doubling and flooring at `2,304` (`SO_RCVBUFFORCE` requires init-ns `CAP_NET_ADMIN`, uncapped). Generic/unknown options require `>= 4` B on set before `ENOPROTOOPT`.
+- **`SOL_NETLINK` (`syscall/net.rs`)**: Setters default `< 4` B values to `0`; all 7 flag getters require `room >= 4` (`EINVAL`).
+  - `NETLINK_ADD_MEMBERSHIP`/`DROP_MEMBERSHIP` allocate `s.groups.get_or_insert(0)` *before* checking `1..=ngroups()` (`36` for `ROUTE`, `32` else; `EINVAL`) and `ADD`'s admin check on `ROUTE` groups `30`/`31`; `NETLINK_LIST_MEMBERSHIPS` reports `0` before allocation and `8` (`ROUTE`) or `4` bytes thereafter even when `room == 0`.
+  - `NETLINK_PKTINFO`, `NO_ENOBUFS`, `CAP_ACK`, `EXT_ACK`, `GET_STRICT_CHK`, `BROADCAST_ERROR`, and `LISTEN_ALL_NSID` (requires ns-owner `CAP_NET_BROADCAST` to set or clear) update socket flags/booleans.
 
-### `NETLINK_ROUTE`
+### Send, receive queue, dumps, and poll
 
-- Handled rtnetlink requests require `NLM_F_REQUEST` (and `ty >= NLMSG_MIN_TYPE`); messages without
-  it are skipped and acked with 0 only on `NLM_F_ACK`.
-- Change requests (`NEW`/`DEL`/`SET` for links, addresses, routes) need `CAP_NET_ADMIN` over the
-  namespace owner and go to `kernel/netns`'s device layer; other change types Linux 6.1 knows (up
-  to `RTM_MAX`) are `EPERM` without it and `EOPNOTSUPP` with it (host interfaces cannot be
-  changed; requests that change nothing succeed). Errors are acked through `ack_ext`, successes
-  only on `NLM_F_ACK`.
-- Queries: link dumps (filtered by master and kind; under `NETLINK_GET_STRICT_CHK`, validates
-  16-byte `ifinfomsg` with zeroed fields and strict allowed attributes `IFLA_MASTER`,
-  `IFLA_LINKINFO`, `IFLA_EXT_MASK`, `IFLA_TARGET_NETNSID`), single links by index or name
-  (validating 16-byte `ifinfomsg` and attribute sizes: `ERANGE`/`EINVAL`, `ENODEV`), address dumps
-  (per family, IPv4 first; under `NETLINK_GET_STRICT_CHK`, validates 8-byte `ifaddrmsg`, filters
-  by `ifa_index` with `NLM_F_DUMP_FILTERED` or `ENODEV`, rejects unknown/leftover attributes),
-  single IPv6 `RTM_GETADDR` (validating 8-byte `ifaddrmsg` and 16-byte `IFA_LOCAL`/`IFA_ADDRESS`
-  with `EINVAL`/`ERANGE`/`EADDRNOTAVAIL`; non-IPv6 `EOPNOTSUPP`), route dumps (per family; under
-  `NETLINK_GET_STRICT_CHK`, validates 12-byte `rtmsg` flags/fields and strict attributes, filters
-  by `rtm_table`/`RTA_TABLE`, `rtm_protocol`, `rtm_type`, `RTA_OIF`, and `RTM_F_CLONED`, returning
-  `ENOENT` for missing per-family tables and `ENODEV` for unknown `RTA_OIF`) and `ip route get`
-  (built by `kernel/route`, validating 12-byte `rtmsg` and IPv4/IPv6 attribute lengths: `ERANGE`
-  for short IPv4 `RTA_DST`/`RTA_SRC`/`RTA_FLOW`/u32 attrs and IPv6 `RTA_IIF`/u32 attrs, `EINVAL`
-  for short IPv6 `RTA_DST`/`RTA_SRC`, using leading bytes when oversized), rule dumps (under
-  `NETLINK_GET_STRICT_CHK`, validates 12-byte zeroed `fib_rule_hdr` and no attributes;
-  `NLMSG_DONE` with `-EAFNOSUPPORT` for families without rules), nsid (by pid or fd, validating
-  4-byte `NETNSA_*` attributes with `ERANGE`), neighbour dumps (empty; under
-  `NETLINK_GET_STRICT_CHK`, validates 12-byte `ndmsg` and `NDA_IFINDEX`/`NDA_MASTER`/
-  `NDA_FLAGS_EXT`) and single neighbour gets (validating header length, `ndm_state`/`ndm_type`,
-  family `EAFNOSUPPORT`, `NDA_DST` length `EINVAL` and ifindex `ENODEV`/`EINVAL` before `ENOENT`);
-  others `EOPNOTSUPP`; all query errors honour `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` (dump
-  errors return `NLMSG_DONE` with negative errno and optional extack TLV); control messages are
-  acked only on `NLM_F_ACK`.
-- Link, address, route, rule and neighbour dumps are queued as resumable `DumpMessages` (keeping
-  Linux 6.1's per-family section boundaries and trailing `NLMSG_DONE` section) and packed on
-  demand to each `recv`/`recvmsg` buffer size (capped at 32 KiB), so both small buffers (e.g.
-  512 B) and page-sized buffers (Go's `syscall.NetlinkRIB`, behind `net.Interfaces`) receive whole
-  multipart messages without losing entries.
-- In the initial namespace interfaces and addresses come from the host's `getifaddrs` (MTU fixed,
-  MAC from `AF_PACKET` entries, host statistics and queue length) plus its virtual devices; new
-  namespaces see only their own devices, with zero statistics and a queue length of 1000.
+- `netlink_send` caps `sendto`/`sendmsg`/`rw` payloads at `MSG_MAX = 1 MiB` (`sendmsg` copies up to `4,096` control bytes beforehand so bad `msg_control` faults), resolves nonempty `addr` via `netlink_dst` or reuses connected `(dst_pid, dst_group)`, autobinds, and routes:
+  1. `dst_group != 0` -> silently consumes (`Ok(len)`), even if `dst_pid != 0`.
+  2. `dst_pid != 0` -> enqueues `(data, 0)` directly (self) or onto peer (`ECONNREFUSED` if missing; drops silently if peer queue full while still waking peer).
+  3. `dst_pid == 0 && dst_group == 0` -> `ROUTE`/`GENERIC`/`SOCK_DIAG` split messages on `len.next_multiple_of(4)` (stopping on `len < 16` or past end); `NETFILTER` receives the whole datagram; `KOBJECT_UEVENT` silently consumes.
+- `enqueue_item` charges `256 B` (`SKB_OVERHEAD`) overhead, skips empty dumps (queuing 0-byte `Datagram`s), admits the first item on an empty FIFO above `SO_RCVBUF`, else drops over-budget items and latches `overrun` unless `NETLINK_NO_ENOBUFS` is active, incrementing `arrivals` on enqueue.
+- `NetlinkSocket::dequeue(max, peek)` returns full `Datagram`s (clearing charge on `!peek`), packs `DumpMessages` up to `min(max, 32768)` through section end (always `>= 1` message), or packs `SetElemDump` elements up to `min(max, 3776)` (sharing empty `NEWSETELEM` + 20 B `NLMSG_DONE` when fitting `max`). Partial dump reads release consumed bytes and bump `arrivals` (`EPOLLET`); final drain pops and clears overhead without bumping `arrivals`; `peek` preserves cursor, charge, and `arrivals`.
+- `recv_with`/`recv_into` check `s.overrun.take()` (`ENOBUFS`) *before* `dequeue` (even on `MSG_PEEK`), set `MSG_TRUNC` when truncated and return full selected length when input `MSG_TRUNC` is set (`0`-byte `MSG_PEEK | MSG_TRUNC` sizes the first unit), emit PID `0` source + `NETLINK_PKTINFO` + `SCM_CREDENTIALS` (`0`, `uid_out(0)`, `gid_out(0)`), and set `MSG_CTRUNC` on cmsg truncation/fault. `MSG_DONTWAIT`/`MSG_ERRQUEUE` force nonblocking; empty blocking reads fix deadline once and wait via `Cx::wait_objects`. `readiness` = `POLLOUT | (POLLIN if queued) | (POLLERR if overrun)`; `arrivals` = `[s.arrivals, 0]`.
+- `mq_notify(SIGEV_THREAD)` stores `(sock, 32 B cookie)` (`syscall/mqueue.rs`); `mq_timedsend` consumes the one-shot registration before calling `send_cookie`, which ignores `enqueue` failure while unconditionally calling `request_wake_object`.
 
-### `NETLINK_GENERIC`, `NETLINK_SOCK_DIAG` and the others
+### Route queries, strict validation, and notifications
 
-- `NETLINK_GENERIC`: `nlctrl` only, modelled on 6.8 (the differential tests run on a 6.8 host,
-  where 6.1 would report a different maxattr): a short header `EINVAL`, invalid `CTRL_ATTR_*`
-  sizes `ERANGE`, unknown families `ENOENT`, with all errors honouring `NETLINK_CAP_ACK` and
-  `NETLINK_EXT_ACK` (including `NLMSGERR_ATTR_OFFS` for unknown `CTRL_ATTR_OP`); `GETFAMILY`
-  resolves `CTRL_ATTR_FAMILY_NAME` over `CTRL_ATTR_FAMILY_ID` when both are given; `GETPOLICY`
-  (dump only) checks `CTRL_ATTR_FAMILY_ID` before `CTRL_ATTR_FAMILY_NAME` (`EINVAL` without a
-  family, `ENOENT` for another family or unknown `CTRL_ATTR_OP`) and dumps `nlctrl`'s own Linux
-  6.8 operation policies; the `GETFAMILY` and `GETPOLICY` dumps are resumable and share a datagram
-  with `NLMSG_DONE` when both fit in the caller's buffer (splitting across receives otherwise).
-- `NETLINK_SOCK_DIAG` answers as 6.1 does without any family diag module (`sock_diag_rcv_msg`):
-  the old `TCPDIAG_GETSOCK`/`DCCPDIAG_GETSOCK` `EOPNOTSUPP`; `SOCK_DIAG_BY_FAMILY` and
-  `SOCK_DESTROY` `EINVAL` for a body under two bytes or a family at or past `AF_MAX` (46), else
-  `ENOENT`; other types `EINVAL`; each as an error ack honouring `NETLINK_CAP_ACK`, non-requests
-  and control messages acked only on `NLM_F_ACK`. iproute2's ss takes `ENOENT`/`EOPNOTSUPP` there
-  silently and reads `/proc/net` instead.
-- `NETLINK_NETFILTER` goes to nftables (`kernel/nft`). `NETLINK_KOBJECT_UEVENT` never receives.
+- `KernelHost::links` merges `netdev::base` (`txqlen` via hal, `1,000` fallback; `65,536`/`1,500` fixed MTU) and `netdev::views`, allocating cross-ns peer NSIDs via `netdev::nsid_alloc`. `netdev::tables` merges virtual and host/`lo` routes.
+- `ROUTE` requires `NLM_F_REQUEST` and `ty >= 16` (`RTM_MAX = 123`, `RTNLGRP_MAX = 36`; unimplemented non-GET types in `16..=123` return `EPERM` without `CAP_NET_ADMIN`, else `EOPNOTSUPP`), treats *either* `NLM_F_DUMP` bit as dump, and invokes `KernelHost::configure` -> `netdev::request` first (`configure_host_link` accepts no-op `IFLA_IFNAME`/`IFLA_MTU`/`CHANGEABLE`-delta-0 on boot host links, rejecting real changes with `EOPNOTSUPP`). `NLMSG_ERROR` caps (`NLM_F_CAPPED`) ACKs and `NETLINK_CAP_ACK` errors and attaches `NLMSGERR_ATTR_MSG`/`OFFS` under `NETLINK_EXT_ACK`.
+- **Dumps & single queries**: Link/addr/route/empty-neigh dumps put `NLMSG_DONE` in a trailing section (`NLM_F_DUMP_FILTERED` on strict filtered `GETADDR` / active strict `GETROUTE`, unmarked on `GETLINK`), while `RTM_GETRULE` uses `DumpMessages::with_done` to pack `DONE` with the final rules (`AF_MAX = 46`). Strict walkers (`route::attrs_strict`) reject nonzero padding/header fields and leftover attr bytes:
+  - **Links**: filters `IFLA_MASTER` + `IFLA_LINKINFO` kind; single `GETLINK` checks `index > 0` before `IFLA_IFNAME`.
+  - **Addresses**: strict `IFA_TARGET_NETNSID` validated (`u32`) and discarded; single `GETADDR` IPv6-only (`IFA_LOCAL` > `IFA_ADDRESS`).
+  - **Routes**: strict dump (`RTA_TABLE`/`RTA_OIF`/`RTM_F_CLONED`) sets `NLM_F_DUMP_FILTERED` on all strict records and checks missing `OIF` (`-ENODEV`) / missing table (`-ENOENT`); single `route::get` uses `ERANGE` on short IPv4 `RTA_DST`/`RTA_SRC` vs `EINVAL` on IPv6 (`ERANGE` on short `GATEWAY`/`PREFSRC`/`IIF` in both).
+  - **NSIDs & Neighbours**: `RTM_GETNSID` prefers `PID` > `FD` (`KernelHost::net_of`, read-only `netdev::nsid`, `-1` if unassigned, `TARGET_NSID` rejected with `EINVAL`); `GETNEIGH` dump returns `DONE(0)`, while single `GETNEIGH` validates `16..28` header (`EINVAL` compatibility exception) and `NDA_DST` before `EAFNOSUPPORT`, ending in `ENOENT`.
+- **Notifications**: `rtnl_watched` deduplicates namespaces with `NETLINK_ROUTE` members of groups `1, 5, 7, 9, 11`. `Snapshot::changes` emits `NEWLINK` (ignoring `IFLA_STATS*`), `DELADDR`/`NEWADDR` (`addr_identity`), `DELROUTE`/`NEWROUTE` (`route_identity`; `NLM_F_REPLACE` / `CREATE|APPEND` / `CREATE|EXCL` flags), and `DELLINK`. Only direct IPv4-addr and route changes carry `(seq, port, echo)` (links, IPv6 addrs, and indirect changes have zero seq/port and no echo). `rtnl_notify` and `nft_notify` share `notify_netlink` (pruning `rtnl_sockets`, dropping borrows before `request_wake_object`). `CHANGING_IOCTLS` (15 ioctls) wraps `socket_ioctl`, and `write_proc` wraps `NetConf` `disable_ipv6` via `rtnl_snapshot_ns`/`rtnl_notify_ns` (`seq = 0, port = 0`).
+
+### nftables, generic netlink, and `SOCK_DIAG`
+
+- `KernelHost::netfilter` supplies `proc_pid` and NUL-trimmed `comm` to `nft::handle_with_notes`, triggering `forward_all` when boot-ns `nft.generation` changes and broadcasting `NftNote`s on `NFNLGRP_NFTABLES` (group `7`) via `nft_notify`.
+- `generic_request` requires *both* `NLM_F_DUMP` bits, models `nlctrl` (`ID = 16`, `version = 2`, `2` ops, `notify` group), resolves `name` before `ID` on `GETFAMILY` and `ID` before `name` on dump-only `GETPOLICY` (`NLMSGERR_ATTR_OFFS` on unknown op), validates numeric prefixes/16 B names (`ERANGE`), and packs `DONE` via `DumpMessages::with_done`.
+- `sock_diag_request` rejects `TCPDIAG_GETSOCK`/`DCCPDIAG_GETSOCK` (`EOPNOTSUPP`), returns `EINVAL` on `SOCK_DIAG_BY_FAMILY`/`SOCK_DESTROY` with `< 18 B` or `family >= AF_MAX (46)` else `ENOENT`, and honors `CAP_ACK` without extack.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/net`: the socket syscalls dispatch netlink sockets here (creation, names, options,
-  send, recv, readiness), and its ioctl path runs the changing ioctls between `rtnl_watched` and
-  `rtnl_notify`.
-- `kernel/netns`: the device layer calls `configure_host_link` and builds netlink messages with
-  `message` and `attr`; `kernel/nft` uses the same encoding for ruleset replies.
-- `kernel/route`: `route.rs` encodes route messages with `message` and `attr`.
-- `kernel/ipc`: mq_notify queues `SIGEV_THREAD` cookies on a netlink socket.
-- `kernel/poll` through `kernel/net`'s readiness.
+- `kernel/net` (socket dispatch, ioctl brackets, legacy route ioctl builders), `kernel/poll` (`readiness`, `arrivals`, `wake_objects`), `kernel/fileio` (`write_proc` `disable_ipv6`), `kernel/sysfs` (`operstate`), `kernel/ipc` (`mq_notify(SIGEV_THREAD)` cookie delivery), `kernel/netns` (`configure_host_link`, `attr`), `kernel/route` (`attr`), `kernel/nft` (`message`, `attr`, `NetlinkItem`/`DumpMessages`).
 
 ### Outbound
 
-- `kernel/net`: `SockOpts`, the timeout parser, traffic counters for link statistics, and the
-  inbound forwarding hooks (`forward_all`) after an initial-namespace ruleset change.
-- `kernel/route`: `route_message`, `get` and `rule_messages`.
-- `kernel/netns`: `netdev::{request, base, views, tables, interfaces, nsid, nsid_alloc}`.
-- `kernel/nft`: `nft::handle`.
-- `appine_hal::net` (`interfaces` through `getifaddrs`, `tx_queue_len`); credentials
-  (`ns_capable`); the kernel's waits and wake objects.
+- `kernel/net` (`SockOpts`, `timeval`, `traffic`, `forward_all`), `kernel/route` (`attrs`, `attrs_strict`, `host_routes`, `route_message`, `get`, `rule_messages`), `kernel/netns` (`netdev::{request, base, views, tables, interfaces, nsid, nsid_alloc}`, link/addr encoders, `forwarding_v4`/`route_localnet_v4`), `kernel/nft` (`handle_with_notes`, `SetElemDump`, `NFNLGRP_NFTABLES`), `kernel/cred` / `kernel/pidns` / `kernel/process` / `hal`.
 
 ## Invariants and gotchas
 
-- Netlink replies are snapshots taken at send time; notifications are differences between
-  snapshots, so what a request changes counts, not how (several steps of one request collapse,
-  and a namespace nobody listens to is never snapshotted).
-- Notifications are queued only after the sender's borrow ends, and `rtnl_watched` skips sockets
-  it cannot borrow.
-- Every `NETLINK_ROUTE` send walks `rtnl_sockets`, and each change request with a listener renders
-  the watched namespaces' link, address and route messages twice.
+- `Kernel::rtnl_sockets` indexes all 5 netlink protocols (`notify_netlink` must drop each socket borrow before `request_wake_object` and `notify_proto` returns `true` on group match even if queue admission drops the message).
+- Failed `ADD_MEMBERSHIP`/`DROP_MEMBERSHIP` leaves `s.groups = Some(0)`, switching `NETLINK_LIST_MEMBERSHIPS` size from `0` to `4`/`8`; `Snapshot::changes` collapses intermediate steps and deduplicates `kept` by `route_identity`; strict `RTM_GETROUTE` dumps mark all records `NLM_F_DUMP_FILTERED` even when unfiltered while `DONE` checks `f.active()`.
 
 ## Confirmed bugs / technical debt
 
-- **Only rtnetlink link, address and route changes are notified:** groups other than rtnetlink's
-  link, address and route ones (neighbours, rules, netconf, nsid, other protocols) never receive
-  anything; changes made through sysctls (`disable_ipv6`) or to the host's own interfaces (boot
-  namespace) are not notified.
+- Group sends (`dst_group != 0`) return `Ok(len)` without delivering; peer unicast delivers with kernel metadata (`pid = 0`, `uid_out(0)`, `gid_out(0)`).
+- Only `ROUTE` groups `{1, 5, 7, 9, 11}` and `NFNLGRP_NFTABLES` produce events (`neigh`/`rule`/`NETCONF`/`NSID`/conntrack/hotplug absent; `disable_ipv6` omits `NETCONF` and `IFLA_AF_SPEC`).
+- `link_message` omits `IFLA_AF_SPEC` and HAL hardcodes host MTU (`65,536`/`1,500`); strict link/addr dumps validate `TARGET_NETNSID` and ignore it; header-only single `GETNEIGH` keeps its pinned `EINVAL` exception.
+- Classic BPF socket filters validate and read back via `SO_ATTACH_FILTER`/`SO_GET_FILTER`/`SO_LOCK_FILTER`, but receive paths never execute `s.filter`.
+- `mq_notify(SIGEV_THREAD)` consumes the one-shot registration even when `n.enqueue` drops the cookie on a full queue.
 
 ## Open questions
 
@@ -260,5 +101,4 @@ None.
 
 ## To verify
 
-- "Byte-identical to Linux" for link, address, route and rule messages beyond the differential
-  cases that compare dumps: link messages omit `IFLA_AF_SPEC` and use a fixed MTU.
+Full link/address wire parity across target interfaces needs native captures (`tests/diff/compat.sh` checks selected attributes and strips `cstamp`/`tstamp`).

@@ -12,6 +12,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -19,6 +20,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileNotFoundException
@@ -441,6 +443,19 @@ class MachineTest {
         }
     }
 
+    @Test
+    fun bashRecallsHistoryAfterForcedStop() = withAlpineStore("store-bash-history") { store ->
+        withMachine(store) { machine ->
+            // Keep the kill itself out of history so Up recalls the completed command.
+            val output = login(machine, "HISTCONTROL=ignorespace\nprintf 'history-%s\\n' recalled\n kill -KILL \$\$\n")
+            assertTrue(output, "\nhistory-recalled\n" in plain(output))
+        }
+        withMachine(store) { machine ->
+            val output = plain(login(machine, "\u001b[A\nexit\n"))
+            assertTrue(output, "\nhistory-recalled\n" in output)
+        }
+    }
+
     /**
      * A system imported from Alpine logs in with bash (the android/setup map): root's shell is
      * /bin/bash, and while the packages the app bundles are missing (moved away here) the login
@@ -603,6 +618,119 @@ class MachineTest {
             Native.stop(machine)
             store.deleteRecursively()
         }
+    }
+
+    /**
+     * Obstructed per-start configuration paths on an existing store must degrade independently
+     * without blocking unaffected configuration writes or kernel startup, while fresh imports
+     * still fail fast.
+     */
+    @Test
+    fun degradedPerStartConfigAllowsExistingStoreToBoot() = withAlpineStore("store-degraded-start") { store ->
+        fun read(path: String) = Native.readFile(store, path)
+        fun readText(path: String) = read(path)?.decodeToString()
+        fun prepare(
+            importing: Boolean,
+            onFailure: (String, IOException) -> Unit = { _, e -> throw e },
+        ) = Rootfs.prepareStart(
+            context = context,
+            store = store,
+            distro = Rootfs.Distro.ALPINE,
+            gpu = true,
+            browserConfiguration = "12345\ntoken\n",
+            importing = importing,
+            onFailure = onFailure,
+        )
+
+        withMachine(store) { machine ->
+            checkedShell(
+                machine,
+                "rm -rf /etc/network/interfaces /etc/containers /var/cache/appine/doas.apk " +
+                    "/var/lib/appine/bash-startup-done /etc/skel /root/.bash_profile /root/.bashrc " +
+                    "/usr/local/bin/appine-gpu /usr/local/libexec/appine-open-url /usr/local/bin/xdg-open " +
+                    "/etc/appine/browser /var/lib/appine/zsh-rc-hook-done && " +
+                    "mkdir -p /etc/doas.d /etc/appine /var/cache/appine /var/lib/appine && " +
+                    "printf 'permit persist :wheel\\n' > /etc/doas.d/20-wheel.conf && " +
+                    "ln -s /tmp/missing-containers /etc/containers && " +
+                    "ln -s /tmp/missing-doas /var/cache/appine/doas.apk && " +
+                    "ln -s /tmp/missing-skel /etc/skel && " +
+                    "ln -s /tmp/missing-browser /etc/appine/browser && " +
+                    "ln -s /tmp/missing-zsh-done /var/lib/appine/zsh-rc-hook-done",
+            )
+        }
+        val oldProfile = """
+            cat /etc/motd 2>/dev/null
+            export TERM=xterm-256color
+            export LANG=C.UTF-8
+            export NMAP_UNPRIVILEGED=1
+            PS1='\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
+
+        """.trimIndent()
+        Native.writeFile(store, "/etc/profile.d/appine.sh", oldProfile.toByteArray(), 420, true)
+
+        assertThrows(IOException::class.java) { prepare(importing = true) }
+        // Fresh import stopped at the first failure (/etc/containers) before running later steps.
+        assertEquals("permit persist :wheel\n", readText("/etc/doas.d/20-wheel.conf"))
+        assertNull(read("/root/.bash_profile"))
+        assertNull(read("/usr/local/bin/appine-gpu"))
+        assertNull(read("/usr/local/libexec/appine-open-url"))
+        assertEquals(oldProfile, readText("/etc/profile.d/appine.sh"))
+
+        // Remove /etc/network/interfaces written before the importing=true abort so the degraded
+        // run below genuinely proves ensureNetworkConfig ran.
+        withMachine(store) { machine -> checkedShell(machine, "rm -f /etc/network/interfaces") }
+        assertNull(read("/etc/network/interfaces"))
+
+        val failedSteps = mutableListOf<String>()
+        var bridgeClosed = false
+        var openRcDone = true
+        val bridge = prepareStartBridge(
+            importing = false,
+            onFailure = { step, _ -> failedSteps.add(step) },
+            openBridge = { Closeable { bridgeClosed = true } },
+            configure = { _, onFailure ->
+                val prep = prepare(importing = false, onFailure = onFailure)
+                openRcDone = prep.openRcDone
+                prep.browserReady
+            },
+        )
+        assertNull(bridge)
+        assertFalse(openRcDone)
+        assertTrue("browser bridge must close when /etc/appine/browser cannot be written", bridgeClosed)
+        val expectedFailures = listOf(
+            "/etc/containers/containers.rootless.conf.d/appine.conf",
+            "/var/cache/appine/doas.apk",
+            "/etc/skel/.bash_profile",
+            "/etc/skel/.bashrc",
+            BrowserBridge.CONFIG_PATH,
+            "/var/lib/appine/zsh-rc-hook-done",
+        )
+        assertTrue(failedSteps.toString(), failedSteps.containsAll(expectedFailures))
+
+        // Unaffected helpers and sibling sub-steps still applied cleanly.
+        assertTrue(readText("/etc/network/interfaces")!!.contains("iface lo inet loopback"))
+        assertTrue(readText("/etc/doas.d/20-wheel.conf")!!.contains("ENV=/etc/profile.d/appine.ashrc"))
+        assertNotNull(read("/root/.bash_profile"))
+        assertNotNull(read("/root/.bashrc"))
+        assertNull(read("/var/lib/appine/bash-startup-done"))
+        assertNotNull(read("/usr/local/bin/appine-gpu"))
+        assertNotNull(read("/usr/local/libexec/appine-open-url"))
+        assertNotNull(read("/usr/local/bin/xdg-open"))
+        assertTrue(readText("/etc/profile.d/appine.sh")!!.contains("appine.bashrc"))
+
+        // The degraded store still boots a working repair shell, and an obstructed marker does not
+        // re-seed deleted dotfiles or abort startup.
+        withMachine(store) { machine ->
+            assertEquals("degraded-ok\n", checkedShell(machine, "echo degraded-ok"))
+            checkedShell(
+                machine,
+                "rm -f /root/.bashrc && ln -s /tmp/missing-done /var/lib/appine/bash-startup-done",
+            )
+        }
+        val markerFailures = mutableListOf<String>()
+        Rootfs.ensureBashStartup(store) { step, _ -> markerFailures.add(step) }
+        assertEquals(listOf("/var/lib/appine/bash-startup-done"), markerFailures)
+        assertNull(read("/root/.bashrc"))
     }
 
     /** Offline procps-ng install is independent of bash, retries failures, and respects removal. */
@@ -1391,6 +1519,38 @@ class MachineTest {
     }
 
     @Test(timeout = 60000)
+    fun manualMirrorSelectionChecksTheLiveConfiguration() = withAlpineStore("manual-mirror") { store ->
+        val distro = Rootfs.Distro.ALPINE
+        val path = distro.sourcesPath
+        withMachine(store) { machine ->
+            fun current() = Rootfs.packageSources(machine, distro)
+            fun select(mirror: Rootfs.Mirror, from: Rootfs.PackageSources) =
+                Rootfs.applyMirror(machine, distro, mirror, from)
+
+            val imported = current()
+            assertEquals(Rootfs.Mirror.OFFICIAL, imported.mirror)
+            assertTrue(select(Rootfs.Mirror.USTC, imported))
+            val ustc = current()
+            assertEquals(Rootfs.Mirror.USTC, ustc.mirror)
+            checkedShell(machine, "echo '# extra repository' >> $path")
+            assertNull(current().mirror)
+            assertFalse(select(Rootfs.Mirror.TUNA, ustc))
+            assertTrue(checkedShell(machine, "cat $path").endsWith("# extra repository\n"))
+            assertTrue(select(Rootfs.Mirror.TUNA, current()))
+            checkedShell(machine, "mv $path $path.original && ln -s $path.original $path")
+            val link = current()
+            assertNull(link.mirror)
+            assertTrue(select(Rootfs.Mirror.ALIYUN, link))
+            checkedShell(machine, "test ! -L $path && grep -q tsinghua $path.original && grep -q aliyun $path")
+            checkedShell(machine, "rm $path")
+            val missing = current()
+            assertNull(missing.mirror)
+            assertTrue(select(Rootfs.Mirror.OFFICIAL, missing))
+            assertEquals(imported, current())
+        }
+    }
+
+    @Test(timeout = 60000)
     fun mirrorSelectionFallsBackToOfficialSources() = withTempStore("mirror-fallback") { store ->
         val distro = Rootfs.Distro.ALPINE
         val (official, tuna, ustc) = distro.mirrors
@@ -1415,6 +1575,12 @@ class MachineTest {
             withMachine(store.path) { machine ->
                 val uris = checkedShell(machine, "grep '^URIs:' /etc/apt/sources.list.d/debian.sources")
                 assertEquals("URIs: http://$mirror/debian\nURIs: http://$mirror/debian-security\n", uris)
+                val current = Rootfs.packageSources(machine, distro)
+                assertEquals(Rootfs.Mirror.TUNA, current.mirror)
+                assertTrue(Rootfs.applyMirror(machine, distro, Rootfs.Mirror.ALIYUN, current))
+                val host = Rootfs.Mirror.ALIYUN.debianHost
+                assertEquals("URIs: http://$host/debian\nURIs: http://$host/debian-security\n",
+                    checkedShell(machine, "grep '^URIs:' " + distro.sourcesPath))
             }
         }
     }
@@ -1493,7 +1659,7 @@ class MachineTest {
             if (!listens.isNullOrEmpty()) break
             Thread.sleep(50)
         }
-        assertEquals("nc\t$port\t$hostPort", listens?.singleOrNull())
+        assertEquals("$port\t$hostPort\t*\t0\tnc", listens?.singleOrNull())
         // nc does not close the connection after reading all of stdin: close it once read, so nc
         // exits
         Socket("127.0.0.1", hostPort).use { s ->

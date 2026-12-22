@@ -4,7 +4,6 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.InsetDrawable
 import android.util.TypedValue
@@ -52,6 +51,9 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         /** Open a session. */
         fun newTab()
 
+        /** Open the Wayland graphical display when at least one GUI window is mapped. */
+        fun openDisplay() {}
+
         /** Open the overflow menu at [anchor]. */
         fun menu(anchor: View)
     }
@@ -85,7 +87,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     /** Brings the current tab back into view a while after the row was scrolled away from it. */
     private val returnToCurrentTab = Runnable { revealCurrentTab() }
 
-    private var surfaceColor = Color.BLACK
+    private var surfaceColor = context.terminalBackground()
     private val buttonsBackground = surfaceColor.toDrawable()
 
     /** The buttons and the other tabs' numbers. */
@@ -157,9 +159,12 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     private val closeButton = context.terminalIconButton(R.drawable.ic_close, R.string.close_tab) { target.closeCurrent() }
     private val addButton = context.terminalIconButton(R.drawable.ic_add, R.string.new_tab) { target.newTab() }
     private val menuButton = context.terminalIconButton(R.drawable.ic_more, R.string.more_options) { target.menu(it) }
+    private val displayButton = context.terminalIconButton(R.drawable.ic_display, R.string.open_display) { target.openDisplay() }.apply {
+        visibility = View.GONE
+    }
 
     /**
-     * Close, new session and menu over the row's end. Opaque but for the part the fade reaches into,
+     * Close, new session, graphical display and menu over the row's end. Opaque but for the part the fade reaches into,
      * so the tabs under the buttons are hidden, and taking every touch there, so a tab under the
      * hidden × cannot be tapped; TalkBack skips the group and reads each button.
      */
@@ -173,6 +178,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         addView(closeButton, item())
         addView(addButton, item())
+        addView(displayButton, item())
         addView(menuButton, item())
     }
 
@@ -185,7 +191,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
 
     init {
         setBackgroundColor(surfaceColor)
-        scroll.setPadding(0, 0, buttons.childCount * dp(ITEM_DP), 0)
+        scroll.setPadding(0, 0, visibleButtonCount() * dp(ITEM_DP), 0)
         addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply { marginStart = dp(ITEM_DP) })
         addView(listButton, LayoutParams(dp(ITEM_DP), LayoutParams.MATCH_PARENT, Gravity.START))
         addView(buttons, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT, Gravity.END))
@@ -206,7 +212,11 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         closeButton.imageTintList = tint
         addButton.imageTintList = tint
         menuButton.imageTintList = tint
+        displayButton.imageTintList = tint
     }
+
+    private fun visibleButtonCount(): Int =
+        (0 until buttons.childCount).count { buttons.getChildAt(it).visibility != View.GONE }
 
     /** [BAR_DP] tall, whatever the parent offers. */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -266,6 +276,14 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         if (listButton.visibility == visibility) return
         listButton.visibility = visibility
         scroll.updateLayoutParams<LayoutParams> { marginStart = if (visible) dp(ITEM_DP) else 0 }
+        scroll.post { revealCurrentTab() }
+    }
+
+    fun setDisplayVisible(visible: Boolean) {
+        val visibility = if (visible) View.VISIBLE else View.GONE
+        if (displayButton.visibility == visibility) return
+        displayButton.visibility = visibility
+        scroll.setPadding(0, 0, visibleButtonCount() * dp(ITEM_DP), 0)
         scroll.post { revealCurrentTab() }
     }
 

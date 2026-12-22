@@ -1,404 +1,124 @@
 # engine/dbt Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/engine/dbt.md` for the paired decision history (decisions from before the split remain in `.agents/decisions/engine.md`: D6–D10, D13–D16, D18, D23, D25, D27–D29, and the Tier 1 halves of D2, D5, D17, D20, D22 and D24).
+> See `.agents/decisions/engine/dbt.md` for the paired decision history (pre-split decisions for `engine/dbt-opt` and `engine/dbt-cache` remain there; pre-split Tier 1 decisions remain in `.agents/decisions/engine.md`: D6–D10, D13–D16, D18, D23, D25, D27–D29, and Tier 1 halves of D2, D5, D17, D20, D22, and D24).
 >
-> Verified: 2026-11-23 (full mapping: 5 research concerns; 18 claims checked by 3 independent verifiers — 15 confirmed and 3 partial, all corrected below; bugs and debts recorded)
->
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: reclaim pooled instances, detached threads and template arena pages under memory pressure)
+> Verified: 2026-12-21 (full refresh: 16 claims independently verified — 10 confirmed, 5 partial patched, 1 refuted patched)
 
 ## Responsibilities
 
-`engine/dbt` is Appine's Tier 1 same-ISA dynamic binary translator for guest aarch64 user code:
+`engine/dbt` is Appine's Tier 1 same-ISA AArch64 dynamic binary translator core (`core/engine/src/c/{dbt,dbt_translate,dbt_group,dbt_routines}.c`, `emit.h`, core/shared `dbt_internal.h`, Tier 1 core/dispatcher parts of `include/appine/engine.h` and `src/lib.rs`, and `tests/dbt{,/guest}.rs`):
 
-- translating guest basic blocks into a shared W^X code cache: ALU, FP, NEON and barrier
-  instructions are copied verbatim (renaming stolen registers), memory accesses get inline
-  soft-TLB checks with grouped same-base/affine/`M_REG` checks and a shared out-of-line refill
-  routine, canonical constant-stride and register-stride self-loops get guarded strip-mined native
-  fast loops, and blocks link directly or through per-thread jump caches and a shadow return stack;
-- executing translated code under `engine`'s host fault guard, accelerating registered libc memops
-  through in-cache same-page helpers and page-validated host routines, re-entering Tier 0 for any
-  untranslated instruction, and keeping exceptions precise;
-- lock-free translation-table lookups, batched forwarding-stub retirement, content-based and
-  `ic ivau` invalidation, the process-global template arena, instance/thread pooling with stale
-  reuse and lazy page revival, code-group sharing (`DbtSpace` / `Dbt`), and periodic unmapping of
-  written code pages.
-
-Root: `core/engine/src/c/dbt.c`, `core/engine/src/c/dbt_internal.h`,
-`core/engine/src/c/dbt_translate.c`, `core/engine/src/c/dbt_group.c`,
-`core/engine/src/c/dbt_loop.c`, `core/engine/src/c/dbt_routines.c`,
-`core/engine/src/c/dbt_cache.c`, `core/engine/src/c/emit.h`, the Tier 1 section of
-`core/engine/include/appine/engine.h`, the `Tier 1` section of `core/engine/src/lib.rs`
-(`DbtStats`, `DbtRegs`, `DbtMemop`, `DbtSource`, `DbtSpace`, `Dbt`, `trim_dbt_pool`,
-`unmap_written_code`, `written_code_bytes`), and `core/engine/tests/dbt.rs`.
-
-Outside the module: the Tier 0 interpreter and whitelist semantic reference, CPU state layout,
-native stubs, CPU features, the host fault guard and `tests/lockstep` (`engine`); the radix page
-table, TLB/STLB layout and code-group policy (`kernel/mmu`); tier selection and the guest run loop
-(`kernel/process`); libc memop discovery, `APPINE_DBT_REGS` parsing and Go build-ID detection
-(`kernel/exec`); periodic `unmap_written_code`, `written_code_bytes` accounting and `trim_dbt_pool`
-triggers (`kernel/oom`).
+- Translating blocks (`<= 1023` insns, `<= 1` 4 KiB crossing, forward-branch folding, leaf-`BL` inlining) under `DbtRegs::{Default,Go}`, lazy FP/SIMD, Tier 0 parity, `konst`/`affine` tracking, `.rodata`/`GNU_RELRO` folding, dead-`ADRP` elision, inline soft-TLB/grouped checks with 2 MiB STLB refill, barriers, sysregs, and atomics.
+- Executing `appine_dbt_run`/`dbt_run` under `engine`'s fault guard with per-CPU jump cache, 64-entry shadow return stack, single/MT batch installs, 1-word `R_CHAIN` sites with top-down cold stubs, `nthreads`-gated relinking, libc memops, and `!DBT_SUPPORTED` stubs.
+- Managing `DbtSpace`/`Dbt` lifecycle, pooling, `share`/`unshare`/`retire_outside`, `private_only` isolation, source/memop/RO registration, `reserve_table`, `cancel_bg_prewarm`, `seal_startup`, and `trim_dbt_pool`/`unmap_written_code`/`written_code_bytes`.
+- Outside the module: 256 MiB W^X dual-arena cache, veneers, lock-free table, flush/revival, templates, `"APPDBTC1"` disk images/prewarm (`engine/dbt-cache`); fast loops/traces (`engine/dbt-opt`); Tier 0, CPU state, JC tail, stubs, features, guard, `build.rs`, `tests/lockstep` (`engine`); radix MMU/TLB (`engine/mmu`); code-group policy (`kernel/mmu`); disk coordinator (`kernel/dbt-cache`); run loop (`kernel/process`); `DbtRegs`/memops (`kernel/exec`); trim/written callers (`kernel/oom`); machine trim/stats (`kernel/boot`).
 
 ## Key types
 
-- `DbtSpace` (`struct appine_dbt`, `Arc`-wrapped, `Send + Sync`) — one translation instance shared
-  by every thread of an address space and every member of a code group: 128 MB W^X code cache
-  with shared routines at its base, dirty-page `struct written` bitmap, lock-free translation
-  table, block log (`struct block`), saved guest words, per-page block buckets and parked counts,
-  `cross_page_blocks`, stale-reuse `sources`/`trusted`/`parkable` lists (up to 64 each), immutable
-  sorted `shared_ranges` and `memop_table` (with `older` chains), ungroup `strikes[64]` ring
-  (`strikes_next`) and `nogroup[64]` ring, register set, lock/flush/generation/poisoned state, and
-  `pool.all` links.
-- `Dbt` (`struct appine_dbt_thread`, `Send`) — one thread's attachment: `Arc<DbtSpace>`, code-group
-  tag, atomic active `cpu`, 4096-entry direct-mapped jump cache (`jc`), 1 KB-aligned 64-entry
-  shadow return stack (`rs`), statistics (`DbtStats`), and lock-free translation workspace
-  (`xlate`, `scratch`, `probe` CPU, 4096-entry `defined` cache, `prep`).
-- `struct block` (32 bytes) — guest `pc`, entry `code` (NULL when dead), page-bucket chain index,
-  `words` offset, 11-bit `nguest`, 1-bit `parked`, 16-bit `tag`, and saved `first` word for revival.
-- `struct table` / `struct slot` — open-addressed hash table (`2^12..2^19` slots) keyed by
-  `pc | (tag << 48)` and hashed on `pc` only; retired entries become tombstones (`JC_EMPTY = 1`).
-- `DbtRegs` / `struct regs` — host register assignment fixed per instance: `Default` (`CTX=x28`,
-  `T0..T2=x16/x17/x27`, `SP_HOST=x26`; stolen `x16–x18, x26–x28`) or `Go` (`CTX=x25`,
-  `T0..T2=x21/x22/x23`, `SP_HOST=x24`; stolen `x18, x21–x25`).
-- `DbtMemop` (`struct appine_dbt_memop`) — registered libc memop `(pc, kind)` (`memcpy`, `memset`,
-  `memmove`, `memcmp`, `memchr`, `strncmp`; up to `APPINE_DBT_MEMOPS` = 32).
-- `DbtSource` — trusted code range: `start`, `len` and 5-word identity (`dev`, `ino`, `off`,
-  `ctime`, `size`; all-ones for the vDSO).
-- `struct template` / static `templates` — process-global 32 MB anonymous bump arena with 65,536
-  buckets across 64 shard locks plus `arena_lock`, sharing translated blocks across instances.
-- Static `pool` — up to 16 pooled `appine_dbt` instances (64 MB kept-code budget), up to 8 spare
-  `appine_dbt_thread`s, and the `pool.all` list of all live and pooled instances.
+- `DbtSpace` (`struct appine_dbt`, `Arc`, `Send + Sync`) — space/code-group runtime; `_Alignas(64)` line 0 isolates lock-free fields (`r`, `enter`, atomic `table`, `generation`, `retire_gen`, atomic `flush_flags`, `prof_tramps`, `poisoned`, `stale`, `page_parked`; `offsetof(shared) == 64`), line 1 holds snapshots/cache/routines (`shared`, `memops`, `immutable`, `ro_immutable`, `cache`, `rw_delta`, `written`, `routines[16]`, `exit_cold`, `table_bloom`, `table_used`, `blocks`, `words`, `page_head`, `next_instance`/`prev_instance`), and line 2 holds `lock`-protected cursors + atomic `prefault_{a,b}_words`: arena/veneer (`used_words`, `arena_a_used`, `high_{a,b}_words`, `veneer_words`, `high_veneer_words`, `veneer_map`), cold stubs (`cold_{a,b}_words`, `cold_reserve`, `low_cold_{a,b}_words`), `threads`/`nthreads`/`had_peers`/`next_tag`/`tagged_block_{lo,hi,count}`, `inval_seq`, `nogroup[64]`/`nogroup_bloom[4]`/`strikes[64]`, `sources[256]`/`trusted`/`parkable`, `has_ro_{folded,cross_file}`/`ro_pool_stale`, `bg_prewarm_{active,words}`/`prewarm_{next,hint}_slot`, flushed tables, `startup_{gen,shared_words}`, and atomic `bg_cancel`/`startup_sealed`.
+- `Dbt` (`struct appine_dbt_thread`, `Send`, `Arc<DbtSpace>`) — per-thread handle (`d`, `tag`, `private_only`, atomic `cpu`/`sole_tag`, `parked`, `generation`, `jc_cookie`, 1 KiB-aligned `rs[64][2]` + 3 KiB `engine/dbt-opt` tail, `rs_prof_dirty`, `pending_relinks[29]`/`pending_retire_gen`, `DbtStats`) and workspace (`xlate`, `(1 + PRETRANS_MAX)` `4096`-word `scratch`, `batch_scratch`, demand-zero `probe` CPU + `defined[4096]` + 8 KiB 1,024-entry epoch-tagged `leaf_reject`, `8` `prep` slots, `trace_buf`).
+- `DbtRegs` / `struct regs` — stolen host regs (`x0–x15` free): `Default` (`CTX=x28`, `T0..T2=x16/x17/x27`, `SP_HOST=x26`; stolen `x16–x18,x26–x28`) or `Go` (`CTX=x25`, `T0..T2=x21/x22/x23`, `SP_HOST=x24`; stolen `x18,x21–x25`), plus `uint32_t stolen_mask` (bit 31 clear).
+- `struct appine_cpu_jc_ext` / `struct table` — demand-paged CPU tail at `CTX + JC_OFF` (`slots[4096]`, `used[64]`, `cookie`; `DBT_JC_{CLEAN,DIRTY}`), and lock-free open-addressed PC->code table (`slots[]`, `bits`, `shift`, `mask`, `JC_EMPTY = 1`).
+- `struct xlate` / `struct group` — translator workspace: `stubs[256]`, `fixups[512]`, `relocs[516]`, `links[260]`, lazy 2-page snapshot (`src`/`src1`/`words`/`limit0`/`limit`/`last_mem_idx`/`last_const_gen`), `fp_entry`, `sp_aligned`, `konst`/`kval[31]`, `affine_{valid,base,off}`, `tmp_guest[2]`, `8` `group` slots (`GROUP_MAX = 256`, `GROUP_SPAN = 2048`), `grp_reg[3]` (`{T2,T1,T0}`), `alias_jst`, forward-folding (`has_fwd`, `fwd_fixups`, `fwd_target`, `dom_end`, `join_slot`, `is_join`, `is_dead_term`, `join_{konst,kval,affine*}`), `.rodata`/`GNU_RELRO` (`ro_lits[16]`, `relro_dep`, `ro_{folded,same_file,taint_abort,flags,used_mask}`, `adrp_elided`), and leaf-`BL` (`inline_{start,len,pc,ret_pc,writes_x30,words[224]}`).
+- `struct ro_lit` / `struct relro_dep` / `struct fwd_cand` / `struct fwd_fixup` — `.rodata` literal (`site`, `words[4]`, `nwords`), `GNU_RELRO` dep (`start`, `len`, `hash`), branch candidate (`FWD_{NONE,COND,UNCOND_B,DEAD_TERM}`), patch site (`site`, `target_{pc,idx}`, `kind`, `resolved`).
+- `struct stub` / `struct fixup` / `struct link` / `enum` `TO_*` — stub (`R_*`, `STUB_{REFILL,LOAD_FP,RET_MISS,BR_MISS}`), fixup (`FIX_IMM{19,14,26}`), link (`LINK_{FWD,NO_PROF,FP_LIVE}`, `NO_BRANCH`), 4-bit routine tag (`TO_EXIT = 0`..`TO_EXIT_COLD = 14`, `TO_COUNT = 15`).
+- `struct prep` / `struct fresh` / `struct syncs` / `struct block` / `struct trace_meta` — prepared block (`nhost`, `follow_kind`, `verified_immutable`, `text_source`, `ro_{folded,cross_file,used_mask}`), batch pair, 33-entry sync batch, block (`nguest`, `startup`, `parked`, `trace`, `fast_loop`, `from_disk`, `ro_folded`), trace (`plain_{hash,nguest}`).
+- `DbtSource` / `DbtMemop` / `UnshareResult` — `{ start, len, id[5] }` (`APPINE_DBT_RO_RELRO_FLAG = 1` in `id[2]` for `GNU_RELRO` `[dev,ino,1,hash,len]`); sorted `memop_table` (`<= 32`, `MEMOP_*`, `older` chain) + `memop_span`; `UnshareResult::{Ok, FlushPending, OutOfMemory}`.
+- `struct shared_ranges` / `struct immutable_sources` / `struct written` / `pool` — `older`-chained snapshots (`immutable_sources` atomic `valid[]`/`used[]` up to `512`); writable-alias `written` (`pages`, `dropping`, `bits[]`); static `pool` mutex (`free[16]`, `POOL_KEEP_WORDS = 16M` words, `threads[8]`, `kept_words`, `all`).
 
 ## Public entry points
 
-- **Instances and threads**: `DbtSpace::new(key, regs)`, `set_sources`, `set_memops`, `trust`,
-  `retire_outside`, `share`, `new_tag`; `Dbt::new`, `with_regs`, `attach(space, tag)`, `run(cpu)`,
-  `flush`, `invalidate(cpu, start, len)`, `stats`.
-- **Process-wide memory management**: `trim_dbt_pool`, `unmap_written_code`, `written_code_bytes`.
-- Non-aarch64-Linux builds compile stub entry points (`appine_dbt_run` delegates to
-  `appine_cpu_run`).
+- C API (`include/appine/engine.h`): `APPINE_DBT_RO_RELRO_FLAG`, `appine_dbt_{new,free,attach,attach_private,detach,run,invalidate,flush,trust,new_tag,retire_tag,retire_outside,relro_spans,share,unshare,set_sources,set_memops,set_immutable_sources,set_ro_sources,reserve_table,cancel_bg_prewarm,seal_startup,get_stats,trim,unmap_written,written_bytes}` (plus `!DBT_SUPPORTED` stubs incl. `appine_dbt_trim_anon_templates` and `appine_dbt_template_stats`, where `appine_dbt_run` calls `appine_cpu_run`).
+- Rust API (`src/lib.rs`): `DbtSpace::{SOURCES, RO_SOURCES, RO_RELRO_FLAG, new, trust, new_tag, retire_tag, retire_outside, relro_spans, share, unshare, set_sources, set_memops, set_immutable_sources, set_ro_sources, reserve_table, cancel_bg_prewarm, seal_startup, as_raw_ptr}`, `Dbt::{is_supported, new, with_regs, attach, attach_private, run, invalidate, flush, stats, space}`, `DbtRegs::{Default, Go}`, `DbtSource`, `DbtMemop`, `MEMOP_MEMCPY`..`MEMOP_STRCMP`, `DbtStats`, `UnshareResult::{Ok, FlushPending, OutOfMemory}`, `trim_dbt_pool`, `unmap_written_code`, `written_code_bytes`.
+- Internal C hooks (`dbt_internal.h`): `dbt_emit_{routines,stubs}`, `dbt_translate_insn`, `static inline` decoders (`dbt_dp_operands`, `dbt_decode_memop`, `dbt_decode_simd_memop`, `dbt_structure_bytes`), `dbt_branch_operand`, `dbt_known_address`, `dbt_emit_address_imm_reg`, `dbt_emit_tlb_check_{reg,known_reg}`, `dbt_emit_sp_check`, `dbt_sp_moved`, `dbt_affine_kill`, `dbt_plan_group`, `dbt_member_fits`, `dbt_grp_acquire`, `dbt_emit_{member,group}`, `dbt_code_changed`, `dbt_make_table_room`, `dbt_tier0_base_defined` (`appine_dbt_tier0_base_defined`), `dbt_tier0_probe`, `dbt_tier0_defined_slow`.
 
 ## Data flow / lifecycle
 
-### Register convention and FP state
+### Space lifecycle, pooling, and trimming
 
-- Non-stolen guest GPRs live in same-numbered host registers; stolen registers live in `cpu->x[]`
-  and are loaded into `{T0, T1, T2}` and written back around rewritten instructions (instructions
-  with >3 distinct stolen GPRs fall back to Tier 0). Host `x18` (Android shadow call stack) is
-  never touched. Guest SP lives in `SP_HOST` (`x26`/`x24`), so SP-based operands rename directly.
-- Guest NZCV lives in host NZCV; all DBT-emitted helper code is strictly NZCV-free (`emit.h` omits
-  flag-setting integer ALU encodings).
-- `d->enter(cpu, code)` saves host `x19–x30`, `d8–d15` and host FPCR (176-byte frame), loads guest
-  FPCR, FPSR, NZCV, `V0–V31`, non-stolen GPRs and `SP_HOST`, and jumps to `code`. `d->exit` saves
-  `T0/T1/T2` (`pc`, `dbt_site`, `dbt_reason`), NZCV, non-stolen GPRs, `SP_HOST`, `V0–V31` and
-  host FPSR (not FPCR, since translated code never alters host FPCR), restores host state and
-  returns. `appine_dbt_run` syncs host `PSTATE.DIT` via `appine_sync_dit` on entry.
+- `appine_dbt_new(key, regs)` matches `(key != 0 && entry.key == key && entry.d->r == r)` in `pool.free` under `pool.lock`, else any empty (`key == 0`) entry (updating `r` and regenerating routines if changed), and resets `startup_gen = generation`, `startup_shared_words = 0`, `bg_cancel = false`, and `startup_sealed = false`. On miss, it `dbt_zalloc`s `appine_dbt`, maps `256 MiB` W^X (`appine_map_code`), allocates `written` (if `rw_delta != 0`), `table` (`TABLE_MIN_BITS = 12`), `table_used`, `blocks`, `words`, `page_head`, `page_parked`, sets `next_tag = 1` and `cache_words = ARENA_B_END_WORDS`, emits routines, and prepends to `pool.all`.
+- `appine_dbt_free(d, key)` runs `release(d)` immediately if `poisoned`; else frees `flushed_*`, sets `keep = key != 0 && table_count <= POOL_KEEP_MAX_BLOCKS && words <= POOL_KEEP_WORDS && !(flush_flags & DBT_FLUSH_WANTED)` (requiring `kept_words + words <= POOL_KEEP_WORDS` if `words > POOL_KEEP_WORDS / 2`), drops `shared`, and retires `memops` PCs (demoting `keep = false` on overflow/`POOL_KEEP_WORDS` excess) before `drop_memops`/`drop_immutable`.
+- On `keep`, `appine_dbt_free` disarms trace profilers (`dbt_trace_prepare_pool`), trims Arena A/B/`blocks`/`words`/`table_used` prefault tails, runs `drop_private` (`b->tag != 0`), sets `stale = table_count > 0` and `ro_pool_stale = has_ro_folded`, and keeps `ro_immutable` for the next `set_ro_sources` (else `dbt_recheck` flushes). On `!keep`, it runs `drop_ro_immutable`, zeroes `key`/`words`, calls `dbt_flush_locked`, clears `nogroup`/`strikes`, shrinks `table` to `TABLE_MIN_BITS`, releases prefaulted arrays, `madvise(MADV_REMOVE`/`MADV_FREE)`s Arena A/B + cold stubs + veneers (keeping `[ROUTINE_BASE_WORDS, VENEER_BASE_WORDS)`), and calls `dbt_drop_written`. Evictions drop empty entries first unless reclaiming code bytes and `release()` outside `pool.lock`.
+- `appine_dbt_trim` drains `pool.{free,threads}` under `pool.lock`, releases outside it, then calls `dbt_template_trim` + `dbt_trim_spare_cpus` without touching live `pool.all` spaces; `appine_dbt_unmap_written` runs `dbt_drop_written` (`MADV_DONTNEED` on dirty `written->bits`) and `appine_dbt_written_bytes` sums `written->pages * dbt_host_page_size()` across `pool.all`.
 
-### Blocks and instruction handling
+### Code-group isolation, sharing, and startup sealing
 
-- Every block begins with a 2-word entry kick check (`ENTRY_CHECK_WORDS = 2`), holds up to 256
-  guest instructions (`MAX_BLOCK_INSNS`), and stops before exceeding 4096 host words
-  (`MAX_BLOCK_WORDS`), 256 stubs, 512 fixups, 516 relocations, or the 4 KiB guest page boundary
-  (ending with an inline `R_CHAIN_FWD` stub; only matched cross-page fast loops additionally cover
-  words in the immediately following executable page, tracked in `block::nguest`). Guest words are
-  snapshotted lazily (32 words initially, extended in 64-word chunks). Terminators are `B`, `BL`,
-  `BR`, `BLR`, `RET`, `SVC #0` and `R_INTERP` fallbacks; conditional branches, `DSB`/`ISB` and
-  `MSR FPCR` emit deferred side-exit stubs and continue on fall-through.
-- Whitelist parity with Tier 0: SIMD/FP data processing (`bits 28:25 & 7 == 7`) checks
-  `appine_has(FP|ASIMD) && appine_native_available() && appine_simd_dp_decode` directly; all other
-  instructions check `dbt_tier0_defined` (running `appine_interp_exec` on a per-thread probe CPU
-  with `mmu == NULL`, cached in a 4096-entry direct-mapped cache). Rejected instructions emit
-  `R_INTERP`.
-- Lowering:
-  - integer ALU, FlagM (`CFINV`/`XAFLAG`/`AXFLAG`/`RMIF`/`SETF8`/`SETF16`), FP/NEON DP and
-    barriers copy verbatim (renaming stolen/SP operands); `DSB` and `ISB` check `cpu->ivau_page`
-    and side-exit `R_CODE` at `pc + 4` when non-zero;
-  - `ADR`/`ADRP` emit `emit_mov_const`; block-local `konst` tracks `ADR`/`ADRP` plus flagless
-    `ADD Xd, Xn, #imm{, lsl #12}` for constant-slot TLB checks; `affine` tracks depth-1 affine
-    relations for grouping;
-  - loads/stores take the inline TLB or grouped path; `PRFM`/`PRFUM` emit nothing;
-  - `SVC #0` exits `R_SVC` inline at `pc + 4`; non-zero `SVC`, `BRK` and `DIT` writes go to Tier 0;
-  - `MRS FPCR` and `MRS`/`MSR TPIDR_EL0` access `struct appine_cpu`; `MRS DCZID_EL0` loads 4;
-    `NZCV` (R/W), `FPSR` (R), `CNTVCT`/`CNTVCTSS`/`CNTFRQ` (R) execute natively; `MSR FPCR` stays
-    inline when `(val & fpcr_write_mask()) == cpu->fpcr` and exits `R_INTERP` otherwise; `MSR FPSR`
-    and other system registers go to Tier 0;
-  - `HINT` space (NOP, PAC/BTI hints) emits nothing except `YIELD` (`0xd503203f`), copied verbatim;
-    non-hint PAC is undefined in Tier 0;
-  - `DC CVAC`/`CVAU`/`CIVAC`/`CVAP`/`CVADP` and `IC IVAU` do 1-byte read TLB checks; `IC IVAU`
-    untags and records `cpu->ivau_page` (page 0 or a second differing page exits `R_INTERP`);
-    `DC ZVA` zeroes 64 aligned bytes via four `STP XZR, XZR` after a write TLB check; `CLREX`
-    clears `cpu->excl_size`;
-  - exclusives and atomics: untag TBI top byte, check SP alignment and natural alignment (`R_INTERP`
-    on misalignment), and do an `in_granule` TLB check. `LDXR`/`LDAXR` load and record
-    `excl_addr`/`excl_value`/`excl_size`; `STXR`/`STLXR` verify the monitor and run an inline
-    `ldaxr`/`stlxr` CAS loop (borrowing an unused `x0..x2` saved in `cpu->x[]` if `rt` is stolen);
-    `LDAR`/`STLR`, `LDAPR`, `LDAPUR*`/`STLUR*`, `CAS`, `CASP` (when `size < 2` and data pairs
-    `rs`/`rs + 1`/`rt`/`rt + 1` are non-stolen; a stolen base `rn` is handled inline) and LSE
-    `LD<op>`/`SWP` run natively on `[T2]`; `LDXP`/`STXP` and `CASP` with stolen data-pair registers
-    go to Tier 0.
+- `appine_dbt_new_tag` allocates `1..65535` (`0` if exhausted); `appine_dbt_share` publishes sorted `shared_ranges` (`__ATOMIC_RELEASE`, keeping old on OOM); `appine_dbt_unshare` returns `-1` (`UnshareResult::OutOfMemory`) on OOM without mutating `d->shared`, else publishes `d->shared` and calls `retire_outside_locked` (bumping `inval_seq`, retiring tag-0 blocks/traces/`flushed_live` outside ranges, returning `1`/`FlushPending` on stub overflow, else `0`/`Ok`); `appine_dbt_retire_outside` calls `retire_outside_locked`.
+- `tagged(pc, tag)` packs `tag << 48` into table keys hashed by low 48-bit `pc`; `dbt_table_find_{for,locked}` and `emit_lookup` match tag 0 and `tagged(pc, raw_tag)` unless `TAG_PRIVATE_BIT` (`1 << 16`) is set (`emit_lookup` exits `R_LOOKUP`; C lookup skips tag 0). `appine_dbt_attach_private(d, tag)` (`tag != 0`) sets `private_only = true` (`TAG_PRIVATE_BIT` in `c->dbt_tag`, `ro_immutable = NULL`, `p->tag = t->tag`), skipping `install_mapped_direct`, `page_parked` revival, trace profiling, and `exec_memop`; `appine_dbt_invalidate` on `private_only` routes to `invalidate_private_only_locked`, retiring only overlapping `b->tag == t->tag` blocks (via `page_head` for `< INVALIDATE_MAX_PAGES`, else `[tagged_block_lo, tagged_block_hi)`) without tainting shared `immutable`/`ro_immutable`, and `appine_dbt_retire_tag` retires all `tag` blocks in `[tagged_block_lo, tagged_block_hi)`.
+- `appine_dbt_set_sources` stores `<= 256` sources (`appine_dbt_trust` marks exact matches in `trusted`/`parkable` on `stale`); `appine_dbt_set_immutable_sources` publishes `<= 512` page-aligned entries (skipping no-ops incl. `valid[]`), bumps `inval_seq`, and pre-sizes `table` up to `49,152` blocks if any entry `> 16 MiB`; `appine_dbt_set_ro_sources` tracks `.rodata` and `APPINE_DBT_RO_RELRO_FLAG` `GNU_RELRO` spans (`retire_dropped_ro_locked` on shrink/taint, flushing on `ro_pool_stale`/overflow); `appine_dbt_relro_spans` returns active `RO_RELRO_FLAG` spans.
+- `appine_dbt_reserve_table(d, min_blocks)` skips `<= 3072`, clamps to `786,432`, and resizes `table->bits` in `[12, 20]`; `appine_dbt_cancel_bg_prewarm` sets `bg_cancel = true` (`__ATOMIC_RELEASE`); `appine_dbt_seal_startup` sets `startup_sealed = true` (`__ATOMIC_RELEASE`), gating `dbt_table_insert`'s `b->startup = 1` tagging alongside `tag == 0`, `generation == startup_gen`, and `startup_shared_words < STARTUP_TAG_MAX_WORDS` (`24M` words = 96 MiB, incremented by `p->nhost` from `publish`/`trace_publish_locked`).
 
-### Memory access and grouped checks
+### Register convention, lazy FP/SIMD, and center-island routines
 
-- Inline accesses cover integer LDR/STR (immediate, pre/post-index, register-offset, literal),
-  LDP/STP/LDNP/STNP/LDPSW, SIMD single/pair/literal, and `LD1–LD4`/`ST1–ST4` (multiple, single
-  lane, replicate, post-index).
-- Hit path indexes `cpu->tlb[4096]` by the **last byte's** 12-bit page number and compares the
-  stored tag (`~vpn`, 0 = invalid) via `EON` against the **first byte's** page number (`T0 >> 12`),
-  rejecting misses, TBI top-byte mismatches and cross-page accesses in one `CBNZ`. Single-register
-  ops access `[T2, T0]` directly; pairs and structures add `T0` into `T2` first. Variants:
-  parallel last-byte calculation for `|imm + bytes - 1| < 4096`; `in_granule` skipping the last-byte
-  add for 1-byte accesses, aligned 16-byte SP accesses and atomics; constant TLB slot offset for
-  `M_LITERAL` and `konst`-tracked single-page accesses. SP 16-byte alignment is checked once per
-  block (`x->sp_aligned`) and cleared only when SP moves by a non-multiple of 16.
-- Refill stubs (5 words, never merged) carry `info` (`bytes - 1`, `fail` reason `R_INTERP` or
-  `R_UNGROUP`, resume delta) and guest `pc` to shared routines `d->refill[0]` (read) and
-  `d->refill[1]` (write). The routine saves host `x0–x5` into `cpu->x[0..5]`, fails on
-  `cpu->nwatch != 0` or non-zero bits `55:48` at either endpoint, and walks the 4-level radix page
-  table via plain address-dependent loads. Write refills require `PROT_READ | PROT_WRITE` (serving
-  atomics and grouped reads). When L2 carries `PTE_SUPER`, refill skips L3, populates 2 MiB
-  `cpu->stlb` (`stlb_used`), and—if preceding 4 KiB slot `(vpn - 1)` holds a matching tag and
-  addend—batch-prefills up to 8 contiguous 4 KiB slots within the same 64-entry `tlb_used` word.
-  Cross-page accesses probe/fill both ends and succeed only when both have equal addends
-  (contiguous host memory). Failures exit cleanly to `d->exit` before modifying guest state.
-- Grouped checks (`dbt_group.c`): up to 8 concurrent active groups (`cpu->dbt_groups[8]`, tracked
-  by `active_groups` and 256-bit `grouped_bits`), each covering at most 512 bytes (`hi - lo <= 512`)
-  and 32 members (at least 2), with offsets inside `±8 MiB`. Non-`M_REG` groups track block-local
-  affine aliases (`ADD`/`SUB` imm, `MOV`, pre/post writebacks); SP members join only an SP-led
-  group while SP stays 16-byte aligned. `M_REG` groups match `(rn, rm, option, shift)` and track
-  constant `rn` updates and 64-bit `LSL`/`SXTX` `rm` updates. Allowed intervening ops are ALU,
-  `ADR`/`ADRP`, SIMD DP, conditional branches, hints, barriers/`CLREX`, prefetches and other
-  non-atomic memory ops (spilling/reloading `T2` via `dbt_groups[slot]` when clobbered). Stolen
-  bases compute into `T0` and recover `host(base)` into `T2`. Leader refill failures exit
-  `R_UNGROUP`: unless `c->nwatch != 0`, `dbt_ungroup` searches the 64-entry `strikes[64]` ring
-  linearly on the cold slow path, recording a first miss in the first empty slot (or overwriting
-  FIFO via `strikes_next`) so alternating leaders cannot collide, and on the second miss clears the
-  slot, appends `pc` to the 64-entry FIFO `nogroup` ring (disabling grouping for 256 bytes,
-  versioned into template keys via `dbt_nogroup_key`), and retires blocks covering `pc` in its page
-  bucket.
+- Non-stolen GPRs map 1:1; stolen GPRs live in `cpu->x[]` and cache write-through in `tmp_guest[2]` (`T0`/`T1`, cleared at boundaries and clobber/`base_reg != T0` refills; writes always emit `emit_store_guest`). `emit_operands` fast-paths `(rmask & stolen_mask) == 0 && !sp_hit` inline and uses `noinline` `emit_operands_slow` otherwise, keeping `tmp_guest[0..1]` disjoint from `grp_reg[2..1]`, killing clobbered `grp_reg[]`, eliding loads on write-only stolen `Rd` (`>3` stolen GPRs -> `R_INTERP`), leaving `x18` untouched, keeping SP in `SP_HOST`, and using host NZCV.
+- `dbt_emit_routines` emits at `ROUTINE_BASE_WORDS` (`126 MiB`, `< 4096` words) and syncs: `d->enter` allocates `176 B`, saves `x19–x30`, zeroes `dbt_fp_loaded`, loads NZCV/GPRs/`SP_HOST`, and jumps to `T0`; `d->load_fp` saves host `d8–d15`/FPCR, writes guest FPCR/FPSR via `emit_msr_if_changed`, loads `V0–V31`, sets `dbt_fp_loaded = 1`, and resumes `T0`; `d->exit` saves `pc`/`dbt_site`/NZCV/GPRs/`sp` and if `dbt_fp_loaded != 0` clears it, saves `V0–V31`/FPSR, restores host FPCR if changed from `cpu->fpcr`, and restores `d8–d15` (`guard.c` also clears `dbt_fp_loaded`/restores FPCR); `d->exit_{cold,full,stub}` unpack `patch_site`/`meta`/`pc` into `T1`/`T2`/`T0` NZCV-free and jump to `d->exit`.
+- Non-memop FP blocks (`uses_fp && !memop_kind`, incl. `force_fp` retries) place the 2-word `dbt_fp_loaded` check at `code[0..1]` before the 2-word kick check (`x->fp_entry = true`, detected via `code[1]` `cbz xT0` in `dbt_code_has_fp_entry`); bounded memop FP blocks check `dbt_fp_loaded` post-gate (`STRLEN`/`STRCMP` skip body). `appine_dbt_run` syncs `PSTATE.DIT` (`appine_sync_dit`) on entry, before Tier 0 steps, and on exit.
 
-### Strip-mined native fast loops
+### Block scan, forward-branch folding, and leaf-BL inlining
 
-- For non-memop blocks whose prefix `0..back_idx` forms a self-loop within one page or crossing at
-  most one 4 KiB code page boundary (next page executable and matching shared-group status; slow
-  fallback stays single-page), `dbt_try_fast_loop` recognizes `FL_COUNTDOWN` (`SUB`/`SUBS` `#1..4096`
-  + `CBNZ`/`B.NE`/`PL`/`HI`/`GE`/`GT`) and `FL_CMP_INC` (`CMP` reg/imm + `B.NE`/`LT`/`LE`/`GT`/`GE`/
-  `LO`/`LS`/`HI`/`HS`, including 64-bit `ADD` + 32-bit compare and 64-bit affine-derived compare
-  `d = c + cmp_off`) loops with no internal branches, calls, syscalls, barriers, hints, atomics,
-  `M_LITERAL`, `ADR`/`ADRP`, FlagM, SP DP, read-before-write NZCV, or >2 distinct stolen GPRs per
-  instruction.
-- Supports up to 7 pointer-opaque root bases (including zero-stride `M_OFFSET` SP bases and live
-  end-of-iteration affine aliases not read before write) and up to 16 coalesced streams (offset/pre/
-  post-index, `M_REG` with loop-invariant/induction/derived shifted-sum `(r0 + r1 + off) << 0..4`
-  indices, and post-access register strides `ADD Xd, Xd, Xm`, requiring at least one positive-stride
-  stream and total estimated size `<= 1500` words).
-- The strictly NZCV-free prologue checks `nwatch == 0` (and 16-byte SP alignment when SP is used),
-  computes remaining back-edges clamped to `KICK_BUDGET` (`32..256` iterations, capped at 12,288
-  guest instructions), stores `safe_iters` in `dbt_groups[7]`, validates zero-stride streams with a
-  dual-endpoint 4 KiB TLB contiguity check, and probes positive-stride streams in 2 MiB `stlb` then
-  4 KiB `tlb` (storing root addends in `dbt_groups[0..6]`, using `MUL` then `UDIV` for register
-  strides `< 2 MiB`, and shifts or exact 34-bit reciprocal multiplication for constant strides).
-  Any miss, `safe_iters < 2`, or stride failure bails to the checked loop.
-- On entry it adds addends to roots, pins all touched stolen GPRs (up to 6: first 2 in `T0`/`T1`,
-  extra borrowing unused non-stolen host registers saved in their dead `cpu->x[]` slots; or falls
-  back to per-instruction `T0`/`T1` loads skipping write-only `Rd`), runs `safe_iters` iterations
-  counted in `T2` (omitting the loop-closing `CMP` while allowing loop-local write-before-read NZCV
-  ops), flushes written pinned registers, restores borrowed registers, subtracts addends from roots
-  and live aliases, re-emits any omitted `FL_CMP_INC` compare once for exact NZCV, and falls
-  through to the standard checked loop for at least one final/boundary iteration. Matched blocks
-  increment `DbtStats::fast_loops` (preserved in templates).
+- `prepare_block` captures `inval_seq` (acquire), `shared`, `immutable`, and `ro_immutable` (`NULL` if `private_only`), verifies `APPINE_PROT_EXEC` (`dbt_exec_span_at`), derives `tag`/`nogroup_key`/`memop_kind` (`0` if tagged), and tries `dbt_template_fetch` first for non-memop blocks (`template_only` returns immediately); on miss, it snapshots `min(limit0, 32)` words (`fetch_guest` 64-word chunks) and resolves `text_source`.
+- `scan_block` scans `<= 1023` insns across `<= 1` 4 KiB crossing (`dbt_extend_page1` requiring `APPINE_PROT_EXEC`, matching `shared`, non-memop page 1), using single-mask predicates (`dbt_insn_is_{branch_or_sys,simd_fp,load_store,fpsr_sys}`) to track `fp_idx`, `last_mem`, and `last_const_gen` (`ADR`/`ADRP`/`LDR` literal). Forward conditional branches lazy-zero `targeted[]` (`block_bits_clear` zeroes `(len + 63) / 64` words) and fold targeted `B`/`RET`/`BR` fallthroughs into `FWD_{UNCOND_B,DEAD_TERM}`; `resolve_fwd_branches` early-outs on out-of-range `FWD_COND` else prunes within `256` branches/`128` joins (`dom_end[]`, `join_slot[]`).
+- Trailing direct `BL` (`caller_len <= 128`, no self-back-edge) runs `try_inline_leaf_bl`: checks `text_source`, `!find_memop`, and epoch-tagged 1,024-entry `leaf_reject` (bumped on space/`inval_seq`/gen change; skips caching unmapped/non-exec pages, `callee_has_nogroup`, or `ro_src` misses), reuses caller `exec_span_view`, and inlines `<= 224`-word single-block `RET X30` leaves (`(callee_len <= 8 && mem_cnt <= 1) || fp_cnt >= 16`, `!callee_has_nogroup`, `immutable_source_covers_same_file`), deferring `callee_writes_x30` past eligibility checks, guarding `x30 == inline_ret_pc` (`STUB_RET_MISS`) only if `callee_writes_x30`, setting `ro_{folded,used_mask}`/`last_const_gen = block_len`, and merging callee forward branches.
+- Self-back-edge non-memop blocks try `dbt_try_fast_loop` (`engine/dbt-opt`), retrying once with `force_fp = true` if `fl_nguest` uses FP when `!uses_fp`; `force_nwatch || ro_folded` emits `nwatch` check before memop gates/body (retrying once on late `.rodata` fold); lowering uses a straight-line loop (`!has_fwd && !inline_len`) or general loop (`resolve_fwd_join` meeting `sp_aligned`/`grp_reg[3]`/`konst`/`affine` + resetting `tmp_guest`; inlined `BL`/`RET`; `is_dead_term`; `flush_pending_fwd_branches`) within `4096` words (`xlate_budget_full`).
 
-### Control flow
+### Instruction lowering, .rodata/GNU_RELRO folding, and atomics
 
-- Direct branches link by patching `b -> b` (CMODX-safe). At install time (`dbt_link_block`),
-  deferred side-exit stubs (conditional branches) are linked eagerly when targets exist (and
-  single-site conditional branches relinked directly before publication); inline unconditional
-  `B`/`BL`, fallthrough `R_CHAIN_FWD`, and `BL`/`BLR` landing pads link lazily on first execution.
-  Runtime patching enforces matching `generation`, `target != patch_site`, and no shared->private
-  link; conditional-branch relinking always runs under `d->lock` with `can_relink_branch` and
-  finishes full icache sync before unlocking. Because conditional branches are not CMODX-safe on
-  ARM64, shared (`tag == 0`, `LINK_SHARED`) blocks require being the sole attached thread on the
-  entire `DbtSpace` (including threads of other code-group members, which execute the same shared
-  blocks; `d->nthreads == 1` is only a lock-free hint before taking `d->lock`), whereas private
-  tagged blocks (`tag != 0`, `!LINK_SHARED`) are unreachable from other tags and only require being
-  the sole attached thread of `t->tag`.
-  Unconditional `b -> b` patching uses lazy cache maintenance unless the patching thread hits an
-  already-patched site (`dbt_sync_all`).
-- Forward direct links skip the 2-word entry kick check (`code + 2`); backward/self links and
-  indirect jumps land at `code + 0`, so every loop checks `pending`.
-- Indirect branches (`BR`/`BLR`/`RET`) probe the thread's 4096-entry direct-mapped jump cache
-  (`t->jc`); misses branch to in-cache `d->lookup`, which brackets a lock-free `d->table` probe
-  with odd/even `stlr` increments of `cpu->dbt_lookup_seq` (excluding misaligned, `>= 2^48`, and
-  `pc == 0`), fills `t->jc` and jumps directly on hit, or exits `R_LOOKUP`.
-- Shadow return stack: `BL`/`BLR` emit a host `BL` over an `R_CHAIN` landing pad and push
-  `(pc + 4, landing_pad)` onto the 1 KB-aligned 64-entry ring `t->rs` (wrapping via `BFXIL`);
-  `RET X30` compares the top against `x30`, pops and executes host `RET T2` on hit, or falls back
-  to the jump cache. Empty slots point at `d->rs_miss` -> `d->lookup`.
+- `dbt_translate_insn` fuses ARMv8.0 checks, decode, lowering, and `konst`/`affine` updates over `FIELD(insn, 28, 25)` (`noinline` `translate_{dp_reg_d,simd_memop,simd_dp}`), calling `dbt_tier0_probe` (`4096`-entry cache, `mmu == NULL`) on rare/extended opcodes (`dbt_tier0_defined` externally; rejects -> `R_INTERP`). Integer/SIMD DP, FlagM/FlagM2, and barriers copy verbatim (`DSB`/`ISB` check `ivau_page` -> `R_CODE`; `MOV Xd, Xm` copies `konst`/`affine`); `SVC #0` -> `R_SVC` at `pc + 4`; `HINT` is NOP except verbatim `YIELD`; `CLREX` zeroes `excl_size`; `MRS`/`MSR` cover `FPCR` (inline W if unchanged), `TPIDR_EL0`, `CTR_EL0`/`DCZID_EL0`/`TPIDRRO_EL0`, `CPUID`-gated `appine_id_register`, `NZCV`, masked `FPSR`, `DIT`, and `CNTVCT*`/`CNTFRQ_EL0`; `DC CVAC..CVADP`/`IC IVAU` check 1 B read TLB (`IC IVAU` sets `ivau_page`); `DC ZVA` checks 64 B aligned write TLB and emits 4x `STP XZR, XZR`.
+- `ADR`/`ADRP` lower via `emit_pcrel_val` unless `adrp_is_dead_rodata` elides `ADRP` over `<= 16` join-free non-atomic ungrouped ops ending in overwrite with `folded > 0` `.rodata`/`GNU_RELRO` reads (`adrp_elided`, cleared on every reg write). Non-trace ungrouped single-reg non-writeback `M_OFFSET`/`M_LITERAL` loads in `ro_immutable` (`try_fold_rodata`: SIMD `S`/`D`/`Q` or GPR `W`/`X`/`SW` via `enc_ldr_lit` `<= 16` `MAX_RO_LITS` entries deduplicated largest-first in `emit_ro_literal_pool`; `use_mov` byte/halfword loads and `XZR`/`WZR` discards use no literal slots) check known same-page VA, untainted `ro_immutable`, and `APPINE_PROT_READ`, propagate folded ints into `konst`/`kval` and `last_const_gen` (constant `BR`/`BLR` chaining and known-addr derefs; unified `konst` kill in `emit_decoded_memop`), and record `HEADER_FLAG_RO_SELF`/`relro_dep`; taint on an elided `ADRP` sets `ro_taint_abort`, aborting before `dbt_template_store`. `dbt_template_store` saves `ro_{flags,key}`/`relro` (skipping cross-file/conflicting folds), and `publish`/prewarm mark `b->ro_folded`, `d->has_ro_folded`, and `ro_immutable_mark_used_locked`.
+- Exclusives/atomics check 16 B SP and natural alignment + `in_granule` TLB, untagging TBI only for exclusives; `STXR`/`STLXR` (1/2/4/8 B) and 8 B `STXP`/`STLXP` emit `CASAL{B,H,,}` under `APPINE_HWCAP_ATOMICS` (16 B `STXP`/`STLXP` always emits `ldaxp`/`stlxp`), else `ldaxr`/`stlxr` (`ldaxp`/`stlxp` pairs) borrowing 0–4 `x0..x15`; `LDAR`/`STLR`, `LDAPR`, `LDAPUR*`/`STLUR*`, `CAS`, `CASP` (natively on `[T2]` only when neither `rs..rs+1` nor `rt..rt+1` uses a stolen reg, else Tier 0), and LSE `LD<op>`/`SWP` run natively on `[T2]`.
 
-### Dispatcher and libc memops
+### Inline soft-TLB, 2 MiB STLB refill, and grouped checks
 
-- `appine_dbt_run` delegates directly to `appine_cpu_run` when `d->poisoned`, syncs `DIT`,
-  publishes `t->cpu` (`SEQ_CST`), and runs `dbt_run` under `appine_guard_run`. A host fault returns
-  `APPINE_EXIT_HOST_FAULT`, sets `d->poisoned = true`, wakes parked flush waiters and clears the
-  global template arena (`dbt_template_clear(false)`).
-- Each `dbt_run` iteration: join (`park`) or perform (`flush_world`) a pending flush; catch up
-  generation (reset `rs`, clear dirty `jc`); on consuming `c->pending`, clear `excl_size` and return
-  `APPINE_EXIT_KICK`. Otherwise, try lock-free `dbt_table_lookup`. On a miss with non-zero
-  `page_parked`, lock and call `dbt_revive`; else lock-free
-  `prepare` + locked `install` (re-verifying guest words and `memop_kind`), or `appine_interp_step`
-  for unfetchable PCs; fill jump cache if requested; call `enter(c, code)` and dispatch the exit:
-  - `R_CHAIN`/`R_CHAIN_FWD`: record patch site/branch delta/shared flag for next lookup;
-  - `R_LOOKUP`: request jump-cache fill on next lookup;
-  - `R_UNGROUP`: call `dbt_ungroup` if `!c->nwatch`, then fall through to Tier 0 (skipping memop);
-  - `R_INTERP`: for exact `R_INTERP` at a registered shared/ungrouped memop PC, try `exec_memop`
-    (on hit, pop matching `dbt_rs` top and set `pc = x30`); else run `appine_interp_step`
-    (absorbing `APPINE_EXIT_CODE` in place via `code_changed`, returning other non-`NONE` exits to
-    the kernel, and falling through to `R_CODE` if `c->ivau_page != 0` remains);
-  - `R_CODE`: invalidate `c->ivau_page` in place and clear it;
-  - `R_SVC`: clear `exit_info` and `excl_size`, return `APPINE_EXIT_SVC`;
-  - `R_KICK`: loop back to flush/pending checks.
-- Libc memops (`memcpy`, `memset`, `memmove`, `memcmp`, `memchr`, `strncmp`; up to 32 sorted in
-  immutable `memop_table`): `appine_dbt_set_memops` publishes the new table (`RELEASE`, chaining old
-  tables on `older` until `drop_memops`) before retiring changed/added/removed PCs. Private tagged
-  blocks ignore memops; memop blocks bypass templates and fast loops, recheck `memop_kind` under
-  `d->lock` at `install`, and are retired before pooling in `appine_dbt_free`.
-  - In-cache same-page helpers at the base of the code cache (`dbt_routines.c`, borrowing
-    `cpu->x[3..9]`, preserving non-return regs and NZCV, returning via predicted-return
-    `d->memop_ret`): `memset` and overlap-safe `memcpy`/`memmove` (`x2 >= 32`), 8-byte `memcmp`
-    (`x2 >= 8`), and first-page SWAR `memchr` (`x2 >= 1`, including `SIZE_MAX`). On cross-page,
-    TLB miss or watchpoints they jump to fallback `x2 >= 128` -> `R_INTERP` (else guest code);
-    `strncmp` checks `x2 >= 128` directly.
-  - Out-of-line `exec_memop` (`dbt.c`): declines on `nwatch != 0`; translates 2 MiB L2 superpage or
-    4 KiB L3 spans via `appine_mmu_lookup_super` with TBI untagged; caps `memset`/`memcpy`/`memmove`/
-    `memcmp` at 64 MiB while scanning `memchr`/`strncmp` up to a 64 MiB budget (handling `SIZE_MAX`);
-    pre-validates mutating ranges before writing; translates compare/scan ranges lazily; preserves
-    TBI tag in `memchr` result; warms 4 KiB `tlb` and 2 MiB `stlb` via `appine_tlb_fill` for
-    untagged 48-bit addresses (except `strncmp`).
+- `dbt_emit_sp_check` checks `(SP_HOST & 15) == 0` once per block (`sp_aligned`, cleared on non-16 B SP updates and intersected at joins); `dbt_emit_address_imm_reg` keeps `addr_reg = base` when `imm == 0 && base != T0`, computing `T1 = base + imm + bytes - 1` when `bytes > 1 && !in_granule && |imm + bytes - 1| < 4096`. `dbt_emit_tlb_check_reg` indexes `cpu->tlb[4096]` by last byte's VPN and `EON`-compares `tag ^ ~(addr_reg >> 12)` in one `CBNZ -> STUB_REFILL` (catching misses, TBI mismatches, and page crossings); `dbt_emit_tlb_check_known_reg` indexes constant VAs directly from `CTX`.
+- Refill stubs pack `resume_delta`/`fail`/`bytes - 1` + `pc` into `d->refill[write]`, borrowing `cpu->x[0..5]`, failing to `d->exit` on `nwatch != 0` or bits `55:48 != 0`, and calling `emit_fill` on missing end(s) (requiring equal addends cross-page). `emit_fill` probes 2 MiB `cpu->stlb[1024]` (`w_mask` strictly from `tag_write == ~svpn` on read), else walks L0–L3 requiring `APPINE_PROT_READ | APPINE_PROT_WRITE` on write, and batch-prefills `<= 8` contiguous 4 KiB slots in one `tlb_used` word on STLB/superpage hits when `tlb[vpn - 1]` matches.
+- `dbt_plan_group` (`GROUP_MAX = 256`, `GROUP_SPAN = 2048`, `|off| < 8 MiB`) exits O(1) at `idx >= last_mem_idx`, skips full `active_groups | hoist->slot_mask` or `dbt_is_nogroup` (`nogroup_bloom[4]` + `nogroup[64]`), clamps `scan_limit` to `min(dom_end[idx], last_mem_idx + 1)`, and runs `plan_const_group` (if `memop_kill_konst || idx < last_const_gen`), `plan_reg_group` (`M_REG` across `ADD`/`SUB imm` + joins), or affine-alias (fast join-free `keeps_group_step_insn` + `plan_affine_uimm_step` vs `alias_jst` join-meet; `is_group_safe_atomic` allows `LDAR`/`STLR`/`LDAPR`). `maybe_anchor_group` sets 16 B-aligned `g->anchor = g->lo`; `dbt_emit_group` emits one `R_UNGROUP` check, loads `host(base + anchor)` into `T2` (`g->spill` spills to `cpu->dbt_groups[slot]` whenever `T2` is clobbered between members by `uses_t2`, intervening accesses/atomics, or join clobbers), and updates `grp_reg[3]` (`{T2,T1,T0}`, reused/reloaded via `dbt_grp_acquire`, disjoint from `tmp_guest[1..0]`). `R_UNGROUP` (when `nwatch == 0`) calls `dbt_ungroup` unconditionally, which runs the 2-strike `strikes[64]` check before recording `nogroup[64]`/`nogroup_bloom[4]`, bumping `inval_seq` odd->even, and retiring covering blocks/traces (`page - 1`, traces, enclosing `ro_folded` callers).
 
-### Code cache, table, sharing and invalidation
+### Direct chaining, cold stubs, jump cache, and shadow return stack
 
-- The 128 MB code cache is mapped twice via `appine_map_code` (`MAP_SHARED|MAP_ANONYMOUS` +
-  `mremap` RX alias; `MAP_PRIVATE` RWX fallback) and bump-allocated. Dead blocks reclaim no code
-  space until a full flush. For W^X caches, `note_written` sets per-host-page dirty bits;
-  `unmap_written_code` walks `pool.all` and calls `MADV_DONTNEED` on the writable alias to eliminate
-  host RssShmem double-counting, while `written_code_bytes` reports currently mapped writable bytes.
-  Opt-in `APPINE_PERF_MAP` appends block symbols to `/tmp/perf-<pid>.map` under its own lock.
-- Lock-free table: C readers load `code` (`ACQUIRE`) then `pc` (`RELAXED`); `emit_lookup` uses plain
-  `ldp` excluding `pc == 0`. Table replacement waits for active odd `dbt_lookup_seq` readers before
-  `munmap`. Starts at `2^12` slots, doubles up to `2^19` (`TABLE_LIMIT = 393,216`) at 3/4 load (or
-  rebuilds in place if tombstones >= half of occupied or at max size). Block-log compaction runs at
-  limit when `>= 1/8` of records are dead.
-- Retiring blocks (`dbt_retire_add`/`dbt_retire_flush`, batched up to 32) emits 16-word forwarding
-  stubs (`R_CHAIN` + `LINK_SHARED` for tag 0), syncs them, patches `code[0]` and `code[2]` to jump
-  to the stub, syncs entries, and writes tombstones (`JC_EMPTY`). Full flush (`flush_world`) kicks
-  other active threads, waits until all leave `dbt_run` or `park()`, clears touched slots/buckets,
-  resets `used_words = routine_words`, bumps `generation`, and broadcasts `d->flushed`.
-- Templates: 32 MB anonymous arena (`65,536` buckets, 64 shard locks, `arena_lock`, max 4 versions
-  per `pc`), keyed by `(pc, nogroup_key, regs, shared, guest words)`; cross-page templates validate
-  page 1 on fetch. A full arena triggers `dbt_template_clear(true)`, which rewinds the allocator
-  and keeps the pages resident for reuse. The high-water mark covers all allocations since the
-  last pressure trim, including earlier generations.
-- Pool: up to 16 `appine_dbt` instances (64 MB kept code budget) and 8 spare threads. Non-poisoned
-  instances with non-zero `key`, `<= 131,072` blocks, `<= 64 MB` code, no `flush_wanted` (and
-  fitting the 64 MB budget above 32 MB) drop shared/memop/private state and stay cached as `stale`;
-  otherwise they flush (clearing `nogroup_count`, `strikes` and `strikes_next`), shrink table to `2^12`, and
-  `MADV_REMOVE`/`MADV_FREE`/`MADV_DONTNEED` backing memory. `DbtSpace::new` prefers MRU matching
-  `(key, regs)`, else an empty instance (regenerating routines if `regs` differs), else allocates.
-  `trim_dbt_pool` drains `pool.free` and `pool.threads` under `pool.lock`, then releases the
-  evicted instances and detached workspaces outside the lock. `dbt_template_trim` then takes
-  shard locks in ascending order followed by `arena_lock` (guarded together), clears the bucket
-  array if the cursor is nonzero, and applies `MADV_DONTNEED` through the arena high-water mark.
-  When both the cursor and high-water mark are zero, template trim skips the locks and buckets.
-- Stale reuse: `trust` marks exact `DbtSource` matches trusted and prior `set_sources` ranges
-  parkable. First `dbt_run` runs `dbt_recheck`: unmapped single-page parkable blocks are parked;
-  cross-page and other mismatches are invalidated; if non-parkable mismatches exceed half of live
-  blocks, a full flush is requested instead. First lookup miss on a page with `page_parked > 0`
-  calls `dbt_revive`, restoring matching blocks in batches of 32 and relinking tombstones in place
-  (skipping and killing any parked block whose key is already live; `dbt_table_insert` also kills
-  any parked duplicate in the page bucket when installing a fresh block).
-- Code groups: `new_tag` issues `1..65535` (0 when exhausted); `share` publishes immutable sorted
-  `shared_ranges` (tag 0 vs private `tag`); `retire_outside` retires tag-0 blocks outside shared
-  ranges before multi-member sharing.
-- Invalidation (`dbt_invalidate_locked`): with `mmu != NULL` (always true from Rust
-  `Dbt::invalidate`; C also supports `NULL` for unconditional invalidation including parked blocks),
-  compares saved words (across both pages for cross-page blocks) and leaves parked blocks alone.
-  Ranges spanning `> 256` pages (`last - first >= INVALIDATE_MAX_PAGES`) or wrapping around scan
-  `blocks[]` linearly; non-wrapping ranges of `<= 256` pages scan page buckets `[first..last]`
-  (plus `first - 1` when `first > 0 && cross_page_blocks > 0`), unlinking dead records. `ic ivau`
-  invalidates in place via `R_CODE` / absorbed `APPINE_EXIT_CODE`.
+- 48-bit `R_CHAIN`/`R_CHAIN_FWD` sites emit 1-word `enc_b(0)` in hot code (`>48`-bit targets emit inline `TO_EXIT_FULL` stubs); resolved links patch `b -> b`, while unresolved links allocate 5-word (`COLD_STUB_WORDS`) stubs top-down in Arena A/B `cold_{a,b}_words` (`cold_reserve`) targeting `d->exit_cold` (`TO_EXIT_COLD`, NZCV-free). `dbt_patch_stub` guards `LINK_AT_ENTRY` CAS via RX-alias `B`-to-`dbt_in_cold_stub_zone` (acquire loads on `cold_{a,b}_words`) against `b -8` retirements; `LINK_FP_LIVE` packs bit 0 of target PC (stripped in `dbt_run`); `dbt_link_entry_target` picks `code + 0/2/4`; `emit_exit_stub_call_pad` clears `fp_live`.
+- `can_relink_branch` requires `nthreads == 1` for shared or `tag == 0` blocks (checking `sole_tag` only when `!shared && tag != 0`) and gates conditional relinking under `d->lock` (`pending_relinks[29]` or `pretranslate_cond_targets` for `<= 2` same-page targets within `nhost <= 512`, `nrelocs <= 128`, `nlinks <= 32`, `used_words <= 4 MiB / 4` = `1 Mi` code words, `table_count <= 8192`, `page_parked == 0`). Runtime `R_CHAIN` patches lock-free if `dbt_in_b_range`, else under `d->lock` via 3-word center veneers (`dbt_branch_target_locked` in `[126M+16K, 128M)`).
+- `bind_jump_cache` clears dirty `appine_cpu_jc_ext` tails (`dbt_clear_jump_cache` clears `used[]` indices), writes slot-0 sentinel `pc = 5`, stores `jc_cookie`, and sets `DBT_JC_DIRTY`. `emit_jc_probe` checks raw targets NZCV-free and misses into `d->lookup` (`emit_untag_pc`, saves `x0..x3`, rejects `pc == 0`/unaligned/`>48`-bit/`TAG_PRIVATE_BIT`, brackets `d->table` probe with odd/even `dbt_lookup_seq` `stlr`, populates `ext->slots`/`used`, jumps via `T1` or exits `R_LOOKUP`; `dbt_table_remove` writes `JC_EMPTY = 1`).
+- `BL`/`BLR` push `(pc + 4, landing)` onto 1 KiB-aligned `t->rs[64]` (`RS_SHIFT = 10` `bfxil` wrap; upper 3 KiB holds `engine/dbt-opt` counters cleared by `dbt_rs_reset` on `rs_prof_dirty`, resetting `rs` to `{1, d->rs_miss}`); `RET X30` and `d->memop_ret` pop and `RET T2` on match, else branch to `d->ret_miss` (`emit_jc_probe` on raw `x30` -> `d->rs_miss` -> `d->lookup`).
+
+### Dispatcher loop, multithreaded installation, and libc memops
+
+- `appine_dbt_run` delegates to `appine_cpu_run` if `poisoned`, syncs `DIT`, stores `t->cpu` (`__ATOMIC_SEQ_CST`, Dekker-paired with `flush_world`'s `__ATOMIC_SEQ_CST` `DBT_FLUSHING`), and calls `appine_guard_run(dbt_run, ...)` (on `APPINE_EXIT_HOST_FAULT`, re-locks `d->lock`, sets `poisoned`, clears `DBT_FLUSHING`, broadcasts `d->flushed`, and calls `dbt_template_clear(false)`). `others_running` waits while peers have `!parked && cpu != NULL` (pinning unlocked `dbt_sync_all` staging) or `bg_prewarm_active > 0` (pinning unlocked `bg_prewarm_stage_phase3` using `dbt_sync_range`, not `dbt_sync_all`).
+- `dbt_run` sends `!dbt_cpu_has_tail` CPUs to `dbt_run_abi_fallback`, untags `c->pc`, checks `dbt_recheck` if `stale`, binds JC/tag/`dbt_rs`, services `dbt_flush_pending`, updates `generation`, checks `c->pending`, and probes `ext->slots` -> `dbt_table_lookup` -> `dbt_revive`. Misses try lock-free pre-filtered `install_mapped_direct` (`<= 8` blocks under `d->lock` + shard lock), else unlocked `prepare_block` + `collect_prep_batch` (template `2 MiB` / live `16 MiB` headroom along `PREP_FOLLOW_UNCOND`; `filter_batch_candidates`) or `pretranslate_cond_targets`, unconditional `dbt_prefault_cache_unlocked(d)` on `fetched` (gates at `>= 512 KiB / 4` words in active arena; `128 KiB` CAS-advanced `MADV_POPULATE_{WRITE,READ}` on Arena A/B), and `install_batch` (`dbt_cache_alloc_words_need`, `dbt_sync_cache_span` skipping center island; `alone` single lock+sync vs `!alone` unlocked `dbt_sync_all` + `valid_prep` + `can_publish_peer`). Unmapped, non-exec, or misaligned `!code` PCs step `appine_interp_step` and return fault exits; `R_CHAIN*` captures patch info and strips bit 0; `R_CODE`/`APPINE_EXIT_CODE` call `code_changed`; `R_SVC` clears exclusive and returns `APPINE_EXIT_SVC`; `TRACE_HOT_DELTA` calls `dbt_trace_handle_hot`.
+- `appine_dbt_set_memops` sorts/dedups `<= 32` entries (`APPINE_MEMOP_*`), publishes `d->memops` (`__ATOMIC_RELEASE`), retires changed PCs, and invalidates `flushed_live`. `STRLEN`/`STRCMP` skip `scan_block` and run unconditionally; bounded ops gate length (`>= 32` copy/fill, `>= 8` `memcmp`, `>= 1` `memchr`/`strncmp`) and exit `R_INTERP` iff `n >= 128`. In-cache `dbt_routines.c` helpers borrow `cpu->x[3..9]` NZCV-free and cap STLB scans at `4 KiB` (`memset`/`memmove`/`memcpy`) or `64 KiB` (`memcmp`/`memchr`/`strlen`/`strcmp`/`strncmp`, keeping `memchr` TBI tag). `exec_memop` rejects `nwatch != 0` / `n > 64 MiB`, steps `appine_mmu_lookup_super`, warms first-page TLB/STLB only if `(raw_va >> APPINE_VA_BITS) == 0`, and pops matching `dbt_rs` for `untag_pc(c->x[30])`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/process`: task run loop (`Dbt::attach`/`run`/`invalidate`/`flush`, exit handling,
-  leftover `ivau_page`, kicks).
-- `kernel/mmu`: `DbtSpace` lifecycle, code groups (`new_tag`/`share`/`retire_outside`), stale reuse
-  (`set_sources`/`trust`), and `set_memops`.
-- `kernel/exec`: `DbtRegs` selection (Go build-ID / `APPINE_DBT_REGS`) and bundled musl `DbtMemop`
-  discovery.
-- `kernel/oom` uses `written_code_bytes` for RSS accounting and periodically calls
-  `unmap_written_code`. Root pressure and cgroup `memory.high` trigger both `trim_dbt_pool` and
-  `unmap_written_code`. The host can also trigger `trim_dbt_pool` through `Machine::trim_memory`.
-- `engine` tests (`core/engine/tests/dbt.rs`) and `tests/lockstep`.
+- `engine/dbt-opt`: `dbt_{translate_insn,dp_operands,decode*_memop,emit_tlb_check*,emit_address_imm_reg,branch_operand,affine_kill,emit_stubs,member_fits,emit_member,tmp_reset,grp_reset,fwd_reset,ro_reset,prep_ro_reset,extend_page1,make_table_room,code_changed,lock,unlock,is_nogroup,tier0_defined,insn_uses_fp}`, `emit_load_guest_cached`, `emit.h`, `appine_dbt`/`appine_dbt_thread`/`xlate`/`block`/`prep` layouts, `t->rs` 3 KiB tail.
+- `engine/dbt-cache`: `dbt_{emit_stubs,make_table_room,code_changed,block_has_cond_branch,code_has_fp_entry,insn_is_fp_entry_cbz,link_entry_target,link_entry_target_known,words_hash,advance_inval_seq,flush_pending_relaxed,request_flush,clear_flush_wanted,patch_stub,nogroup_bloom_add,nogroup_bloom_hit,no_prof_bloom_add,source_id_hash,ro_flags_valid,ro_flags_merge,reg_sets}`, `dbt_{lock,unlock}`, `d->bg_prewarm_active`, `struct appine_dbt`/`xlate`/`prep`/`syncs`.
+- `kernel/process` (`task.rs`, `process.rs`): `Dbt::{attach,run,invalidate,flush,stats}`, `DbtStats`, kicks, `ivau_page`; `kernel/mmu` (`mm.rs`): `DbtSpace::*`; `kernel/dbt-cache`: `reserve_table`, `cancel_bg_prewarm`, `seal_startup`; `kernel/exec`: `DbtRegs`, memops, `attach`; `kernel/oom` & `kernel/boot`: `trim_dbt_pool`, `unmap_written_code`, `written_code_bytes`, `is_supported`.
+- `core/engine/tests/dbt.rs` (`102` tests; `tests/dbt/guest.rs` `0` tests; `tests/dbt/disk.rs` tests `reserve_table`, `cancel_bg_prewarm`, `seal_startup`; `attach_private`/`retire_tag`/`relro_spans` have 0 `core/engine/tests/` unit tests, covered in `core/kernel`; `dbt.c` has 4 `*_for_test` helpers, 3 declared inline in `tests/dbt.rs` and `appine_dbt_force_capacity_flush_for_test` in `dbt_internal.h`), and `tests/lockstep`.
 
 ### Outbound
 
-- `engine`: `struct appine_cpu` layout (`dbt_*`, `dbt_groups[8]`, `ivau_page`, `excl_*`, `tlb`,
-  `tlb_used`, `stlb`, `stlb_used`, `nwatch`), `appine_interp_step`/`exec`, `appine_simd_dp_decode`,
-  `appine_has`/`appine_has2`/`appine_native_available`, `fpcr_write_mask`, `appine_sync_dit`,
-  `appine_cpu_run`/`kick`/`init`, `appine_map_code`/`unmap_code`, `appine_guard_run`/`hold`/
-  `hold_fn`/`drop`/`fail`, and `sync_code_ranges`/`publish_code_lazily`.
-- `kernel/mmu`: 4-level 9-bit radix page-table layout (`PTE_SUPER_BIT`, `APPINE_PROT_*`),
-  `appine_mmu_translate`, `appine_mmu_lookup_super`, and `appine_tlb_fill`.
-- Host: `mmap`/`mremap`/`madvise`/`munmap`, pthreads (mutexes, condvars), icache maintenance, and
-  opt-in `APPINE_PERF_MAP` (`/tmp/perf-<pid>.map`).
+- `engine/dbt-cache`: `dbt_{drop_written,prefault_cache_unlocked,sync_range,publish_link,sync_all,veneer_lookup_locked,veneer_for_locked,branch_target_locked,relink_word,zalloc,release_pages,zfree,table_new,table_resize,table_insert,table_remove,link_block,rs_reset,compact_blocks,flush_locked,retire_flush,kill_parked,retire_add,retire_pc,invalidate_locked,ungroup,recheck,revive,nogroup_key,exec_span_at,host_page_size,mapped_might_contain,mapped_stage_locked,template_fetch,template_clear,template_trim,template_lock_shard,template_unlock_shard,template_store,perf_map}`, `dbt_flushed_*`, `bg_prewarm_rewind_locked`.
+- `engine/dbt-opt`: `dbt_try_fast_loop`, `dbt_trace_{enabled,block_eligible_locked,trampoline_locked,maybe_trampoline,commit_staged_locked,abort_staged_locked,handle_hot,free,flush_locked,prepare_pool,on_retire,retire_outside,retire_outside_ranges}`.
+- `engine`: `appine_cpu` + `appine_cpu_jc_ext`, `dbt_{clear_jump_cache,trim_spare_cpus}`, `appine_{interp_step,interp_exec,simd_dp_decode,has,id_register,native_available,sync_dit,cpu_run,cpu_run_unguarded,cpu_kick,map_code,unmap_code}`, `appine_guard_*`, `fpcr_write_mask`, `untag`/`untag_pc`, `clear_exclusive`, `sync_code_ranges`/`publish_code_lazily`.
+- `engine/mmu`: radix layout (`MMU_LEVELS`, `MMU_SUPER_*`, `PTE_SUPER_BIT`, `PTE_PROT_MASK`, `APPINE_PROT_*`), `appine_mmu_translate`, `appine_mmu_lookup_super`, `appine_tlb_fill_from_pte`.
+- Host: pthreads, `sched_yield`, `sysconf`, `madvise`, `malloc`/`free`/`qsort`.
 
 ## Invariants and gotchas
 
-- Tier 1 must match Tier 0 on every instruction via `dbt_tier0_defined` and
-  `appine_simd_dp_decode`; precise guest exceptions come from checking before mutating, never from
-  catching host signals.
-- While translated code runs, `struct appine_cpu` does not hold live guest registers (routines also
-  borrow `cpu->x[0..9]`, safe only because neither `Default` nor `Go` steals `x0..x15`, and `STXR`
-  borrows `x0..x2`). `struct appine_cpu` offsets (`TLB_OFF`, `STLB_OFF`, `dbt_groups`) are pinned
-  by `_Static_assert`s.
-- Guest FPCR stays unchanged during translated execution (changed masked writes exit `R_INTERP`),
-  so `d->exit` intentionally does not save host FPCR. Host `x18` is never touched.
-- Write TLB refills unconditionally require `APPINE_PROT_READ | APPINE_PROT_WRITE` so write-only
-  pages always fall back to Tier 0 and write-half hits safely serve atomics and grouped reads.
-- Every lock acquired inside `appine_guard_run` must be registered with `appine_guard_hold`/
-  `hold_fn` (within `MAX_LOCKS = 4`), and guarded paths must not call `malloc` (sole exception:
-  opt-in `APPINE_PERF_MAP` in `install`).
-- Code inspection reads through the execute alias (`*site`), never `rw(d, site)`, to avoid host
-  read fault-around faulting untracked pages into the writable W^X alias.
-- `emit_lookup` excludes `pc == 0` so an unordered `ldp` racing `dbt_table_insert` cannot match
-  new `code` with an empty slot's `key == 0`.
-- `table_relink` must reuse a parked block's original tombstone slot so `dbt_flush_locked` (which
-  clears only `table_used` indices) does not leak tombstones.
-- Known-address TLB checks rely on exact block-local `konst` invalidation; a stale constant would
-  bypass cross-page detection.
-- `set_memops` publishes `d->memops` before retiring blocks and `install` rechecks `memop_kind`
-  under `d->lock`, preventing stale memop blocks across updates or pooling.
-- `d->cross_page_blocks` is incremented on insert and only recomputed on compaction or cleared on
-  full flush, so small-range invalidation may conservatively scan bucket `first - 1` after cross-page
-  blocks are retired. Cross-page blocks are never parked, and `dbt_ungroup` only scans one page
-  bucket because fast loops never emit `R_UNGROUP`.
-- `appine_dbt_run` absorbs `R_CODE` and Tier 0 `APPINE_EXIT_CODE` in place, but returns immediately
-  on other Tier 0 exits leaving any pending `c->ivau_page` for the kernel caller to invalidate.
-- `dbt_routines.c` has a minor comment/code discrepancy (`emit_refill` comment says `x0–x4` while
-  saving `x0–x5`), and `dbt_internal.h` says groups cover `GROUP_SPAN` plus one access while
-  `dbt_group.c` enforces `hi - lo <= 512` total.
+- Tier 1 matches Tier 0 via `dbt_tier0_defined` (`dbt_tier0_base_defined` + `dbt_tier0_probe`) and `appine_simd_dp_decode` (pre-checking precise exceptions). `stolen_mask` clears bit 31 (`_Static_assert`); `DbtRegs` leaves `x0–x15` free; `dbt_decode_*memop` stays disjoint from `dbt_is_atomic`.
+- `_Static_assert`s enforce `APPINE_TLB_ENTRIES == 4096` (`TLB_OFF <= 488`, 16 B-aligned), `APPINE_STLB_ENTRIES == 1024`, `sizeof(appine_tlb_entry) == 32`, `JC_OFF` 4 KiB-aligned, `RS_SHIFT = 10` (1 KiB-aligned), `TO_COUNT <= 16` (`15`), `MAX_BLOCK_WORDS = 4096`, `ROUTINE_MAX_WORDS = 4096`, `GROUP_SPAN <= 4096`, `MAX_FWD_JOINS <= 128`, `LINK_NO_PROF_DELTA > max_cond_delta`, and `MEMOP_SUPER_MAX < MMU_SUPER_SIZE`.
+- Translated code never mutates host FPCR (`d->exit` restores only if changed from `cpu->fpcr`), leaves `x18` untouched, and lowers all valid `MSR DIT` inline (`appine_interp_step` must not mutate `c->dit`).
+- Write refills require `APPINE_PROT_READ | APPINE_PROT_WRITE`; `emit_fill` derives `w_mask` from `tag_write == ~svpn`; `emit_refill` checks bits `55:48`; `exec_memop` warms TLB/STLB only if `(raw_va >> APPINE_VA_BITS) == 0`; `ro_folded` blocks require an `nwatch` check at `code[body_off]`.
+- Locks inside `appine_guard_run` use `appine_guard_hold*` (`MAX_LOCKS = 4`), forbidding `malloc` except `APPINE_PERF_MAP`. Code inspection reads RX alias (`*site`), never `rw(d, site)`. `emit_lookup` excludes `pc == 0` against unordered `ldp` and bails on `TAG_PRIVATE_BIT`; `emit_predicted_return`/`d->memop_ret` compare raw `x30` vs untagged `pc + 4`, whereas `exec_memop` uses `untag_pc(c->x[30])`.
+- `taint_immutable_table_locked` bumps `inval_seq` before and after clearing `valid` bits so `valid_prep`, `leaf_reject_probe`, and `adrp_elided`/`ro_taint_abort` catch concurrent `ro_immutable` invalidations; `dbt_prefault_cache_unlocked` loads `cold_{a,b}_words` relaxed before CAS (`appine_dbt_free` clamps against them).
+- CMODX: conditional relinking requires `can_relink_branch` under `d->lock` + icache sync; `!alone` syncs unlocked via `dbt_sync_all` and revalidates; `dbt_patch_stub` checks `dbt_in_cold_stub_zone` before `LINK_AT_ENTRY` CAS; `dbt_emit_cold_stub_at` requires prior `dbt_cache_fits_need`.
+- Cross-module contracts: sync `d->traces`, clear `t->rs` tail on `rs_prof_dirty`, keep `prof_tramps` non-zero across pooling, keep `dbt_emit_routines < 4096` words, and reset `startup_{gen,shared_words}`/`bg_cancel`/`startup_sealed` on pool reuse.
 
 ## Confirmed bugs / technical debt
 
-None.
+- ARM64 icache sync issues an `isb` only on the publishing CPU (`sync_code_ranges` runs `isb` only on the calling thread and `publish_code_lazily` omits `dsb`/`isb`, with no peer ISB protocol); `dbt_retire_flush` and `dbt_revive` switch live entries non-atomically between `ldr` and `b` at `code[0]` and also update `code[ENTRY_CHECK_WORDS]` (and `2 * ENTRY_CHECK_WORDS` when `fp`) while peers execute them, lacking CMODX branch-to-branch guarantees.
 
 ## Open questions
 
 None.
-
-## To verify
-
-- Template copies reproduce a fresh translation exactly; there is no runtime self-check.
-- Tier 1's page-table walk uses plain, address-dependent loads where `mmu.c` uses acquire loads;
-  only architectural reasoning in comments argues they are equivalent.

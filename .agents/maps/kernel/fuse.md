@@ -3,550 +3,154 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/fuse.md` for the paired decision history.
 >
-> Verified: 2026-11-09 (full mapping: 3 research concerns; 14 claims checked by 2 independent verifiers — 10 confirmed and 4 partial, all corrected below; the bugs the research and verification found (umount races, parent loops, program copies, interrupts, oversized requests, open ENOSYS, clone ioctl, subtypes, xattr rules, link order, appends, mmap errors) fixed before this line)
+> Verified: 2026-12-21 (full refresh: 16 claims independently verified — 13 confirmed, 3 partial patched, 0 refuted; 3 confirmed bugs/debt recorded below)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: upstream's page cache, shared-mapping writeback, directory locks and batched lookups merged with the retained host shared-storage server, whose replies now complete through `Conn::answer`)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored the host storage server and retained Linux 6.12 STATX and delivery semantics)
 
 ## Responsibilities
 
-`kernel/fuse` implements the FUSE connection and file-operation machinery, following Linux 6.1's
-`fs/fuse` for guest daemons (sshfs, rclone mount, fuse-overlayfs and libfuse programs) served through
-`/dev/fuse`, and using the same machinery for an in-process host shared-storage server. It provides:
+Linux 6.12 FUSE (`fs/fuse`) client letting guest daemons serve filesystems by reading requests and writing replies or cache notifications on `/dev/fuse`.
 
-- the connection (`Conn`): mount options, `FUSE_INIT` negotiation, the request queue, requests in
-  Linux's wire format matched with replies by `unique`, interrupts, notifications, and aborting;
-- the `/dev/fuse` device file: attaching to a connection, read, write, readv/writev, splice, poll
-  and the clone ioctl;
-- a cache of what the server said about nodes, names, attributes and links (`Fuses`), which path
-  resolution reads under the BKL, and the retry that fetches what it lacks;
-- the file syscalls on FUSE nodes and open FUSE files: open and create, reads and writes,
-  directory listing, namespace changes, attribute and xattr changes, statfs, access, fsync,
-  fallocate, flushing and releasing, demand reads and writeback for shared mappings, and
-  program snapshots for execve;
-- forgetting nodes nothing uses (`FUSE_FORGET`);
-- descriptor-anchored host shared-storage operations with Android's host permissions.
+- `core/kernel/src/vfs/fuse.rs` owns the wire format, `Conn`, `DevFile`, `Fuses` node/dentry/attr cache, `FUSE_RETRY` queries (`Query`/`serve`), open/forget accounting, notifications, and periodic mapped-page writeback (`flush_dirty`).
+- `core/kernel/src/syscall/fuse.rs` owns file, directory, attribute, xattr, socket-bind, mapping fill/writeback, prefault, flush, and node-sweep operations around waits that drop the BKL.
 
-Root: `core/kernel/src/vfs/fuse.rs` (connection, device, cache, retries, request helpers),
-`core/kernel/src/vfs/fuse/host.rs` (the host server) and `core/kernel/src/syscall/fuse.rs`
-(the file syscalls on FUSE nodes).
-
-Outside the module: the walker, mount table, fd tables and the dispatch of every file syscall
-(`kernel/vfs`, `kernel/files` and `kernel/fileio`, which hand FUSE nodes and files to this module), the syscall
-dispatcher's retry loop (`kernel/process`), execve (`kernel/exec`), poll and epoll (`kernel/poll`),
-the VMAs and host backing for mapped data (`kernel/mm`), mountinfo (`kernel/procfs`).
+- `core/kernel/src/vfs/fuse/host.rs` serves optional host shared storage without a guest daemon.
 
 ## Key types
 
-- `Conn` (`Rc<RefCell<Conn>>`) — one connection (Linux's `fuse_conn` with its input queue): the
-  instance's device number and `Options`, the mounter's user and pid namespaces, the INIT state
-  (waiting, ready, refused), `aborted`, what INIT negotiated (`minor`, accepted `flags`,
-  `max_write`, `max_read`), `no` (operations the daemon answered ENOSYS to), the number of attached
-  device files, the next `unique` (even, from 2), the queues `pending` and `interrupts` plus
-  `requests` by unique, the `forgets` to send with Linux's `forget_batch`, `opens`, the open
-  handles of each node id, `doomed`, the node ids marked for prompt forgetting (either kept at
-  `drop_caches` only for a release in flight, or whose last link was removed through the mount),
-  `rename_busy`, which serializes cross-directory directory moves on the instance, and an
-  optional `Arc<host::Host>` (`host`) when served in process.
-- `Req` — the whole message, its state (`Pending` until read or host dispatch, `Sent` until answered, `Done` with
-  the reply or error), whether nobody waits for it (`background`: INIT, RELEASE, periodic
-  writeback), optional `BgWriteback` RAII guard (clearing `FillPages::bg_busy` on drop), and
-  whether its caller was interrupted.
-- `Options` — `fd`, `rootmode`, `user_id`/`group_id` (kernel IDs), `default_permissions`,
-  `allow_other`, `max_read`, `subtype`.
-- `DevFile` (`FileKind::FuseDev`) — the connection once attached (None before), the device node it
-  was opened through, the opener's user namespace.
-- `Fuses` (in `Vfs`) — connections by device number, `Node`s by `FuseId`, the node of each
-  (device, daemon node id), a `clock` counting entries, `sweep_at` (the high-water mark above
-  which new entries ask for a sweep), and `mapped`/`next_writeback` (tracking mapped nodes for
-  periodic dirty-page writeback).
-- `FuseId` — a node's number, never reused; `Node::Fuse(MountId, FuseId)` in the VFS. `key(id)` is
-  `3 << 62 | id`, its number in tables keyed by inode (locks, inotify watches, a program's inode,
-  AF_UNIX path socket bindings).
-- `Node` — device and daemon node id, the directory and name it was last found under (a root's
-  parent is itself), the last attributes (`Attr`, owners as kernel IDs) with their validity,
-  `attr_seen` (whether prior attributes exist for `FUSE_AUTO_INVAL_DATA` comparison) and the
-  syscall that fetched them, the directory's cached names (node, or None for a missing name, with
-  validity and syscall), a symlink target read in this syscall, `nlookup` (entries the daemon
-  returned for it) and `seen` (the clock when last entered). It also holds `io_busy` (serializing
-  fills, writeback, writes and size changes), `dir_busy`/`dir_waiters` (serializing
-  directory-modifying operations and keeping waited directories pinned against eviction), a weak
-  reference to live mapped pages, a weak reference (`sock_pin`) pinning bound AF_UNIX sockets
-  against eviction, and a pinned writable mapping if teardown writeback needs a retry.
-- `Entry` — a `fuse_entry_out`: node id (0 for a missing name), attributes, both validities.
-- `Query` — what a walk lacked: `Lookup`, `LookupWalk` (batching consecutive uncached plain
-  components in one retry), `Getattr` (with optional open file handle), `Readlink`, `Program`.
-- `Handle` (`FileKind::Fuse`, or a FUSE `Directory`'s `fuse`) — Linux's `fuse_file`: connection,
-  node, node id, the daemon's file handle, the `FOPEN_*` flags, the open flags sent,
-  directory or not, and `no_release` when no open was made. Every handle is counted in its
-  connection's `opens` (`counted`) until dropped.
-- `Fill` pins the open file used by a mapping. Its `FillPages` is shared by mappings of the same
-  node, including those opened through a hard link or bind mount.
-- `SWEEP`, `DROP` — atomics asking for a sweep of the node cache at the end of a syscall, and for
-  dropping every unused node (`drop_caches`).
-- `Io` (syscall side) — a copy of a handle's fields, taken so no borrow is held while waiting.
-- `SetAttr` — the fields a `FUSE_SETATTR` sets; times as leave, now, or a value.
-- `Errno::FUSE_RETRY` (600) — internal: a walk needs a reply; never returned to the guest.
-- `host::Host` / `State` — a mutex-protected host root, O_PATH anchors indexed by host device and
-  inode, lookup counts and open file/directory handles; all access runs outside the BKL.
+- `Conn` (`vfs/fuse.rs`) — per-instance FUSE connection: `dev`, `Options`, mounter `user_ns`/`pid_ns`, `InitState` (`Waiting`, `Ready`, `Refused`), `aborted`, negotiated `minor`/`flags`/`max_write`/`max_read`, `no` `ENOSYS` opcode bitmask, `devs` count, `next_unique`, `pending`/`interrupts`/`forgets` queues, `requests` map, `forget_batch` pacing counter, `opens` refcounts, `doomed` node-ID set, and `rename_busy`.
+- `Req` / `ReqState` / `BgWriteback` (`vfs/fuse.rs`) — queued/in-flight request (`message` with 40 B `fuse_in_header`, `Pending`/`Sent`/`Done`, `background`, `force`, `interrupted`, optional `BgWriteback` whose `Drop` clears `FillPages::bg_busy` and wakes `wake::LOCK`).
+- `DevFile` / `Delivery` (`vfs/fuse.rs`) — `/dev/fuse` open description (`DEV_RDEV = 10:229`, `0666`) holding optional `Rc<RefCell<Conn>>`, device `ino`, and `opener_ns`; `Delivery` (`Interrupt`, `Forget`, `Request`) bridges `Conn::stage_read` and `Conn::commit_read`.
+- `Options` (`vfs/fuse.rs`) — parsed mount options (`fd`, `rootmode`, `user_id`, `group_id`, `default_permissions`, `allow_other`, `max_read` defaulting to `u32::MAX`, `subtype`) and mountinfo formatter (`Options::show`).
+- `Fuses` / `Node` / `Entry` / `Attr` / `Kstatfs` (`vfs/fuse.rs`) — per-`Vfs` FUSE registry (`conns` by `dev`, `nodes` by monotonic `FuseId`, `by_nodeid` by `(dev, nodeid)`, adaptive `sweep_at`, `mapped` set, `next_writeback`); `Node::Fuse(mnt, id)` adds mount identity; `Node` holds single `(parent, name)`, `Attr` (with optional `btime_ns`), validity deadlines/tokens, `attr_seen`, `children` (positive/negative), token-refreshed `link`, `io_busy`/`dir_busy`/`dir_waiters`, weak `pages: Weak<FillPages>`, `retry_writeback`, `nlookup`, weak `path_pin`/`sock_pin`, `unlinked`, `no_sec`, and LRU `seen` clock.
+- `Query` / `Handle` / `Released` / `ReleasedQueue` (`vfs/fuse.rs`) — thread-local retry queries (`Lookup`, `LookupWalk`, `Getattr`, `Statx`, `Readlink`, `Program`, `FileCaps`) paired with `Errno::FUSE_RETRY` (600); `Handle` tracks open `fh`/`open_flags`/`flags`/`dir`/`no_release` and queues `RELEASE`/`RELEASEDIR` on drop (deferring to `ReleasedQueue` when `Conn` is borrowed).
+- `Io` / `Make` / `SetAttr` / `DirWaiter` / `DirGuard` / `RenameGuard` (`syscall/fuse.rs`) — borrow-free I/O descriptor extracted from `Handle`, creation/setattr descriptors, and RAII directory/rename lock guards (`DirWaiter` pins `dir_waiters` against `Fuses::evict`).
+- `Fill` / `FillPages` (`mm.rs`), `FuseSnapshot` (`fd.rs`), and `FuseExe` (`process.rs`) — per-open mapping pin + shared sparse memfd `FillPages`, unlinked executable memfd snapshot, and pinned `/proc/<pid>/exe` node identity/caps.
+
+- `host::Host` is a descriptor-based, lazily opened host directory server held by `Conn` as
+  `Option<Arc<host::Host>>`; `Conn::shared_storage` constructs its already-ready connection.
 
 ## Public entry points
 
-- Connection and device (`vfs::fuse`): `Options::parse`/`show`, `Conn::new`/`shared_storage`/`allows`/`abort`,
-  `send_init`, `call`, `call_as`, `background`, `dev_read`, `dev_write`, `DevFile` (`new`,
-  `attach`, `readiness`, `object`), `atomic_o_trunc`, `dont_mask`.
-- Cache and retries: `Fuses` (`add`, `remove`, `root_of`, `conn`, `conn_of`, `get`, `node`,
-  `cached_child`, `enter`, `enter_negative`, `forget_child`, `moved`, `is_within`, `set_attr`,
-  `stale`, `link`, `set_link`, `evict`, `unlinked`, `pin_socket`, `track_mapped`), `token`,
-  `new_syscall`, `need`, `serve`, `program`, `lookup`, `getattr`, `getattr_no_inval`,
-  `cached_attr`, `cached_attr_fh`, `target`, `key`, `id_of`, `drop_caches`, `flush_dirty`.
-- Request helpers: `open`, `read`, `write`, `readdir`, `statfs`, `access`, `getxattr`,
-  `lock_owner`, `snapshot`.
-- File syscalls (`syscall::fuse`): `open`, `create`, `make`, `remove`, `rename_at`,
-  `setattr`, `read`, `write`, `lseek`, `fill_dir`, `fsync`, `fallocate`, `flush`, `flush_all`,
-  `flush_at_exit`, `stat`, `stat_fh`, `statfs`, `access`, `may_chdir`, `xattr_permission`,
-  `set_xattr`, `parent`, `mkdir`, `mknod`, `bind_socket`, `symlink`, `link`, `unlink`, `truncate`,
-  `ftruncate`, `file_io`, `io_of`, `map_fill`, `fill`, `prefault`, `prefault_range`,
-  `prefault_iov`, `sweep`, `dev_ioctl`, `seekable`, `checks_permissions`.
-- VFS hooks this module relies on: `Vfs::new_fuse`, `add_fuse_mount`, `fuse`/`fuse_mut`,
-  `fuse_child`, `fuse_permission`, `type_of`, `mount_nodes`.
+- Mount, device, and poll: `Options::{parse, show}`, `send_init`, `dev_read`, `dev_read_with`, `dev_write`, `dev_ioctl`, `DevFile::{attach, readiness, object}`, `Conn::abort`, `Fuses::{add, remove}`.
+- Walks, cache, and retry: `new_syscall`, `need`, `serve`, `Fuses::{cached_child, enter, enter_negative, forget_child, moved, set_attr, stale, unlinked, evict}`, `cached_attr`, `cached_attr_fh`, `cached_statx`, `prefault`, `prefault_range`, `prefault_iov`, `sweep`, `drop_caches`.
+- File and namespace syscalls: `open`, `create`, `read`, `write`, `lseek`, `fill_dir`, `fsync`, `fallocate`, `flush`, `flush_as`, `flush_all`, `flush_at_exit`, `flush_released`, `seekable`, `io_of`, `file_io`, `stat_fh`, `statfs`, `access`, `may_chdir`, `setattr`, `truncate`, `ftruncate`, `xattr_permission`, `set_xattr`, `getxattr`, `mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rename_at`, `bind_socket`, `checks_permissions`, `cleared_setid_mode`, `remove_file_caps`.
+- MM, exec, and procfs: `map_fill`, `fill`, `fill_for_dump`, `sync_mapping`, `remove_mapped`, `flush_mappings`, `flush_dirty`, `program`, `file_caps`, `mapped_paths`, `key`, `id_of`.
 
 ## Data flow / lifecycle
 
-### Mounting and the connection
+### In-process host storage
 
-- Opening the node with device number 10:229 (`/dev/fuse`, 0666 in the boot `/dev` and the
-  store's) gives a `DevFile` with no connection: read and write are EPERM, poll only `POLLERR`,
-  seeking ESPIPE.
-- mount(2) of type `fuse` or `fuse.<subtype>` (6.1's `fuse_get_tree`, `fuse_fill_super`): an empty
-  subtype, or a `subtype=` option as well, is EINVAL; options as `Options::parse` (the VFS's
-  superblock words skipped, unknown options, bad numbers, a type Linux does not know as
-  `rootmode`, unmapped IDs and `blksize` EINVAL). An `fd` that is not open is EINVAL. One already
-  attached to a connection mounts that instance again while it exists (ENOTCONN otherwise),
-  ignoring the values of the other options and needing none of them. Otherwise `rootmode`,
-  `user_id` and `group_id` are required and the file must be a `/dev/fuse` opened in the mounter's
-  user namespace (EINVAL).
-- A new instance gets its own device number, a connection, and a root node (node id 1, the type of
-  `rootmode`, attributes not fetched); the device file is attached and `FUSE_INIT` queued
-  (7.37, 128 KiB readahead, the offered flags). The mount does not wait for INIT.
-- Offered: `ATOMIC_O_TRUNC`, `EXPORT_SUPPORT`, `BIG_WRITES`, `DONT_MASK`, `AUTO_INVAL_DATA`,
-  `NO_OPEN_SUPPORT`, `PARALLEL_DIROPS`, `HANDLE_KILLPRIV`, `MAX_PAGES`, `NO_OPENDIR_SUPPORT`
-  (libfuse 3.17 ends the session when a filesystem wants an unoffered flag, and fuse-overlayfs
-  always wants `DONT_MASK`). Not offered: `ASYNC_READ` (read(2) is not read ahead, and sshfs reads
-  ahead itself only when it is not offered), writeback cache, readdirplus, POSIX and flock locks,
-  splice (libfuse decides splice by itself).
-- The INIT reply: an error or another major version refuses the connection (every request is then
-  ECONNREFUSED); otherwise accepted flags are those offered, pages per request 32 (or the reply's
-  `max_pages` clamped to 1–256 with `MAX_PAGES`), `max_write` the reply's within one page and that
-  many pages, `max_read` the option's within the same bounds. A short reply from an old daemon
-  counts its missing fields as 0.
-- mountinfo shows the type with its subtype and the options `user_id`, `group_id` (in the
-  mounter's namespace), `default_permissions`, `allow_other`, `max_read` (at least 4096) when
-  given. statfs reports `FUSE_SUPER_MAGIC`; `/proc/filesystems` lists `nodev fuse`.
-- A forced unmount aborts the whole connection before the mount's busy check. The last attached
-  device file closing also aborts it, as does `Vfs::collect` when no attached or detached mount of
-  the instance remains. Collection also removes the instance and its cached nodes. Aborting wakes readers,
-  pollers and callers waiting for INIT or a reply. Requests not yet answered end with ECONNABORTED,
-  new ones are ENOTCONN, the daemon's reads ENODEV and writes ENOENT, poll `POLLERR`.
+`Conn::shared_storage` uses protocol 7.41 and direct-I/O opens. Foreground requests drain
+pending messages and forgets, mark requests `Sent` to retain their node pins, dispatch host
+work off-BKL, and complete through `Conn::answer`. Guest daemon replies use the same answer
+path while retaining their INIT pre-validation and staged device delivery. Unsupported host
+`STATX` records `no::STATX` and falls back to `GETATTR`. Host-backed data stays outside the
+SQLite store, and shared mappings of direct-I/O handles remain refused. Descendants use
+descriptor-anchored `O_PATH`/`O_NOFOLLOW` opens; symlink resolution stays in the guest walker.
 
-### Host shared storage
+### Establishing an instance and INIT negotiation
 
-- `kernel/mount` creates `Conn::shared_storage`: subtype `shared_storage`, `allow_other`, no
-  `default_permissions`, already Ready at the current protocol version, with `ATOMIC_O_TRUNC`,
-  `BIG_WRITES` and 128 KiB request limits. It needs no device file or INIT exchange.
-- The trusted root path must be absolute and contain no NUL. It is opened lazily as an O_PATH
-  directory; failed host opens leave it unopened so later operations retry after a permission grant
-  or directory creation. Once opened, the root remains anchored to that directory.
-- LOOKUP opens one validated name relative to its parent's descriptor with O_PATH and O_NOFOLLOW.
-  Host symlink text is returned by READLINK and followed by the guest walker. Reopens use
-  `/proc/self/fd`, preserving open inodes across host rename, replacement and unlink. Ordinary host
-  I/O opens only regular files and directories.
-- Namespace operations, reads/writes, truncate/timestamps, directory cookies, fsync, statfs, seek
-  and fallocate use host descriptors. WRITE applies the current guest append flag and uses a host
-  append write when set. Host errors are returned as guest errnos.
-- Attributes expose host inode numbers, matching readdir, with guest uid/gid zero and only ordinary
-  permission/type bits. Guest ownership or permission changes are rejected unless they match that
-  presented metadata; no host ownership or privileged mode bits are applied. New files use at most
-  0666 and directories 0777, with umasks. Hard links and xattr writes are EOPNOTSUPP; xattr reads
-  report ENODATA and lists are empty, so host capabilities and SELinux labels stay hidden.
-- Entry and attribute validity is zero: later syscalls query again to see other apps' changes.
-  Guest users share the Android app's host access; inotify still reports only changes made through
-  this kernel.
-- Host handles are opened with `FOPEN_DIRECT_IO`: shared mmap is refused (ENODEV), so a host
-  connection has no dirty mapped pages and no periodic background writeback is queued on it.
-  Private mappings fill through ordinary `request` calls.
+- Opening `/dev/fuse` (`10:229`, mode `0666`) creates an unattached `FileKind::FuseDev(DevFile)` recording `opener_ns = cred.user_ns`; `dup` shares the `DevFile`. Unattached read/write returns `EPERM`, poll `POLLERR`, and `lseek`/positional I/O `ESPIPE`.
+- `Fs::from_type` accepts `fuse` and `fuse.<subtype>` (`fuseblk` yields `ENODEV`, `/proc/filesystems` lists only `nodev fuse`); `FsContextFile::new` rejects bare `"fuse."` (`EINVAL`). Via `fsopen`/`fsconfig`, `FsContextFile::option` rejects empty/bad keys and duplicate `source=`, validates each `Fs::Fuse` option via `Options::parse`, and for `fd` (`SET_STRING`/`SET_FD`) immediately resolves `FileKind::FuseDev` and pins `fuse_fd` across `close` until `CMD_CREATE`/`CMD_CREATE_EXCL`.
+- `Options::parse` splits comma-separated fields (ignoring empty segments) and accepts bare superblock flags (`ro`, `rw`, `sync`, `async`, `dirsync`, `mand`, `nomand`, `lazytime`, `nolazytime`), `source=<val>`, `subtype=<val>` (once; empty allowed on plain `fuse`), decimal `fd`/`user_id`/`group_id`/`max_read` (IDs must map via `cred.uid_in`/`gid_in`), octal `rootmode` (valid `S_IFMT`), and valueless `default_permissions`/`allow_other`. Unknown keys (including `blksize`), bad numbers, unmapped IDs, or values on valueless flags return `EINVAL`. Mountinfo shows `.subtype` if set, `conn.user_ns`-mapped `user_id`/`group_id`, enabled permission flags, and `max_read` (floor 4096, omitted at `u32::MAX`), while `statmount(FS_TYPE)` always reports `"fuse"`.
+- `fuse_mount` parses `data` with `Options::parse` (rejecting empty suffix or duplicate `subtype=` on `fuse.<subtype>` with `EINVAL`), then resolves `config.fuse_fd` or `opts.fd` (`EINVAL` if missing). An already-attached `DevFile` reuses its `Conn` and root with original options and owner (`ENOTCONN` if collected, `EBUSY` on `CMD_CREATE_EXCL`). Fresh instances require `rootmode`, `user_id`, `group_id`, and `opener_ns == cred.user_ns` (`EINVAL` otherwise); VFS allocates dev/mount, creates self-parented root `nodeid = 1` (`attr_seen = false`), sets superblock flags/owner, increments `conn.devs`, queues background `FUSE_INIT`, and calls `fast_changed()`. `reconfigure_super` ignores FUSE options on remount.
+- `send_init` queues background `op::INIT` (26, `nodeid = 0`, zero creds, 64-byte payload) offering protocol `7.41`, `max_readahead = 128 KiB`, low flags (`ATOMIC_O_TRUNC`, `EXPORT_SUPPORT`, `BIG_WRITES`, `DONT_MASK`, `AUTO_INVAL_DATA`, `NO_OPEN_SUPPORT`, `PARALLEL_DIROPS`, `HANDLE_KILLPRIV`, `MAX_PAGES`, `NO_OPENDIR_SUPPORT`, `INIT_EXT`), and high flag `HAS_EXPIRE_ONLY` (bit 35); `ASYNC_READ`, `WRITEBACK_CACHE`, `READDIRPLUS`, remote locks, and splice flags are unoffered.
+- `dev_write` intercepts non-interrupt `INIT` replies before generic error-body validation, removes the request, calls `init_reply`, and wakes `answers`. `init_reply` presets `InitState::Refused`, rejects `body.len() > 64` or nonzero `error` with nonempty body (`EINVAL` while still consuming `INIT`), and zero-pads short replies to 64 B. Nonzero `error` or `major != 7` succeeds the write leaving `Refused` (later RPCs get `ECONNREFUSED` unless aborted -> `ENOTCONN`); otherwise it stores `minor`, sets flags to 0 if `minor < 6` else intersects offered flags (reading `flags2` only on `INIT_EXT`), sets page ceiling to `32` or `max_pages.clamp(1, 256)` with `MAX_PAGES`, sets `max_write` to `4096` if `minor < 5` else `max_write.clamp(4096, ceiling * 4096)`, clamps `opts.max_read` to the same range, and transitions to `Ready`.
 
-### Requests and waiting
+### Requests, interrupts, device I/O, and aborts
 
-- `call` waits until INIT has been answered (only a kill stops that), queues the request with the
-  caller's filesystem IDs mapped into the connection's user namespace (overflow IDs when unmapped)
-  and its thread id in the connection's pid namespace (0 when not visible), wakes the readers and
-  waits with the BKL released. `FUSE_ACCESS` carries the IDs of the credentials it is asked for
-  (`call_as`): the real ones for access(2) without `AT_EACCESS`.
-- Waiting (6.1's `request_wait_answer`): a signal marks the request interrupted; once the daemon
-  holds it a `FUSE_INTERRUPT` is queued (at once, or when the daemon reads an already-interrupted
-  request) and the wait goes on. A killed thread takes back a request not yet read (EINTR), except
-  a forced one (flush, teardown writeback or a core-dump fill); one already read, or forced, is waited for until
-  answered or aborted (after an interrupt), unless the system is stopping, when it is left to the
-  daemon and the call is EINTR.
-- One wake object per side: every reply wakes every waiter of the connection, every new request
-  every reader.
-- For a host connection, `request` drains pending messages and forgets, marks requests Sent and
-  keeps them in `Conn.requests`, then uses `Cx::unlocked` for the host mutex and dispatch. Replies
-  use the same `Conn::answer` path as device replies (request accounting included, and a
-  background-writeback reply it hands back is finished with `finish_bg_writeback`); an abort that
-  won the race keeps its error.
-  Keeping Sent requests lets eviction retain their nodes while the BKL is released.
-- `background` queues RELEASE and RELEASEDIR with nobody waiting (an open file's last reference
-  dropping), unless the connection is refused or aborted; their replies are dropped. When the
-  connection is borrowed as the last reference goes, the release and the node's open count wait in
-  a per-thread queue (`Released`) that `flush_released` empties at the end of the syscall or at
-  thread exit, with the BKL held.
+- Foreground RPCs (`call`, `call_as`, `call_forced`) run `wait_init` on `answers` (`ENOTCONN` if aborted, `ECONNREFUSED` if refused, `EINTR` if killed unless `force && !stopping`), encode the 40-byte LE `fuse_in_header` with even `unique` (starting at 2, stepping by 2; `fsuid`/`fsgid` mapped through `conn.user_ns` or `OVERFLOW_ID`, `tid` through `conn.pid_ns` or 0; background calls send zero IDs), append to `pending`, wake `readers`, drop BKL, and wait on `answers`.
+- In `wait_answer`, `Done` removes and returns the result; `Pending` + `killed && !force` retracts the request (`EINTR`); `Pending | Sent` + `killed && stopping` converts to `background = true` and returns `EINTR`. Signals on interruptible requests (`!interrupted && !(killed && force)` and `no & no::INTERRUPT == 0`) mark `interrupted = true` and, if `Sent`, immediately queue `FUSE_INTERRUPT` (`unique | 1`, `orig_unique` body) and wake `readers`, or if `Pending`, defer queuing to `commit_read`.
+- `dev_read_with` checks `dev_conn` (`EPERM` if unattached), validates `len >= max(8192, 80 + max_write)` (`EINVAL`) before `aborted` (`ENODEV`), and stages via `stage_read`: live `Sent` interrupts first, then forgets (draining freely when `pending` is empty, else alternating 16 forgets and 8 pending requests via `forget_batch`; `FUSE_FORGET` for 1 entry or `minor < 16`, else `FUSE_BATCH_FORGET` packing `(len - 48) / 16` `(nodeid, nlookup)` pairs), then oldest `Pending` request (oversized requests pop immediately: dropped if background, `E2BIG` for `SETXATTR`, `EIO` otherwise). `deliver` runs under BKL with `Conn` unborrowed; `commit_read` commits queue/unique/`forget_batch`/`Sent`/deferred-interrupt state only on `Ok`. Empty buffer returns `EAGAIN` if nonblocking, `ERESTARTSYS` on interrupt, else sleeps on `readers`.
+- Scalar/vector `/dev/fuse` I/O caps at `FUSE_CHUNK` (8 MiB): empty scalar `read` still calls `dev_read_with` (`EPERM`/`EINVAL`), zero-total `readv`/`writev` and empty scalar `write` return 0 immediately, `read`/`readv`/`splice` faults (`EFAULT`) or short pipe slots (`EIO`) leave queues/uniques intact. `FuseDev -> pipe` splice honors only device `O_NONBLOCK` and requires `msg.len().div_ceil(PIPE_BUF) <= free_slots()`; `pipe -> FuseDev` splice snapshots up to `len` under `Splicing` and consumes pipe data only after `dev_write` succeeds.
+- `dev_write` checks `dev_conn` (`EPERM`), `len >= 16 && header.len == data.len()` (`EINVAL`), then `aborted` (`ENOENT`). `unique == 0` dispatches notifications; valid errors are `-511..=-1` (`EINVAL`); non-`INIT` replies reject nonzero `error` with nonempty body (`EINVAL`) and unmatched/non-`Sent` `orig = unique & !1` (`ENOENT`). Interrupt replies (`unique & 1 != 0`) must be header-only (`ENOSYS` sets `no::INTERRUPT`; `EAGAIN` requeues `orig`). Normal `ENOSYS` sets `Conn::no` bits (`OPEN`, `OPENDIR`, `FLUSH`, `ACCESS`, `CREATE`, `FSYNC`, `FSYNCDIR`, `*XATTR`, `LSEEK`, `FALLOCATE`, `RENAME2`, `STATX`). `writev` chunks at `FUSE_CHUNK`.
+- `DevFile::readiness` returns `POLLERR` when unattached/aborted, `POLLOUT | POLLWRNORM` on borrow conflict, plus `POLLIN | POLLRDNORM` for pending requests, forgets, or live `Sent` interrupts; `arrivals_with` returns `[0, 0]`. `dev_ioctl` implements only `FUSE_DEV_IOC_CLONE` (`0x8004_e500`, matching `opener_ns`, else `EINVAL`), returning `ENOTTY` for all other ioctls including `FUSE_DEV_IOC_BACKING_*`.
+- `Conn::abort` (triggered by last `DevFile::drop`, `umount2(MNT_FORCE)` before busy checks, or `Vfs::collect` -> `Fuses::remove` when no attached or detached mount remains) sets `aborted = true`, clears `pending`/`interrupts`/`forgets`, drops `background` requests (`BgWriteback` clears `bg_busy`), fails foreground requests with `ECONNABORTED`, and wakes `readers`, `answers`, and `wake::LOCK`.
 
-### The device
+### Daemon notifications (`FUSE_NOTIFY_*`)
 
-- read (6.1's `fuse_dev_do_read`): the buffer must hold 8 KiB and a whole write request (EINVAL,
-  checked first); then ENODEV once aborted; interrupts for requests still held go first, then
-  forgets (all of them while no request is pending, otherwise up to 16 before the next request and
-  then 8 requests in a row: `FUSE_FORGET` for one, `FUSE_BATCH_FORGET` for several from a 7.16 or
-  later daemon, neither answered, each taking a unique), then the oldest request, which becomes
-  `Sent`. A request too large for the buffer ends with EIO (E2BIG
-  for SETXATTR) and the next is taken. Nothing to read: EAGAIN when nonblocking, `ERESTARTSYS` on a
-  signal, otherwise it waits.
-- write (`fuse_dev_do_write`): shorter than a header or a length unlike the write's is EINVAL;
-  ENOENT once aborted; unique 0 is a notification; an error must come alone and be a negative errno
-  above -512 (EINVAL); then an interrupt's reply must be for a request still held (ENOENT) and a
-  bare header (EINVAL), ENOSYS stopping interrupts, EAGAIN queuing it again, any other error
-  accepted; a reply to anything but a held request is ENOENT. An ENOSYS reply marks the operation in `no`. The INIT reply is taken by the
-  connection.
-- `INVAL_INODE` expires attributes. A nonnegative offset also invalidates overlapping mapped
-  pages across all address spaces. A nonpositive length covers the remainder of the file.
-  `INVAL_ENTRY` and `DELETE` drop the name and directory attributes. `STORE` updates cached
-  `FillPages` (and `attr.size` if extended) directly—populating whole or EOF-tail cold pages
-  without `FUSE_READ`, updating resident pages and clean baselines, and invalidating Tier 1
-  executable code translations when resident bytes change. `POLL` is accepted, and `RETRIEVE`
-  returns ENOSYS.
-- read, write, readv and writev of the device move one whole message (up to 8 MiB); splice into a
-  pipe takes one whole request (the device's own `O_NONBLOCK`, EIO when the pipe lacks room, the
-  request then lost as in Linux). Splice from a pipe validates the header against the bytes
-  available up to the requested length. A mismatch returns EINVAL and leaves the pipe intact.
-- poll: always writable, readable while a request, a forget, or an interrupt for a held request waits,
-  `POLLERR` once aborted or unattached.
-- `FUSE_DEV_IOC_CLONE` attaches an unattached device file to the connection of another, both
-  opened in one user namespace; anything else, a bad fd included, is EINVAL.
+- `INVAL_INODE` (`2`): rejects trailing bytes (`EINVAL`), stales attrs on `(dev, nodeid)` (`ENOENT` if absent), and if `offset >= 0` calls `invalidate_pages` across all distinct `Mm`s (through `u64::MAX` when `len <= 0`).
+- `INVAL_ENTRY` (`3`) & `DELETE` (`6`): require `namelen <= 1024` with NUL at `name[namelen]` (`EINVAL`; trailing bytes ignored; `DELETE` discards `child` ID and ignores flags). `INVAL_ENTRY` with `EXPIRE_ONLY` (`1`) stales parent attrs and zeroes child `(until, token)` while keeping open dentries connected (`ENOENT` if parent or child missing). Plain `INVAL_ENTRY` and `DELETE` forget `name`, stale parent, emit `dentry_unlinked` if cached, and return `Ok(())` even if absent.
+- `STORE` (`4`): validates `data.len() == size`, `offset + size` overflow (`EINVAL`), and node existence (`ENOENT`). With live `FillPages`, calls `FillPages::notify_store` before growing `n.attr.size`: empty `data` past EOF resizes `FillPages` and returns `Ok(false)` without code invalidation; nonempty `data` bumps `generation`, fills cold full/EOF-tail pages, updates resident partial pages and clean baselines (leaving cold partial pages cold), and calls `invalidate_code_pages` if materialized pages changed.
+- `POLL` (`1`) is a no-op `Ok(())`, `RETRIEVE` (`5`) returns `ENOSYS`, and other notify codes return `EINVAL`.
 
-### The node cache and retries
+### Walks, retries, node cache, and eviction
 
-- Each syscall gets a new token (`new_syscall`, which also drops the program copies of the last
-  one). A cached name or attribute is usable while its validity lasts, or when its fetch token is
-  at least the current nonzero syscall token; symlink text follows the same token rule without a
-  timed validity. Thus a later-started overlapping syscall can fill a zero-validity cache for an
-  earlier walk without erasing its retry progress; explicit invalidation still removes validity.
-- A walk in a FUSE directory reads the cache: `fuse_child` / `lookup_walk` for a name, the cached
-  type for `is_dir` and symlinks, the cached parent for `..` (no `..` lookup is ever sent), the
-  cached link for a target. When a walk misses cache on a plain component, `lookup_walk` batches
-  consecutive plain components (`!= "."`, `!= ".."`, `<= NAME_MAX`) into `Query::LookupWalk`, so
-  multi-component cold FUSE paths resolve in O(n) RPCs and a single retry instead of restarting
-  from the root per component; `serve` stops the batch on non-directories, symlinks, mount points,
-  search-permission failure, signal/kill, or lookup error. What it lacks becomes a `Query` (`need`)
-  and the internal `FUSE_RETRY`; the dispatcher calls `serve` with the BKL released and caches the
-  answer, then runs the syscall again (at most 16384 times, then EIO). A lookup's ENOENT is cached
-  as a missing name for this syscall (a node id of 0 for its validity); non-`ENOENT` lookup errors
-  (other than `EINTR`) are cached in thread-local `LOOKUP_ERRORS` for the current syscall so walks
-  and syscall handlers receive the error directly and can tolerate it when Linux VFS rules allow.
-  `new_syscall` clears `LOOKUP_ERRORS`.
-- `enter` caches a lookup's or creation's entry: the root's node id is EIO, a known node id keeps
-  its node (a directory moves under its new parent, the root never moves), a known node id of
-  another type gets a new node, and a directory that would move into itself or below is ELOOP, so
-  parents never loop. `moved`
-  records a directory renamed through the mount, unless that would loop.
-- Changes made through the mount update the cache after the daemon's reply: creations stale the
-  directory and enter the new name; removals forget the name and stale the directory and the
-  node; renames forget both names, stale both directories and move a directory; writes,
-  truncation, fallocate, xattr changes and links stale the node; SETATTR caches its reply.
-- Every entry accepted counts a lookup on its node (`nlookup`), even one refused as a loop; the
-  root's node id counts none.
-- Forgetting (6.1 evicting unused inodes): when an entry takes the cache past `sweep_at` (starting
-  at 16384), an unlinked/rmdir'd/overwritten node loses its last link, a doomed node's last open
-  handle or request finishes, or a write of 2 or 3 to `vm.drop_caches` runs, `SWEEP` is set and the
-  dispatcher calls `sweep` at the end of a syscall. It keeps what `in_use` finds (every task's root
-  and cwd, the node of every open file in every fd table, O_PATH ones included, every running
-  program's key and mapped interpreter key, every mount's root and point attached or detached, every inotify watch), each
-  connection's roots, nodes with an open handle, live O_PATH description, bound AF_UNIX socket
-  (`sock_pin`), or active/waited lock (`io_busy`, `dir_busy`, `dir_waiters`), and nodes a request
-  in flight refers to (its node, a rename's other directory, or a link's file). It keeps their
-  ancestor
-  directories and retries if it finds a borrow. `evict` first forgets unused `doomed` nodes (and any
-  unused cached descendants of a doomed directory) leaves-first without waiting for 16384 nodes,
-  then runs bulk LRU eviction only on `drop_caches` (all unused nodes) or while the cache still
-  exceeds 16384 (down to 12288, leaves first, oldest entered first). After a bulk trim or
-  `drop_caches`, `sweep_at` is set to `max(16384, live + max(live / 4, 4096))` so working sets above
-  16384 do not rescan on every new entry, and resets back toward 16384 as nodes drop or an instance
-  is removed. A forgotten node leaves the table and the node-id index, the names naming it go with
-  negative entries no longer valid, and its `nlookup` is queued as a forget and the readers woken. A
-  node id looked up again is a new node (and reusing a doomed node id for any type clears its doom).
-- A node `unlink`, `rmdir`, or non-exchange overwriting `rename` removes the last link of (cached
-  `nlink` decremented, always last for directories) is doomed in `Conn::doomed` and swept at once if
-  unused. If held open or busy in flight, it stays alive and doomed until closed and its
-  `FUSE_RELEASE`/`RELEASEDIR` reply (or `no_release` handle drop, or last non-open request reply)
-  schedules a sweep; one held solely by an `O_PATH` pin, cwd, mount or watch stays alive and is
-  forgotten on the next sweep once released. Likewise, a node `drop_caches` keeps only for a release
-  in flight loses its names and is doomed until that release ends unless a lookup saves it.
+- `new_syscall` advances global atomic `TOKEN` and clears thread-local `LOOKUP_ERRORS`, `PROGRAMS`, and `FILE_CAPS` (`STATX_REPLY` and `Node::link` are tagged with `token()`). Cached names/attrs and symlink targets stay fresh when `token() != 0 && t >= token()` or, for names/attrs, `Instant::now() < until`; newer concurrent lookups preserve an older syscall's zero-validity retry progress.
+- On miss, `need` stores `Query` and returns `Errno::FUSE_RETRY` (600); names `> 1024` B give `ENAMETOOLONG`. `Vfs::lookup_walk` batches consecutive plain components (excluding empty, `.`, `..`, `> 1024` B) into `Query::LookupWalk`. `serve(LookupWalk)` sends one `FUSE_LOOKUP` per miss, checking `killed`, mount crossings, directory type, and `may_search_in_walk` (fetching attrs directly if needed) before each step after step 0.
+- `LOOKUP` `ENOENT` caches absence for the current token; `nodeid == 0` caches timed negative validity. Other non-`EINTR` errors enter `LOOKUP_ERRORS` by `(dir, name)` until cleared by `enter`/`enter_negative`/`forget_child`. Empty or NUL-containing `READLINK` replies return `EIO`.
+- In `syscall::dispatch`, `FUSE_RETRY` increments `retries` (`EIO` past `FUSE_RETRIES = 16384`), services `mm::take_wanted()` via `fuse::fill` (`EINTR` -> `ERESTARTSYS`, other errors -> `EFAULT`) else `fuse::serve`, calls `exec_opens.retry()`, and replays with the same `TOKEN`. Local `retry_user_pages`, `fill_vma_range`, and `madvise_populate` loops handle `mm::take_wanted()` fills without replaying the whole syscall.
+- `enter` rejects `ROOT_ID` (`1`) as a child (`EIO`). Same-type `(dev, nodeid)` increments `nlookup`, clears `doomed`, checks `is_within` for directories (`ELOOP` after `nlookup` increment), and reuses `FuseId`; type changes allocate a new `FuseId`. Updates `seen`, clears `unlinked`/`link`, updates single `(parent, name)` (non-root), stores attrs, and triggers `SWEEP` past `sweep_at`. `fuse::key(id) = 3 << 62 | id` (`id_of` decodes) tags nodes across locks, `executing`, inotify, and AF_UNIX.
+- Last `unlink`/`rmdir`/non-exchange overwrite marks non-root nodes `unlinked` and `doomed` and sets `SWEEP`. `post_syscall_sweeps` runs `flush_released` on `tl_sweep::FUSE_RELEASED` then `syscall::fuse::sweep` when `mm::has_unmapped_fills() || SWEEP`. `sweep` drains unmapped fills, runs `in_use` (retaining task `root`/`cwd`, open `fds` including `O_PATH`, `Mm::{exe, mapped_inos}`, `ThreadGroup::exe.fuse`, `vfs.mount_nodes()`, and inotify keys), then `Fuses::evict` adds roots, `path_pin`/`sock_pin`/`opens`, `io_busy`/`dir_busy`/`dir_waiters`, `busy_nodeids` (including secondary `RENAME`/`RENAME2`/`LINK` IDs), and all ancestors.
+- `evict` first forgets unused doomed nodes and their unused descendants leaves-first; on `DROP` (`drop_caches & 2 != 0` -> target 0) or `nodes.len() > 16384` (target `12288`), forgets oldest-`seen` eligible leaves and updates `sweep_at = max(16384, live + max(live / 4, 4096))`. On `DROP`, nodes kept solely by an in-flight `RELEASE`/`RELEASEDIR` lose parent dentries and enter `doomed` for post-reply eviction. Forgetting queues `(nodeid, nlookup)` on non-aborted conns, prunes gone/expired child entries, and wakes `readers`.
 
-### Permission
+### Permissions, open, create, and metadata reads
 
-- `fuse_permission` (6.1's `fuse_permission`): EACCES, root included, unless the mount allows the
-  process (with `allow_other`, anyone in the mounter's user namespace or one below; otherwise only
-  a process whose real, effective and saved user and group IDs are the mounter's). Namespace IDs
-  are compared, since the initial namespace may be represented by distinct Rc copies. Then with
-  `default_permissions` the cached attributes decide (fetched again when out of date; callers able
-  to search everything need none for a search); without it only executing a regular file is
-  checked (some execute bit).
-- access(2), chdir, fchdir and chroot: the mount's check, then the cached attributes with
-  `default_permissions`, otherwise the daemon's answer to `FUSE_ACCESS` (a daemon without it
-  allows).
-- stat is EACCES for a process the mount does not allow; statfs gives it only the magic. `fstat`,
-  `AT_EMPTY_PATH` stats (`newfstatat`/`statx`), `/proc/<pid>/fd` stats, `copy_file_range`, `mmap`,
-  and fd-based `setattr` attribute fetches on an open FUSE regular file (with `!no_release`) pass
-  its open file handle (`FUSE_GETATTR_FH`) when refreshing stale attributes (directories and
-  `O_PATH` descriptors do not).
+- `Conn::allows` gates all callers including root: `allow_other` requires `cred.user_ns` equal to or a descendant of `conn.user_ns`; otherwise real/effective/saved UIDs and GIDs must all match `opts.user_id`/`group_id`. With `default_permissions`, `Vfs::fuse_permission` checks cached attrs (skipping attr fetch for dir search if `searches_all()`); without it, executing a regular file still requires `0o111` and `access`/`may_chdir` send `FUSE_ACCESS` (`ENOSYS` succeeds).
+- Stat denial gives `EACCES`; statfs denial returns `[FUSE_SUPER_MAGIC, 0, ...]`. `Attr::parse` rejects invalid `S_IFMT` or `nsec >= 1e9` (`EIO`); `GETATTR`/`SETATTR`/`STATX` reject type changes (`EIO`). `stat_fh` routes `force_sync` or `STATX_BTIME` to `cached_statx` (`fetch_statx` sends `op::STATX` 52 only when `STATX_BTIME` is requested and `minor >= 39 && no::STATX == 0`, expecting an exact 288-byte reply and falling back to `FUSE_GETATTR` when `force_sync` is set without `STATX_BTIME` or on `ENOSYS` cached in `no::STATX`; `STATX_REPLY` keeps result for current `TOKEN`), else `cached_attr_fh`. `Handle::fh()` returns `(!no_release).then_some(fh)` unconditionally (including `fh == 0`), while `file_stat_attrs` supplies it to `stat_fh` only for live `FileKind::Fuse` opens (excluding directories, `O_PATH`, and `FuseSnapshot` opens).
+- `open` rejects `S_IFLNK` (`ELOOP`), dir write/`O_CREAT`/`O_TRUNC` (`EISDIR`), `S_IFSOCK` (`ENXIO`), `O_TRUNC` on ro mount (`EROFS`), `MS_NODEV`/`user_ns.level > 0` device nodes (`EACCES`), cgroup BPF failures on nonzero `rdev`, non-owner `O_NOATIME` (`EPERM`), `executing` write/trunc (`ETXTBSY`), non-dir `O_DIRECTORY` (`ENOTDIR`), and `O_DIRECT` on FIFO/char (`EINVAL`). Regular opens send `FUSE_OPEN` (`ENOSYS` -> synthetic `Handle` with `fh = 0`, `KEEP_CACHE`, `no_release = true`); atomic `O_TRUNC` holds `with_io` across `open` + `resize_mapping(0)`, non-atomic strips `O_TRUNC` and calls `truncate_with_killpriv_locked(0)` under `with_io`. `S_IFIFO`/`S_IFCHR`/`S_IFBLK` open in-process without `FUSE_OPEN` (pinning `path_pin` across FIFO/char open). `finish_open` invalidates `FillPages` on non-truncating regular opens lacking `FOPEN_KEEP_CACHE` and increments `Conn::opens`.
+- `create` checks `EROFS` and parent `W|X`, takes `DirGuard`, and sends `FUSE_CREATE` (`ENOSYS` falls back to `make_node_locked` avoiding duplicate `IN_CREATE`). On `EEXIST` without `O_EXCL`, it drops `DirGuard`, forgets the child, and returns `need(Query::Lookup)`.
 
-### Opening and creating
+### File/dir I/O, namespace ops, setattr, and xattrs
 
-- Open (6.1's `may_open`, `fuse_open_common`): a symlink ELOOP; a directory with write access,
-  `O_CREAT` or `O_TRUNC` EISDIR; `O_TRUNC` on a read-only mount or instance (`readonly`) EROFS; a
-  device on a nodev mount EACCES; permission; `O_NOATIME` by a non-owner EPERM; a write open of a
-  regular file on a read-only mount or instance EROFS;
-  writing a program being run ETXTBSY; `O_DIRECTORY` on a non-directory ENOTDIR. Then
-  `FUSE_OPENDIR` or `FUSE_OPEN` with the open flags less `O_CREAT`, `O_EXCL`, `O_NOCTTY` (and
-  `O_TRUNC` without `ATOMIC_O_TRUNC`, which then is a SETATTR after the open). An ENOSYS answer
-  means no open is needed, now and later (cached pages retained, no handle or release). Device nodes, FIFOs and
-  sockets in a FUSE filesystem cannot be opened (ENXIO).
-- Create (`O_CREAT` of a missing name, 6.1's `fuse_create_open`): EROFS, the directory's write and
-  search permission, then `FUSE_CREATE` (mode with the umask applied unless `DONT_MASK`, which
-  sends it beside), or from a daemon without it `FUSE_MKNOD` and an open. Without `O_EXCL`, an
-  EEXIST (another process created the name since the walk; Linux holds the directory's lock across
-  both) forgets the missing name and runs the syscall again, which then opens the file.
-- Successful regular-file OPEN and CREATE replies retain mapped pages with `FOPEN_KEEP_CACHE`.
-  Clearing the flag invalidates all mapped pages of that inode, including through another name.
-  An atomic truncating open or create shrinks the mapped backing to zero even with the flag set.
+- Regular `READ`/`WRITE` loop at `max_read`/`max_write` (scalar staging caps at 8 MiB), returning partial count after any completed chunk on later error. `READ` clips excess and overlays dirty `FillPages` bytes under `with_io`. `WRITE` > submitted length gives `EIO`; accepted bytes update/grow `FillPages` and expire attrs.
+- `PosGuard` serializes implicit position and `lseek` outside `with_io`. `FOPEN_STREAM` forces offset 0 without advancing; `STREAM`/`NONSEEKABLE` reject explicit offsets and `lseek` (`ESPIPE`); `FIONREAD` on live regular `FileKind::Fuse` and `FuseSnapshot` computes wrapping `(size - pos) as i32`. `write` clears `O_APPEND` on wire `io.flags` unless `append` is active (honoring `F_SETFL` and `RWF_NOAPPEND`); nonempty writes strip set-id/caps when `!HANDLE_KILLPRIV` before `with_io`, then under `with_io` fetch EOF via `getattr` if `append`, check `RLIMIT_FSIZE`, and write. `write_sync` (`O_SYNC`/`O_DSYNC`/`RWF_*SYNC`) and `fsync`/`fdatasync` call `fuse::fsync` (regular files write back `[0, u64::MAX)` before `FSYNC`; dirs send `FSYNCDIR`; `ENOSYS` ignored).
+- `lseek` `SEEK_END` uses `getattr` (handle-free on dirs); `SEEK_DATA`/`SEEK_HOLE` tries `FUSE_LSEEK` on regular files (`no::LSEEK` falls back to data/hole at EOF, `ENXIO` out of range); directory seek to 0 clears cached `entries`. `fill_dir` -> `readdir` reads 4 KiB (`PAGE`) chunks from offset 0 until empty or zero-entry page, rejecting empty/`/`/`> 1024` B names (`EIO`), breaking cleanly on `< 24` B tails or 8-byte-aligned `rec_len > rest.len()`, and caching `Vec<DirEntry>` per description.
+- Namespace mutations (`mkdir`, `mknod`, `symlink`, `link`, `unlink`/`rmdir`, `rename_at`, `bind_socket`) check `.`/`..`, ro, perms/sticky rules, mount points (`EBUSY`), and `protected_hardlinks`/`CAP_MKNOD` + cgroup `ACC_MKNOD` (exempting only char `0:0` whiteout), then lock `RenameGuard` -> `DirGuard(lo)` -> `DirGuard(hi)` with `DirWaiter` pinning nodes across waits (`ENOTCONN` on abort). `rename_at` uses `RENAME2` for flags (`ENOSYS` -> `EINVAL`) else `RENAME`; `bind_socket` runs `MKNOD(S_IFSOCK)` and installs weak `sock_pin`. Mutations update cache (`forget_child`, `stale`, `enter`/`moved`/`unlinked`) and emit guest inotify events.
+- `setattr` takes `with_io`, encodes `FATTR_*` (`uid`/`gid` mapped up via `conn.user_ns`), rejects type change (`EIO`, staling attrs), updates cached attrs, and resizes `FillPages` when `size.is_some()`. `fallocate` allows `0`, `KEEP_SIZE`, or `KEEP_SIZE | PUNCH_HOLE` (`EOPNOTSUPP` else/on `ENOSYS`), checks `RLIMIT_FSIZE`, and updates `FillPages` under `with_io`. Path `truncate` checks `RLIMIT_FSIZE` upfront; `ftruncate` checks `len > limit && len > getattr()?.size` inside `with_io` with `truncate_with_killpriv_locked`. When `!HANDLE_KILLPRIV`, nonempty writes, non-atomic truncates, and chowns clear set-id and strip `security.capability` (caching absence in `Node::no_sec`).
+- `xattr_permission` enforces `CAP_SYS_ADMIN` for `trusted.*` (read `ENODATA`, write `EPERM`), regular/dir + R/W + sticky owner for `user.*`, `CAP_SETFCAP` over file for `security.capability`, and `CAP_SYS_ADMIN` for other `security.*` writes; `syscall::xattr::fuse_change` converts empty POSIX ACLs to `REMOVEXATTR` and zeroes flags on non-empty ACL `SETXATTR`; `size == 0` returns length; oversized reply gives `ERANGE`; `ENOSYS` maps to `EOPNOTSUPP`.
 
-### Reading, writing and positions
+### Mappings, writeback, execve, and teardown
 
-- read and write go to the daemon in requests of the negotiated size, stopping at a short reply;
-  errors after the first piece return what was done. One guest read or write moves up to 8 MiB.
-  Reads overlay unacknowledged mapped stores on the reply. Writes update resident mapped bytes and
-  their writeback baseline for exactly the range accepted by the daemon.
-- A file opened `FOPEN_STREAM` has no position (offset 0); with `FOPEN_NONSEEKABLE` or `STREAM`,
-  pread, pwrite and lseek are ESPIPE.
-- The position is taken as unlocked I/O takes it (`pos_busy`) and advanced past what moved; a
-  fault while copying out moves it back.
-- A write with `O_APPEND` (as the open file's flags are now) asks the daemon for the size first
-  and writes there, one append per node at a time from the size to the write (the node's
-  `io_busy` flag also orders fills, mapped reads, writeback and size changes); `RLIMIT_FSIZE` cuts
-  writes (`SIGXFSZ` and EFBIG at the limit). WRITE carries the file's current flags, including
-  fcntl changes.
-- lseek takes `pos_busy` (`PosGuard`): `SEEK_END` from the daemon's size, `SEEK_DATA`/`SEEK_HOLE`
-  through `FUSE_LSEEK` (a daemon without it has data up to the end).
-- `O_SYNC`/`O_DSYNC`/`RWF_SYNC`/`RWF_DSYNC` writes (including `sendfile`, `copy_file_range` and
-  `splice`) sync via `FUSE_FSYNC` (`write_sync`).
-- copy_file_range and splice treat FUSE files like regular ones and copy block by block.
-
-### Directories
-
-- getdents64 lists through `FUSE_READDIR` a page at a time on the first call and after a seek to
-  0, keeping the daemon's own `.` and `..`; an empty name, one over 1024 bytes or with `/` is EIO.
-  Directory `lseek` follows 6.1's `generic_file_llseek` on `fuse_dir_operations`: `SEEK_SET`,
-  `SEEK_CUR`, `SEEK_END` and `SEEK_DATA`/`SEEK_HOLE` counted from the directory inode's size
-  (fetching stale attributes via `FUSE_GETATTR` without `FUSE_GETATTR_FH`, never `FUSE_LSEEK`),
-  resetting cached entries on a seek to 0; `FOPEN_NONSEEKABLE` and `FOPEN_STREAM` directories
-  return `ESPIPE`.
-
-### Namespace changes
-
-- Directory-modifying operations (`create` including its `MKNOD` fallback, `mkdir`, `mknod`,
-  `symlink`, `link`, `unlink`, `rmdir`, `rename`) serialize per directory under `Node::dir_busy`
-  (Linux's directory `i_rwsem`), sleeping on `wake::LOCK` (killable, RAII-released on error, abort
-  or kill, with `dir_waiters` preventing eviction while waiting). Operations in different
-  directories run concurrently. Cross-directory `rename` locks both directories in canonical
-  `FuseId` order (`lo < hi`) to prevent deadlock; cross-directory directory moves also acquire
-  `Conn::rename_busy` first and re-check `is_within` under the locks to prevent cycles.
-- mkdir, mknod (devices need `CAP_MKNOD` and the cgroup device BPF filter unless character 0:0
-  whiteout), symlink: `.`, `..` or an existing name
-  EEXIST, then EROFS, then the directory's permission; the reply's type must be the one asked
-  (EIO). mkdir keeps the permission and sticky bits.
-- link (6.1's `do_linkat`): EEXIST, EROFS, EXDEV unless both on one mount, `protected_hardlinks`
-  on the cached attributes with read and write permission as the mount decides, the directory's
-  permission, EPERM for a directory.
-- unlink and rmdir: `.`/`..` rules, EROFS, the lookup, a trailing slash, the directory's
-  permission, the sticky rule (with `default_permissions`), the type, a mount point EBUSY; the
-  daemon answers ENOTEMPTY.
-- rename: EXDEV across mounts, `.`/`..`, EROFS, the lookups, `NOREPLACE` and `EXCHANGE`
-  preconditions, both directories' permission and sticky rules, type compatibility, mount points
-  EBUSY, a directory under itself EINVAL; then `FUSE_RENAME`, or `FUSE_RENAME2` with flags (EINVAL
-  from a daemon without it).
-
-### Attributes and xattrs
-
-- chmod, chown, utimensat, truncate and ftruncate are `FUSE_SETATTR` (with the open file's handle
-  when changed through one); EROFS and the mount's check come first, and only with
-  `default_permissions` the owner, group and capability rules. truncate and fallocate apply
-  `RLIMIT_FSIZE`; fallocate takes only `KEEP_SIZE` and a hole with it (EOPNOTSUPP otherwise or from
-  a daemon without it).
-- xattrs: `trusted.*` needs `CAP_SYS_ADMIN` (hidden otherwise), `user.*` only on regular files and
-  directories, owner-only in a sticky directory, and the mount's permission; `security.capability`
-  writes need `CAP_SETFCAP` over the file, other `security.*` writes `CAP_SYS_ADMIN`. Values are
-  passed through unconverted; listxattr passes the daemon's list as it is; a daemon without an
-  operation gives EOPNOTSUPP.
-
-### Closing, flushing and releasing
-
-- close(2) sends `FUSE_FLUSH` and returns its error; descriptors replaced by dup2, closed by
-  close_range or on exec are flushed with errors ignored; at exit the last thread using an fd table
-  flushes its FUSE files. A flush is forced: a killed process still waits for it. No flush with `FOPEN_NOFLUSH`, without an open, or from a daemon
-  without it. The open file's last reference queues `FUSE_RELEASE` or `FUSE_RELEASEDIR` in the
-  background.
-
-### Mappings and programs
-
-- mmap of a FUSE file pins its open handle. The first mapping creates a sparse memfd at the
-  inode's cached size. Later mappings reuse its pages at file offsets. A shared writable mapping
-  requires a readable and writable descriptor, including write permission added with mprotect.
-  A noexec mount still refuses execution and a direct-I/O handle refuses shared mmap with ENODEV.
-- `MS_SYNC` writes contiguous runs of changed bytes in range and waits for a data sync.
-  Matching bytes between runs stay untouched on the daemon. File sync and close write
-  back the inode before the daemon sync or flush. Unmap (including fixed replacement) writes back
-  removed shared ranges with write access. Exec and thread exit flush shared ranges of the old mm.
-  In addition, `machine::timers()` calls `fuse::flush_dirty` at the interval configured by
-  `/proc/sys/vm/dirty_writeback_centisecs` (default 500 = 5 s, disabled when `<= 0`) to queue
-  asynchronous background `FUSE_WRITE` requests (`FUSE_WRITE_CACHE`) for dirty mapped byte runs;
-  `FillPages::bg_busy` (released via `BgWriteback`'s `Drop` on reply, error, oversized drop, or
-  abort) serializes background writeback with foreground `with_io`. A short write keeps
-  unacknowledged bytes dirty. Failed teardown retains a writable handle and cached data for a later
-  sync.
-- Writes, truncate, atomic truncating open and fallocate through the mount update the backing.
-  Shrink revokes guest translations before resizing the memfd. Hole punching also clears resident
-  mapped bytes. Private host mappings keep their own modified pages.
-- Data invalidation from a notification, open, or `FUSE_AUTO_INVAL_DATA` (when negotiated and
-  `LOOKUP`/`GETATTR` reports changed `size` or `mtime` on an existing node) revokes translations
-  without waiting for the inode I/O lock. The next fill rechecks size and merges unacknowledged
-  mapped stores with fresh daemon data. A fill discards replies overtaken by either kind of
-  invalidation.
-- Pages are read as they are touched (`fill`: `FUSE_READ` through the mapped file's handle, the
-  BKL released): on a guest fault, on a kernel copy failing with `FUSE_RETRY`, before I/O,
-  offset-updating, polling, fd-creating, and socket syscalls for their buffers (`prefault`), and
-  for `mlock`/`mlock2`/`mlockall`, `MADV_WILLNEED`, `MADV_POPULATE_*`, `MAP_POPULATE`/`MAP_LOCKED`,
-  and `remap_file_pages`. Proc memory transfers and stateful result copies retry cold pages locally.
-  Core dumps force fills for selected file pages and ELF header checks after group exit. If only
-  the dumping process holds the device, its cold pages are unavailable. How much one fault reads is
-  `kernel/mm`'s (`Fill::window`).
-- AF_UNIX `bind` in a FUSE directory (`bind_socket`) creates the socket entry with `FUSE_MKNOD`
-  (`S_IFSOCK | (0o777 & !umask)`), maps `EEXIST` and trailing slashes to `EADDRINUSE`, and pins the
-  node via `Node::sock_pin` so `connect` finds the bound socket by `key(id)` across cache eviction.
-- execve of a FUSE program (or interpreter) reads it whole into a memfd through a retry
-  (`Query::Program`, one copy per file per syscall), runs it as from a nosuid mount, and gives it
-  its node's key as the internal image inode. The main program's key enforces ETXTBSY.
-  Procfs resolves image keys to daemon inodes for maps and smaps and skips the store's
-  deleted-file lookup for FUSE paths. Ordinary FUSE mappings already carry the daemon inode.
-
-### inotify
-
-- When the daemon accepts a program open, `serve` reports it to the exec attempt before
-  fetching attributes or copying data. A subsequent read failure still delivers open and close.
-  The successful retry reuses the same open.
-
-- Watches key FUSE nodes by `key`; reads and writes report `IN_ACCESS`/`IN_MODIFY`, opens (with
-  `IN_MODIFY` on `O_TRUNC`) and closes through the open file's record, creations `IN_CREATE` (once
-  even on the MKNOD fallback via `make_node`), attribute and xattr changes (`chmod`, `chown`,
-  `utimensat`, `setxattr`, `removexattr`) `IN_ATTRIB`/`IN_ACCESS`/`IN_MODIFY`, truncations and
-  `fallocate` `IN_MODIFY`, removals `IN_ATTRIB`, delete-self and `IN_DELETE`, renames the moved
-  pair and move-self (a replaced name's delete-self only for its last link). Unlinks and
-  overwriting renames call `inotify::unlinked` so `IN_EXCL_UNLINK` filters unlinked FUSE names
-  without dropping linked child events. Only changes made through this kernel are seen.
+- `map_fill` refuses shared mappings of `FOPEN_DIRECT_IO` handles (`ENODEV`), shares one sparse memfd `FillPages` per `FuseId` (sized via `cached_attr_fh`), records `Fuses::mapped`, and registers writable shared opens as `writers`.
+- Cold faults/copies/prefaults (`take_wanted`, `prefault`, `madvise_populate`, `willneed_fuse`, `populate_range`, `ptrace`, `fill_for_dump`) run `fill_page` under `with_io`: `refresh_mapping_size` (`getattr_no_inval` checked against `pages.generation`) + 32-page read-around or up to 512-page sequential read (forward reads loop to full page, `size`, or 0-byte EOF; short read-around restarts via `window_from`), discarding replies overtaken by a `generation` bump. `fill_for_dump` forces reads and returns `ENOTCONN` if `dump_owns_last_device` detects only the dying process holds a serving fd.
+- Under `AUTO_INVAL_DATA`, same-type `LOOKUP`/`GETATTR`/`STATX` showing changed `size` or `mtime_ns` after `attr_seen` calls `invalidate_pages` under the BKL without `io_busy`, revoking PTEs across all `Mm`s and dropping `filled` runs.
+- Foreground `writeback` takes forced `with_io`, refreshes stale size, sends forced `FUSE_WRITE` with `FUSE_WRITE_CACHE` over dirty runs, acknowledges accepted bytes, returns `EIO` on short write, and clears `retry_writeback` on full-inode success (`fsync`, `flush_as`, `sync_mapping` + data-only `FSYNC`, `remove_mapped` `MADV_REMOVE` punch, `flush_mappings` at exec/exit, and `sweep` for unmapped ranges). `machine` timer calls `flush_dirty` (`vm.dirty_writeback_centisecs`, default 500, `<= 0` disables) to queue one bounded background `FUSE_WRITE` with `BgWriteback` on an idle ready node (`!io_busy && !bg_busy && !size_stale`).
+- `process::open_fuse` checks regular exec, `MAY_EXEC`, no `MS_NOEXEC`, sets `st.ino = fuse::key(id)`, and triggers `Query::Program(id)` (opening `O_RDONLY`, firing `ExecOpens::fuse_opened`, snapshotting into a memfd, caching in `PROGRAMS`). Separately, `syscall::proc::file_caps` triggers `Query::FileCaps` on `!nosuid` execs (`!MS_NOSUID && conn.user_ns` ancestor of caller, after `#!` resolution, and also for `FuseSnapshot` execs lacking cached caps) to read up to 64 B `security.capability` (`ENODATA`/`EOPNOTSUPP` sets `no_sec`, `ERANGE` -> `EINVAL`). `ExeFile::fuse` pins `FuseExe` (`mnt`, `id`, `path_pin`, `stat`, `blksize`, `caps`): linked `/proc/<pid>/exe` follows `Node::Fuse`, unlinked/vanished selects `OpenExe` -> `FileKind::FuseSnapshot` (`nlink = 0`); `mapped_paths` distinguishes live `Fill` labels from `FuseSnapshot`/program keys in `/proc/<pid>/maps`.
+- `flush_as` (on `close`, `close_range`, `dup3`, `close_replaced`, CLOEXEC, and `flush_at_exit` when `strong_count(&fds) <= 2`; errors surfaced only on `close(2)`) writes back `[0, u64::MAX)` and sends forced `FUSE_FLUSH` with `lock_owner(table)` unless `dir`, `no_release`, `FOPEN_NOFLUSH`, or `no::FLUSH`. Dropping the last `FileRef` runs `Handle::drop`, decrementing `Conn::opens` and queuing background `RELEASE`/`RELEASEDIR` (or deferring to TLS `RELEASED` + `tl_sweep::FUSE_RELEASED` when `Conn` is borrowed; `ReleasedQueue::drop` leaks residual entries via `mem::forget` outside the BKL).
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/mount`: mount(2) (`fuse_mount`), host shared-storage attachment and collection.
-- `kernel/vfs`: the walk (`fuse_child`, `fuse_permission`, kind, readlink, parents) and the FUSE
-  branches of getdents, stat, statfs, access, chdir and the attribute and namespace syscalls.
-- `kernel/files`: opening `/dev/fuse`, the FUSE branches of open and the close paths;
-  `kernel/fileio`: the I/O routes, readv/writev, lseek, fsync and copy_file_range; `kernel/pipe` and `kernel/xattr`: those of
-  splice and the xattr calls.
-- `kernel/process`: the dispatcher's retry loop (`new_syscall`, `serve`), thread exit
-  (`flush_at_exit`).
-- `kernel/exec`: execve (`open_fuse`, close-on-exec flush).
-- `kernel/mm` (`map_fill` for mmap, `fill` from the fault path), `kernel/poll` (device readiness
-  and wake object), `kernel/procfs` (mountinfo type and options, mapping inodes), `kernel/sysctl` (`drop_caches`).
-- The dispatcher: `fill` and `prefault` for mapped pages, `sweep` after every syscall.
-- `kernel/net` calls `fill` for socket output copies, including payload, address, control data
-  and message header fields. recvmmsg also fills pages when importing the current record.
+- `vfs/mod.rs` & `vfs/dev.rs`: `Node::Fuse`, `Fs::Fuse`, `Vfs::fuse`, walks/permissions/parent/collect, `/dev/fuse` registration.
+- `syscall/mod.rs` & `syscall/fs.rs`: `new_syscall`, `prefault`, `FUSE_RETRY` dispatch, `post_syscall_sweeps`, open/create/snapshot/dev open, I/O/splice/ioctl/`FIONREAD`/lseek/`getdents64`/fsync/fallocate/flush, stat/access/chdir/chmod/chown/utimensat/truncate/ftruncate, namespace ops, `devpts` lookup.
+- `syscall/mount.rs` & `syscall/mount/context.rs`: `fuse_mount`, `umount2(MNT_FORCE)`, `fsopen`/`fsconfig` FUSE param pinning and `FUSE_RETRY` propagation.
+- `syscall/{xattr,mem,aio,unix,proc,ptrace,poll,inotify}.rs`, `process.rs`, `coredump.rs`, `pseudo.rs`, `locks.rs`, `fd.rs`, `task.rs`, `machine.rs`, `stub.rs`: xattrs, mmaps/faults/msync/madvise, AIO prefault, Unix `bind`/path lookup, exec/`FuseExe`/`FuseSnapshot`, `ptrace` mem access, `DevFile` poll/`fdinfo`, `fuse::key` inotify & `ExecOpens`, `/proc/<pid>/{exe,maps,smaps}` & `drop_caches`, `/proc/locks` `ino`, `FileKind::Fuse*` & `pin_fuse_path`, exit flushes, timer `flush_dirty`, and stub labels.
 
 ### Outbound
 
-- `kernel/process`: the wait API (`wait_object`, wake objects), `interrupted`, `killed`,
-  `stopping`.
-- `kernel/mount`: the mount table (`readonly`, `mount_flags`, `is_point_in`, `dev_of`).
-- `kernel/vfs`: `resolve_parent`, `encode_stat`; `kernel/files`: `open_mask`, `executing`;
-  `kernel/fileio`: `check_fsize`, `fsize_room`, `PosGuard` and `truncating`.
-- `kernel/inotify`: the hooks for FUSE namespace changes.
-- `kernel/cred`: `Cred`, user namespace ID maps, `permission`, `owns`, `may_delete`,
-  `capable_wrt`; `kernel/cgroup`: `check_device` for `mknod`.
-- `kernel/signal`: `SIGXFSZ` through the VFS's `file_too_big`.
-- `hal`: `memfd` for program copies and mapping fills.
-- Host libc and `std::fs`: descriptor-based shared-storage operations and metadata.
-- `kernel/mm`: `Fill` and `FillPages` for reads and dirty byte runs, and `Mm::invalidate_fill` for notification and open-time shootdowns.
-- The task table, fd tables, mm `exe` and `mapped_inos`, `Vfs::mount_nodes` and `kernel/inotify`'s registry
-  (`watched`) for `in_use`.
+- `kernel.rs`, `cell.rs`, `errno.rs`, `cred.rs`, `pidns.rs`, `uaccess.rs`: `Cx`, `Kernel`, `wake::{Object, LOCK}`, `assert_none_held` on BKL drop, `Errno::FUSE_RETRY`, `Cred`/`UserNs`/`FileCaps`/`OVERFLOW_ID`, `PidNs::vnr`, `UserSlice`.
+- `vfs/{mod,store,dev}.rs`, `mm.rs`, `fd.rs`, `process.rs`, `net.rs`, `bpf.rs`, `syscall/{fs,inotify,bpf,loopdev,mod}.rs`, `appine_engine`, `appine_hal`: `Vfs`/mounts/stat/mode/`rdev`, `Fill`/`FillPages`/`Mm` invalidation, `FileKind`/`FileRef`/`oflags`, `RLIMIT_FSIZE`, `Socket` `sock_pin`, `bpf::check_device`, `PosGuard`, `fsize_room`, `executing`, `open_{fifo,char_device}`, `loopdev::open`, `truncating`, `write_sync`, `inotify` helpers, `PAGE_SIZE`, `memfd`.
 
 ## Invariants and gotchas
 
-- A syscall handler may run many times for one syscall: nothing that changes state (a request
-  other than a query, a cache update the daemon did not answer for) may come before a walk or
-  cached attribute that can need a retry. Every change request here comes after its handler's
-  walks, permission and attribute checks.
-- Code that swallows walk errors (`.ok()`, `has_child`) must not turn `FUSE_RETRY` into "not
-  found" where that changes what is done; `fuse_permission` results must pass it through.
-- No borrow may be held across `call` (it waits): handles are copied into `Io`. An umount may
-  remove the instance while a request is answered, so after a reply the panicking `Fuses::node`
-  is used only behind a fresh existence check: code needing the node fails with ENOTCONN
-  (`getattr`, `setattr`, `enter`), cache updates skip a vanished node, and a removal counts a
-  vanished child as its last link.
-- `enter` and `moved` keep parents free of loops; everything that climbs parents (`reach`,
-  `fs_path`, `is_within`, `is_under`) depends on it.
-- Uniques are even, so the low bit marks interrupt replies.
-- Store inode numbers (below 2^62), overlay keys (top bits 10), FUSE keys (11) and cgroup2 files'
-  inotify keys (01) must never collide.
-- The type of a node never changes; a reply giving another type is EIO (getattr, setattr) or a new
-  node (lookup).
-- Nodes are forgotten only between syscalls (`sweep`), so a `FuseId` in a syscall's locals stays
-  valid. A path description from open or open_tree holds a shared pin for its cache entry,
-  including while its only reference is in an AF_UNIX message. Other holders across waits need
-  a daemon handle, a pending request or a reference visible to `in_use`.
+- Blocking waits (`wait_init`, `wait_answer`, `dev_read_with`, `wait_lock`) drop the BKL via `block_for` -> `assert_none_held()`; every `RefCell` borrow must be dropped beforehand, and callers must hold a handle, pin, guard, or scanned holder across waits and recheck existence.
+- `dev_read_with` runs `deliver` under BKL with `Conn` unborrowed and requires `deliver` not to yield the BKL so concurrent readers cannot stage the same message before `commit_read`.
+- Lock hierarchy `RenameGuard` -> `DirGuard(lo)` -> `DirGuard(hi)` (by `FuseId`) never nests with `io_busy` or `pos_busy`; `DirWaiter` pins both directories before waiting, and `with_io` yields `io_busy` until `FillPages::bg_busy` clears.
+- `refresh_mapping_size` uses `getattr_no_inval` and checks `FillPages::generation` so concurrent `INVAL_INODE`/`STORE` cannot recurse or apply stale sizes; `invalidate_pages` runs under BKL without waiting on `io_busy`.
+- Retryable `FUSE_RETRY` walks and permission checks must precede mutations (`ExecOpens::expect_fuse` and `mount::context` avoid leaking failure state); `LOOKUP_ERRORS`, `PROGRAMS`, `FILE_CAPS`, `STATX_REPLY` are scoped to `TOKEN`; `Node::link` also accepts newer concurrent tokens.
+- `Node` tracks only one `(parent, name)` even for hard-linked files; `is_within` + `Conn::rename_busy` keep `Node::parent` acyclic for `getcwd`, `evict`, and `/proc/<pid>/exe`.
+- `Conn::refusal` checks `aborted` (`ENOTCONN`) before `InitState::Refused` (`ECONNREFUSED`). `dev_read_with` checks min buffer size (`EINVAL`) before `aborted` (`ENODEV`), whereas `dev_write` checks framing (`EINVAL`) before `aborted` (`ENOENT`).
+- Of 12 `init::OFFERED` bits, 6 (`EXPORT_SUPPORT`, `BIG_WRITES`, `NO_OPEN_SUPPORT`, `PARALLEL_DIROPS`, `NO_OPENDIR_SUPPORT`, `HAS_EXPIRE_ONLY`) are negotiated into `Conn::flags` without post-init `c.flags` branches (openless daemons rely on `no::OPEN`/`no::OPENDIR`; `EXPIRE_ONLY` is always honored).
+- In `sweep`, `SWEEP.swap(false)` clears the flag before `Fuses::evict`; a `Conn::try_borrow_mut()` conflict in `evict` returns `0` without re-arming `SWEEP`, and `DevFile::drop` / `Fuses::remove` also skip decrement/abort on `try_borrow_mut()` conflict (audit of all `Conn` borrows shows normal non-panicking BKL execution cannot hit these; only panic unwinding inside `crate::bug::catch` with a live borrow could).
 
 ## Confirmed bugs / technical debt
 
-- **Host releases wait for another request:** background RELEASE/RELEASEDIR and FORGET queues are
-  drained by the next host request; the final unused host handles and anchors can stay open until
-  another shared-storage operation or connection teardown.
-- **Locks stay local:** POSIX, OFD and flock locks on FUSE files work only between processes of this
-  kernel; the daemon never sees them.
-- **Missing pieces:** no `fuseblk` (ntfs-3g), no fusectl (`/sys/fs/fuse/connections` and its
-  `abort`), no `FUSE_IOCTL`, `FUSE_POLL`, `FUSE_COPY_FILE_RANGE`, `FUSE_TMPFILE` or notify
-  retrieve; device nodes and FIFOs on FUSE cannot be opened (ENXIO).
-- **Programs:** set-id bits and file capabilities of FUSE programs never apply (even on a mount
-  without nosuid), and `/proc/<pid>/exe` is followed by path.
+- POSIX, OFD, and `flock` locks stay local (`POSIX_LOCKS`/`FLOCK_LOCKS` unoffered); guest lacks `fuseblk`, `fusectl`, `IOCTL`, `POLL`, `COPY_FILE_RANGE`, `TMPFILE`, `READDIRPLUS`, passthrough backing (`ENOTTY`), and `notify::RETRIEVE` (`ENOSYS`).
+- First `getdents64` reads the entire directory via `readdir` into `Vec<DirEntry>` before returning entries; memory and initial latency scale with directory size.
+- In `syscall::fuse::create`, when `!atomic_o_trunc` and `FUSE_CREATE` handles `O_CREAT | O_TRUNC`, `FUSE_CREATE` still sends `O_TRUNC` in wire flags while `handle_flags` strips `O_TRUNC` from `kept`, skipping post-unlock `resize_mapping(0)` / `FUSE_SETATTR(size = 0)` on a pre-existing mapped inode.
+
+- Host `RELEASE`/`RELEASEDIR` and `FORGET` work can await the next foreground request.
+- External host changes refresh on guest access but do not generate guest inotify events.
+- The host server does not implement hard links or xattr mutations.
 
 ## Open questions
 
-- Would readdirplus benefit sshfs and rclone workloads?
+- Would `READDIRPLUS` reduce lookup traffic enough to justify its lookup accounting?
 
 ## To verify
 
-- The Linux 6.1 behaviour cited above comes from knowledge of `fs/fuse` without a source checkout;
-  what the `fuse` and `fuse-tools` differential cases exercise was observed on a native 6.8 kernel
-  (fuse-overlayfs, sshfs, rclone, mount option errors, `/dev/fuse` before a mount, the clone
-  ioctl, ETXTBSY, `RLIMIT_FSIZE`, mapped pages, which nodes `drop_caches` forgets), while
-  interrupts, oversized requests, notifications other than `INVAL_INODE`, refused INIT, the `max_read` shown, the forget
-  interleaving and `FOPEN_DIRECT_IO` mappings were not (a 6.6+ kernel lets libfuse 3.17 map
-  direct-I/O files shared).
+- Compare forced/interrupt waits, forget interleaving, and insufficient splice capacity against a native Linux 6.12 daemon trace.
+- Compare shared direct-I/O mapping refusal, short fault reads, and partial cold-page `STORE` on Linux 6.12 with identical negotiated flags.

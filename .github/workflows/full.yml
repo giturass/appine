@@ -2,9 +2,9 @@ name: Full tests
 
 # The slow suites, kept off every push (ci.yml has the quick checks): the differential tests
 # against native Linux (including Fuchsia Starnix's and gVisor's syscall tests), the extended
-# lockstep run, the network test and the engine built with clang. They run
-# every night on develop when it has new commits, on pushes to master, and on demand
-# (`gh workflow run full.yml --ref <branch>`).
+# lockstep run, the network test, the Wayland real-client/fuzz/WLCS suites, and the engine built
+# with clang. They run every night on develop when it has new commits, on pushes to master, and on
+# demand (`gh workflow run full.yml --ref <branch>`).
 on:
   schedule:
     # 02:00 in China (UTC+8)
@@ -121,9 +121,10 @@ jobs:
           retention-days: 7
           overwrite: true
 
-  # Network test, extended lockstep and clang engine build run in parallel with build and difftest
+  # Network test, Wayland suites, extended lockstep and clang engine build run in parallel with
+  # build and difftest
   checks:
-    name: Network, lockstep & clang
+    name: Network, Wayland, lockstep & clang
     needs: changed
     if: needs.changed.outputs.run == 'true'
     # Design doc §13.3: lockstep uses real arm64 hardware as the reference answer
@@ -165,7 +166,43 @@ jobs:
         env:
           APPINE_REQUIRE_ROOTFS: "1"
           APPINE_NETWORK_TESTS: "1"
-        run: cargo test -p appine-run --test rootfs_programs -- --exact apk_installs_packages_and_git_clones_over_https
+        run: cargo test -p appine-run --test rootfs -- --exact apk_installs_packages_and_git_clones_over_https
+
+      - uses: actions/cache@v6
+        with:
+          path: target/wayland-apps
+          key: wayland-apps-${{ hashFiles('scripts/fetch-rootfs', 'hosts/cli/tests/wayland_apps.rs', 'android/app/src/main/assets/appine-x11.sh') }}
+
+      - name: Wayland real clients (weston-simple-shm, wl-clipboard, foot, Xwayland)
+        env:
+          APPINE_REQUIRE_ROOTFS: "1"
+          APPINE_REQUIRE_WAYLAND_APPS: "1"
+        run: cargo test -p appine-run --test wayland_apps -- --nocapture
+
+      - name: Wayland extended fuzz (multi-seed, 60k steps)
+        run: |
+          for seed in 0x5eedcafe12345678 0x1 0xdeadbeefcafebabe; do
+            APPINE_WAYLAND_FUZZ_SEED=$seed APPINE_WAYLAND_FUZZ_STEPS=20000 \
+              cargo test -p appine-wayland --test fuzz -- --nocapture
+          done
+
+      - id: wlcs-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: target/wlcs
+          key: wlcs-${{ hashFiles('scripts/build-wlcs') }}
+
+      - name: Build WLCS runner
+        run: scripts/build-wlcs
+
+      - if: steps.wlcs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: target/wlcs
+          key: ${{ steps.wlcs-cache.outputs.cache-primary-key }}
+
+      - name: Wayland conformance suite (WLCS curated)
+        run: scripts/wlcs
 
       - name: Lockstep (extended)
         run: cargo run --release -p appine-lockstep -- --iterations 200000

@@ -3,469 +3,133 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/android/setup.md` for the paired decision history (it still holds the decisions on the Settings screen made before it was split out into `android/settings`).
 >
-> Verified: 2026-11-15 (full mapping: 4 research concerns; 12 claims checked by an independent verifier — 8 confirmed and 4 qualified below)
+> Verified: 2026-12-21 (full refresh: 16 claims independently verified — 9 confirmed, 7 partial patched, 0 refuted)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: upstream's preserved `ENV=/etc/profile.d/appine.ashrc` across Alpine `doas -s` rules and ash command-title fallback alongside the retained bash startup-file seeding and offline OpenRC setup)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: removed retired importer dependencies while retaining store locking and generation)
 
 ## Responsibilities
 
-`android/setup` provides the guest system and its account setup:
+`android/setup` owns guest rootfs provisioning, verified downloads, PAX `.tar.gz` backups, atomic store swap/recovery/cleanup, per-start/boot config, offline Alpine OpenRC setup, package mirrors, login accounts/`login.sh`, and shell integration across `Rootfs.kt`, guest assets (`login.sh`, `install-openrc.sh`, `profile.sh`, `ashrc.sh`, `bashrc.sh`, `zshrc.sh`, `xdg-open.sh`, `appine-gpu.sh`, `appine-x11.sh`), and `scripts/fetch-rootfs`.
 
-- the distributions (Alpine from the APK, Debian downloaded), downloading and verifying tarballs,
-  importing them into a new store, and writing first-boot configuration, which on Alpine makes
-  bash the login shell;
-- files refreshed before every kernel start (network interfaces, rootless podman's network, the
-  bundled doas package, the profile script and the files of ash's, bash's and zsh's prompt marks for the
-  terminal's shell integration), one-time OpenRC setup on Alpine, the osclock script run before boot and the boot log's failed services;
-- package mirrors: built-in lists, concurrent throughput probes during import and one sources write in the
-  temporary store;
-- resolving the login account and the per-tab login script (`login.sh`), including the first-login
-  admin setup, installing the bundled bash, procps-ng and bubblewrap, and the NOPASSWD rules;
-- the store lock shared by the kernel start, store deletion and the Files provider.
-
-Root: `android/app/src/main/java/io/github/mthli/appine/Rootfs.kt`,
-`android/app/src/main/assets/login.sh`, `android/app/src/main/assets/install-openrc.sh`, `android/app/src/main/assets/profile.sh`,
-`android/app/src/main/assets/ashrc.sh`, `android/app/src/main/assets/bashrc.sh`,
-`android/app/src/main/assets/zshrc.sh`, `android/app/src/main/assets/xdg-open.sh`, `android/app/src/main/assets/appine-gpu.sh`, `scripts/fetch-rootfs`.
-
-Outside the module: the settings screen (`android/settings`); when imports, switches, restarts and
-logins happen, and the `settings` preferences (`android/service`); the import and
-`write_file`/`read_file` implementations (`kernel/store`, `kernel/vfs`); bundling the assets
-(`android/build`); what the terminal does with the prompt marks (`android/vtcore`, `android/vtview`,
-`android/vtgestures`) and the Kotlin session consuming their state and events (`android/vt`).
+Outside: settings UI (`android/settings`); service lifecycle, switches, backup orchestration, and `settings` prefs (`android/service`); native store/archive ops (`kernel/store-host`, `kernel/store`, `kernel/vfs`, `android/native`); APK packaging (`android/build`); terminal shell marks (`android/vtcore`, `android/vtview`, `android/vtgestures`, `android/vt`).
 
 ## Key types
 
-- `Rootfs` — object: `Distro` (`ALPINE`, `DEBIAN`: label, download, mirrors, probe path),
-  `Download` (urls, sha256, size), `Cancelled` and the private `Oversize` (both `IOException`s),
-  `Account` (name, uid, gid, home from `/etc/passwd`), `access` (a `ReentrantReadWriteLock`).
-  - `ALPINE`: labelled with the branch the APK bundles (`BuildConfig.ALPINE_BRANCH`); no download;
-    mirrors are URLs ending in `/alpine` (dl-cdn, Tsinghua, USTC, Aliyun), probed at the branch's
-    `main/aarch64/APKINDEX.tar.gz`.
-  - `DEBIAN`: "Debian 13"; one pinned GitHub URL (debuerreotype's `debian:trixie`) with fixed
-    length and sha256; mirrors are host names (deb.debian.org, Tsinghua, USTC, Aliyun), probed at
-    `debian/dists/trixie/InRelease` over https.
-  - The first mirror of each list is the official one: the importer uses it when no successful probe is ready.
-- Preferences: file `rootfs`, owned here (`distro`); the `settings` file is `android/service`'s
-  `Settings`, displayed and edited through `android/settings`.
-- `login.sh` — `sh -c <script> appine-login <login> <cwd>`, run as root on each tab's console, or
-  without a console with `--refresh-rules`.
-- `profile.sh` — copied verbatim, comments included, into the guest as
-  `/etc/profile.d/appine.sh`; `Rootfs` keeps the texts of the versions without prompt marks
-  (`OLD_PROFILE`, `UNMARKED_PROFILE`) and the sha256s of the later ones (`REPLACED_PROFILES`) to
-  recognise them.
-- `ashrc.sh` — copied verbatim into the guest as `/etc/profile.d/appine.ashrc` (not `.sh`, so
-  `/etc/profile` does not read it): ash's prompt marks, read through `ENV`.
-- `bashrc.sh` — copied verbatim into the guest as `/etc/profile.d/appine.bashrc`: bash's prompt
-  marks (including `k=c` continuation marks on multi-line `PS1` and scalar/array `PROMPT_COMMAND`
-  handling), read by the profile, by `/etc/bash/appine.sh` (`BASH_HOOK`) on Alpine, and via
-  `DEBIAN_BASH_HOOK` appended once to `/etc/bash.bashrc` on Debian.
-- `zshrc.sh` — copied verbatim into the guest as `/etc/profile.d/appine.zshrc`, read by the
-  profile (on Alpine via `/etc/zsh/zprofile`, on Debian via `/etc/appine/zsh/.zshenv` written from
-  `ZSHENV` and selected by `login.sh` via `ZDOTDIR`), and by `/etc/zsh/zshrc` (`ZSH_RC_HOOK`,
-  installed once after `zsh` is present) for nested interactive zsh. Its anonymous function
-  registers the hooks in local zsh emulation, preserving the caller's options, and wraps `PS1`
-  (with `k=c` continuation marks on multi-line prompts), `PS2`, non-empty `RPROMPT` (`k=r` on
-  single-line `PS1`, `k=c` on multi-line `PS1`) and `RPS2` (`k=s`), restoring clean prompts before
-  commands and respecting `nopromptpercent`. `Rootfs.writeProfile(context, store, distro)` writes
-  the three companion files, `/etc/appine/zsh/.zshenv`, Alpine's `/etc/bash/appine.sh`, and then
-  the profile, and runs `ensureShellRcHooks`.
-- Guest-side state: `/var/lib/appine/admins` (recorded admins), `/var/lib/appine/doas-installed`,
-  `sudo-installed`, `bash-startup-done`, `debian-bashrc-hook-done` and `zsh-rc-hook-done`
-  (markers), `/etc/doas.d/20-wheel.conf`, the NOPASSWD rules (`/etc/doas.d/30-appine.conf` or
-  `/etc/sudoers.d/appine`), `/etc/appine/zsh/.zshenv`, `/var/cache/appine/doas.apk`,
-  `/var/cache/appine/{bash,procps,bubblewrap,openrc}/` (packages until installed),
-  `/run/appine-install.lock` and `/run/appine-rules.lock`.
+- `Rootfs` (`internal object`) — rootfs lifecycle, downloads, backups, swap/recovery, per-start/boot config, mirrors, accounts, profile migration, `access: ReentrantReadWriteLock`, `generation: Long` (`private set` under `access.write`), and serial daemon executor `cleanup` (`appine-rootfs-cleanup`) + `trashSeq: AtomicLong` (`storeName.trash-<nanoTime>-<seq>`).
+- `Rootfs.Download(urls, sha256, size)` — pinned URLs, lowercase hex SHA-256, and exact byte length.
+- `Rootfs.Mirror(label, alpineHost, debianHost)` — `OFFICIAL` (`dl-cdn.alpinelinux.org` / `deb.debian.org`), `TUNA` (`mirrors.tuna.tsinghua.edu.cn`), `USTC` (`mirrors.ustc.edu.cn`), `ALIYUN` (`mirrors.aliyun.com`); `OFFICIAL` is first and fallback.
+- `Rootfs.Distro(label, download, sourcesPath, probe)` — `ALPINE` (`"Alpine Linux <branch>"` from `BuildConfig.ALPINE_BRANCH` without `v`, `download = null`, `/etc/apk/repositories`, `<branch>/main/aarch64/APKINDEX.tar.gz`, `https://<alpineHost>/alpine`) and `DEBIAN` (`"Debian 13"`, 1 pinned GitHub debuerreotype `debian:trixie` URL, `49,776,179` B, SHA-256 `dfb68c02...`, `/etc/apt/sources.list.d/debian.sources`, `debian/dists/trixie/InRelease`, `<debianHost>` probed HTTPS / written HTTP since rootfs lacks `ca-certificates`); no Ubuntu, Fedora, or external manifests exist.
+- `Rootfs.PackageSources(mirror: Mirror?, fingerprint: String)`, `Rootfs.Account(name, uid, gid, home)`, `Rootfs.StartPreparation(browserReady, openRcDone)`, `Rootfs.LoginRules(machine)` — mirror match (`null` if custom/symlink/missing), `/etc/passwd` record, per-start result, and `LOGIN_RULE_PATHS` poller (`isRefreshing`).
+- `Rootfs.Cancelled`, `Rootfs.BackupError(failure: BackupFailure, message, cause)` (`BackupFailure`: `NO_SPACE`, `UNSUPPORTED_DISTRO`, `WRONG_ARCHITECTURE`, `INVALID_ARCHIVE`), private `Rootfs.Oversize` — `IOException`s for cancels, native backup failures, and over-length streams.
+- `Rootfs.StoreAccess` (`internal interface`: `readFile`, `writeFile` defaults `MODE_FILE = 0644`, `overwrite = true`, `uid = 0`, `gid = 0`; `MODE_EXEC = 0755`) & `BackupProgress` (`internal fun interface`) — single-session store I/O (`Native.withStore`, mocked in JVM tests) and native progress callback.
+- `SharedPreferences("rootfs", MODE_PRIVATE)` (`KEY_DISTRO = "distro"`) — committed synchronously (`commit = true`); tracks installed distro or, while unready, last import-started distro.
+- Assets & templates — `login.sh`, `install-openrc.sh`, `profile.sh` (`/etc/profile.d/appine.sh`; stock matched via `OLD_PROFILE`, `UNMARKED_PROFILE`, and 14 SHA-256s in `REPLACED_PROFILES`), `ashrc.sh`/`bashrc.sh`/`zshrc.sh` (`/etc/profile.d/appine.{ashrc,bashrc,zshrc}`, non-`.sh` so `/etc/profile` skips them), `BASH_HOOK` (`/etc/bash/appine.sh`), `DEBIAN_BASH_HOOK` (`/etc/bash.bashrc`), `ZSH_RC_HOOK` (`/etc/zsh/zshrc`), `ZSHENV` (`/etc/appine/zsh/.zshenv`), `BASH_PROFILE`/`BASHRC`, `ROOTLESS_CONTAINERS`, `DOAS_WHEEL_RULE`/`OLD_DOAS_WHEEL_RULE`, `xdg-open.sh`, `appine-gpu.sh`, `appine-x11.sh` (`/usr/local/bin/{xdg-open,appine-gpu,appine-x11}`, `0755`).
+- Guest state — `/var/lib/appine/{admins,doas-installed,sudo-installed,bash-startup-done,debian-bashrc-hook-done,zsh-rc-hook-done,openrc-setup-done}`, `/etc/doas.d/{20-wheel,30-appine}.conf`, `/etc/sudoers.d/appine`, `/etc/appine/{browser,zsh/.zshenv}`, `/var/cache/appine/{doas.apk,install-openrc.sh,{bash,procps,bubblewrap,openrc}/}`, `/var/log/{appine-openrc,boot}.log`, `/run/appine-{install,rules}.lock`.
 
 ## Public entry points
 
-- `Rootfs.prepare(distro)` (with an optional store, used by the instrumentation tests), `download`,
-  `fetch`, `tarball`, `deleteTarball`, `isReady`, `installed`, `importing`, `store`, `reset`, `access`.
-- Before every start: `ensureNetworkConfig`, `ensureContainersConfig`, `ensureLoginTools`,
-  `ensureBashStartup`, `ensureGpuCommand`, `ensureBrowser`, `updateProfile`; around boot:
-  `ensureOpenRc`, `boot`, `PREFER_OSCLOCK`, `failedServices`.
-- Mirrors: the service supplies `probeMirrors` to `prepare`. The default imports offline with official sources when the tarball is local.
-- Accounts: `loginAccount`, `regularAccounts`, `LoginRules.poll` (with `REFRESH_RULES`).
-- `scripts/fetch-rootfs [outdir]` (build-time download of the Alpine minirootfs and the bundled
-  packages into `target/rootfs` by default; prints each package's path, then the tarball's last).
-  `--assets` lists their pinned filenames, SHA-256 digests and APK destinations offline.
-- `login.sh` arguments: login setting (`auto`, `root` or an account name) and an optional start
-  directory; or `--refresh-rules`.
+- Store & downloads: `Rootfs.store`, `isReady`, `installed`, `importing`, `prepare`, `download`, `fetch`, `tarball`, `deleteTarball`, `reset`, `access`, `generation`.
+- Backups & recovery: `exportBackup`, `importBackup`, `recoverSwap`; internal `swapStore`, `mapBackupError`, `runSetupStep`.
+- Per-start & boot: `prepareStart`, `ensureNetworkConfig`, `ensureContainersConfig`, `ensureLoginTools`, `ensureBashStartup`, `ensureGpuCommand`, `ensureX11Command`, `ensureBrowser`, `updateProfile`, `ensureOpenRc`, `boot`, `PREFER_OSCLOCK`, `failedServices`.
+- Mirrors & accounts: `probeMirrors`, `packageSources`, `applyMirror`, `loginAccount`, `regularAccounts`, `LoginRules.poll`.
+- Scripts: `scripts/fetch-rootfs [outdir|--assets]`, `login.sh`, `install-openrc.sh`, `xdg-open.sh`, `appine-gpu.sh`, `appine-x11.sh`.
 
 ## Data flow / lifecycle
 
-### Tarballs
+### Tarballs and downloads
 
-- Alpine: `scripts/fetch-rootfs` downloads the bundled packages from the branch's `main`
-  repository (doas, and bash with readline, libncursesw and ncurses-terminfo-base, each checked by
-  its pinned sha256 only; also procps-ng, libproc2, libintl, utmps-libs and skalibs-libs, sharing
-  the ncurses dependencies; also bubblewrap and libcap2, openrc, openrc-user, ifupdown-ng and bridge; apk checks signatures at install) and, unless a copy with the
-  pinned sha256 is already there, the minirootfs: its GPG signature is
-  checked when both gpg and gpgv are installed (a failed signature download counts as bad; without
-  gpg a warning), then its pinned sha256. Gradle verifies the inputs named by `--assets` and bundles
-  them as `rootfs.tgz`, `doas.apk` and `{bash,procps,bubblewrap,openrc}/<file name>`.
-  `BuildConfig.ALPINE_BRANCH` comes from the pinned tarball name. `prepare` copies the tarball asset to the cache.
-- Debian (`download`): a cached `cacheDir/<distro>.tar.gz` with the pinned length and sha256 is
-  reused; else `fetch` tries the sources in order (probed by speed when there are several; Debian
-  has one), checking for cancellation before each, moving to the next on any error but a cancel,
-  and throwing the last error.
-- One source: 30 s timeouts; written to `.part` while hashing (64 KiB reads, cancellation checked
-  before each, progress every 0.5%); an attempt that failed after getting data is resumed with
-  `Range` up to 5 times, and one that got none ends the source. A resume answered 206 continues,
-  one answered 200 starts again from zero, and any other status ends the source like an attempt
-  that got no data. An attempt that broke off with the whole pinned length received is not resumed
-  but verified at once (a `Range` from the end would be answered 416). More than the pinned length
-  stops the source at once (no resume). Length and sha256
-  are checked and `.part` is renamed into place; any other exit deletes `.part` (a kill can leave
-  it), and every call starts from zero, truncating it, so nothing resumes across calls or kills. A
-  206 reply's range is not checked; the final hash catches a wrong one.
-- A switch's download can be cancelled (between reads; a blocked connect or read waits for its
-  timeout); a download inside `prepare` cannot.
+- Build-time Alpine (`scripts/fetch-rootfs`): fetches 16 pinned `main/aarch64` `.apk`s for Alpine 3.24.3 (`v3.24`: `doas` -> `doas.apk`; `bash`, `readline`, `libncursesw`, `ncurses-terminfo-base` -> `bash/`; `procps-ng`, `libproc2`, `libintl`, `utmps-libs`, `skalibs-libs` + shared `libncursesw`/`ncurses-terminfo-base` -> `procps/`; `bubblewrap`, `libcap2` -> `bubblewrap/`; `bridge`, `ifupdown-ng`, `openrc`, `openrc-user` -> `openrc/`) via `.part`, verifying the `.apk`s by pinned SHA-256 only (apk checks signatures at install). Fetches minirootfs unless cached with matching SHA-256; if both `gpg` and `gpgv` exist, verifies `.asc` via `scripts/alpine-ncopa.asc` in a temp keyring on the minirootfs tarball only (bad/missing `.asc` aborts; missing `gpg` warns and continues) before checking SHA-256. `--assets` prints `filename sha256 destinations...` offline for Gradle (`BuildConfig.ALPINE_BRANCH`, `androidResources.noCompress += "tgz"`, `RootfsAssetTask` re-verifies SHA-256s and writes APK assets).
+- Runtime (`download` / `fetch`): reuses `cacheDir/<distro>.tar.gz` when size and SHA-256 match (`download == null` is a no-op). Else `fastest` probes URLs concurrently when `urls.size >= 2` (512 KiB range, 5 s timeout, 10 s `future.get`, sorted descending by bytes/ms; Debian has 1 URL). `fetch` tries URLs in speed order, checking `cancelled()` before each, rethrowing `Cancelled`, continuing on other `IOException`s, and throwing the last error.
+- Single-source transfer (`fetch`): 30 s connect/read timeouts; streams 64 KiB chunks into `<dest>.part` hashing SHA-256, checks `cancelled()` per read, throws `Oversize` if `done + n > size`, reports progress every ~0.5% (`size / 200`) and completion. Mid-transfer `IOException` resumes via `Range: bytes=<done>-` up to 5 times; zero new bytes, non-HTTP URL, `Cancelled`, or `Oversize` aborts that source. On resume, HTTP 206 appends (`Content-Range` unchecked; SHA-256 validates), HTTP 200 restarts from 0 (truncates `.part`, resets digest/progress), and other statuses fail; `done == download.size` breaks out to verify directly (avoiding 416). Exact size + SHA-256 renames `.part` to `dest`; `finally` deletes `.part` (no cross-call/kill resume). `TerminalService.switchTo` passes a cancel check; `prepare` does not.
 
-### Import
+### Store import
 
-- `prepare` (does nothing for a ready store, one whose `meta.db` exists):
-  1. for the app's store, commit the distro it imports (`distro`), the only record;
-  2. delete `<store>.tmp`;
-  3. get the tarball into the cache: Alpine's asset copied over it, unchecked; others through
-     `download`;
-  4. start the supplied mirror probes, import into `<store>.tmp` (`Native.importRootfs`),
-     `configure` it and write package sources from the results available then;
-  5. sync the store (`syncfs`), rename it to the real store, fsync `files/` (a failure only
-     logged) and only then delete the tarball.
-- `installed` is the recorded distro of a ready store (Alpine when there is no record); while
-  there is no store, `importing` names the distro an import was last started for (Alpine when
-  there is none), which the service imports at the next launch. `reset` deletes `rootfs.tmp` and
-  the store under the write lock and leaves the preferences and the cache alone.
-- `configure` writes, with mode 0644 for new files (an overwritten file keeps its mode, and an
-  existing entry that is not a regular file fails the import):
-  - always: `hostname` (`localhost`), `motd`, and
-    `/etc/profile.d/appine.ashrc`, `/etc/profile.d/appine.bashrc`, `/etc/profile.d/appine.zshrc`, on Alpine
-    `/etc/bash/appine.sh`, and then `/etc/profile.d/appine.sh` (the assets' `ashrc.sh`,
-    `bashrc.sh`, `zshrc.sh` and `profile.sh`: motd, `TERM`, `LANG`, `NMAP_UNPRIVILEGED`, the browser default below,
-    `ENV` naming the ash file unless one is set or the file is unreadable, and for bash, busybox ash and zsh only a
-    coloured prompt with prompt marks, below; other shells keep the distro's prompt);
-  - Alpine: `hosts` only when absent (the minirootfs ships one, so nothing is written), and no
-    `resolv.conf` (the kernel writes one pointing at the DNS stub at every start when it is
-    missing); bash as the login shell (`useBash`): the bundled packages from the assets' `bash/`
-    into `/var/cache/appine/bash/`, and, when there were any, root's `/etc/passwd` shell changed
-    from `/bin/sh` to `/bin/bash` (any other shell is kept) and `ensureBashStartup` run so
-    `/etc/skel` and `/root` receive `.bash_profile` (sourcing `~/.bashrc`) and `.bashrc` (an
-    interactive guard leaving `PS1` and history unchanged) and `/var/lib/appine/bash-startup-done`
-    is recorded. Systems imported before keep busybox ash; accounts busybox's `adduser` makes
-    later take the shell of `$SHELL` or of the account running it (so from a root tab they get
-    bash too) and copy `/etc/skel`; procps-ng and its six dependencies are
-    staged in `/var/cache/appine/procps/` by `cachePackages`, also used for bash and bubblewrap
-    with libcap2 (`/var/cache/appine/bubblewrap/`). Existing stores do not receive these import-time files;
-  - Debian: `hosts` and `resolv.conf` (the DNS stub) always.
+- `prepare` runs `recoverSwap(store)` (brief `access.write`, sync `retire`), returning immediately if `isReady(store)` (`meta.db` exists) without holding `access.write` across import or advancing `generation`. Otherwise it runs `awaitCleanup()`, synchronously deletes stale `trashDirs(parent, store.name)`, commits `KEY_DISTRO` (`commit = true`) if `store == store(context)` so mid-import kills resume via `importing(context)`, deletes `<store>.tmp`, populates `cacheDir/<distro>.tar.gz` (unchecked APK `rootfs.tgz` copy for Alpine; `download` for Debian), runs `startMirrorProbes(distro)` (default empty; `TerminalService` passes `Rootfs::probeMirrors`) alongside `Native.importRootfs(tmp, tarball)`, opens one `withStore(tmp)` session for `configure` + `distro.sources(selectMirror(distro, probes))` (cancelling probes in `finally`), calls `Native.syncRootfs(tmp)`, renames `tmp` -> `store`, `fsync`s parent (`syncDir`, logging `ErrnoException`), and only then deletes `tarball`.
+- `installed(context)` returns `importing(context)` if `isReady(context)` else `null`; `importing(context)` returns stored `Distro` or `ALPINE`.
+- `configure` writes new files as `0644` (existing regular files keep mode; non-regular entries fail import): both distros get `/etc/hostname` (`localhost`), `writeProfile`, and `/etc/motd` (distro label, `apk`/`apt` commands, Codex example, issues URL); Alpine gets `/etc/hosts` (`overwrite = false`), no `/etc/resolv.conf` (kernel writes DNS stub), `useBash` (stages `bash/` to `/var/cache/appine/bash/`, rewrites `root` in `/etc/passwd` from `/bin/sh` to `/bin/bash` if non-empty, runs `ensureBashStartup`), and `cachePackages` (`procps/`, `bubblewrap/` to `/var/cache/appine/{procps,bubblewrap}/`); Debian writes `/etc/hosts` and `/etc/resolv.conf` (`nameserver 127.0.0.53`) unconditionally.
 
-### Before every start and boot
+### Backups, atomic swap, and recovery
 
-- `ensureGpuCommand` installs `/usr/local/bin/appine-gpu` (0755) when missing, called before
-  kernel start only when Vulkan GPU is enabled. The launcher
-  finds the packaged Alpine or Debian Venus manifest and execs the supplied command with
-  `VK_DRIVER_FILES` set for that invocation.
-- `ensureBrowser` installs `xdg-open.sh` as `/usr/local/bin/xdg-open` (0755) on either distro.
-  It preserves custom launchers, replacing only the known previous Appine OSC helper by SHA-256.
-  Before every kernel start it refreshes the static `/usr/local/libexec/appine-open-url` (0755)
-  and `/etc/appine/browser` (0644: current loopback port and capability, shared by guest users).
-  The shim execs that client; `ConsolePty` sets `BROWSER` to the shim (android/vt).
-  The login profile also exports that default when `BROWSER` is unset or empty and the shim is
-  executable, restoring browser discovery after `su -` clears the inherited environment.
-  Nonempty custom values are preserved. This requires a shell that reads `/etc/profile`;
-  shells such as fish and Debian's zsh need their own login configuration.
-  Each invocation rereads the configuration and sends one HTTP(S) URL without using a TTY or
-  inherited tab token; success acknowledges Android intent acceptance, not page loading or login.
-- On the start thread, after any import, in
-  this order, before the kernel starts under the write lock: a loopback-only `/etc/network/interfaces` when absent;
-  `/etc/containers/containers.rootless.conf.d/appine.conf` setting `netns = "host"` when absent
-  (rootless podman's pasta and slirp4netns need a TUN device Appine lacks; only rootless podman
-  reads that directory, and a user's own `containers.conf` overrides it); on Alpine the bundled
-  `doas.apk` into `/var/cache/appine/`, rewritten at every start, and unmodified stock
-  `/etc/doas.d/20-wheel.conf` (`permit persist :wheel`) upgraded to preserve
-  `ENV=/etc/profile.d/appine.ashrc`; on Alpine, `ensureBashStartup`
-  once per store (gated by `/var/lib/appine/bash-startup-done`): writes `/etc/skel/.bash_profile`
-  and `/etc/skel/.bashrc` when missing and, for root and pre-existing regular accounts (UID
-  1000–65533) whose `/etc/passwd` shell is `/bin/bash` and whose non-root home directory already
-  exists, writes `.bash_profile` only if none of `.bash_profile`, `.bash_login` or `.profile`
-  (including symlinks) exists and writes `.bashrc` when missing, owned by each account (`uid:gid`,
-  0644), then writes the marker so later user deletions persist (missing or symlinked homes are
-  skipped without creating directories); a profile left exactly as an
-  earlier version wrote it (with `cd "$HOME"`, without prompt marks, or with marks that do not
-  declare `cl=line`, or with ash's, bash's or zsh's marks in itself) replaced by the current one, with
-  the mark files written before it (`/etc/bash/appine.sh` on Alpine stores, bash installed or
-  not); an edited one is kept and a missing one not recreated, and then the mark files are not
-  written either. The first two apply to every distro. A failed write in any of them fails the start.
-- Storage is left to the packages: podman's overlay driver and docker's (containerd's) overlayfs
-  snapshotter run on the kernel's overlayfs, rootful and rootless. A `storage.conf` choosing vfs or
-  a `daemon.json` choosing native that an earlier build wrote stays until the user removes it.
-- On Alpine, `ensureOpenRc` checks the per-store marker `/var/lib/appine/openrc-setup-done`.
-  On an unmarked store it checks apk offline. If OpenRC is already installed, it writes only the
-  marker and leaves boot asynchronous. A staged `/var/cache/appine/install-openrc.sh` (including
-  one left by an older app) resumes an incomplete installation even if the package is present.
-- For a missing or pending install, setup rebuilds its private package cache from the APK's
-  OpenRC bundle and libcap2 from its bubblewrap assets. The installer uses a temporary virtual
-  package for missing dependencies, records openrc by name in world and removes the virtual package.
-  Setup runs inittab before tabs open, verifies the lock directory and default runlevel, removes the
-  cache and installer and writes the marker. Later removal persists. A failed migration on an
-  existing store reports the error and allows a login for repairs. The next start retries.
-- Both first and subsequent boots run `PREFER_OSCLOCK` without a console. It adds osclock to the boot runlevel when
-  `rc-update` and the osclock service exist and no runlevel has hwclock, osclock or swclock (a
-  dangling link counts); the thread waits for it, ignores its exit status and only logs an
-  exception. On subsequent boots tabs can log in while inittab runs. After boot, `failedServices` lists the services `/var/log/boot.log` says failed to
-  start, for the service's notification.
+- `exportBackup`: under `access.write`, streams `Native.exportRootfs(store, pfd.fd, cancelFlag, onProgress)` via `mapBackupError`, calls `onFinalizing()`, and calls `pfd.fileDescriptor.sync()` (ignoring `SyncFailedException`).
+- `importBackup`: runs `awaitCleanup()`, removes stale `rootfs.tmp` and `rootfs.trash-*`, streams `Native.importRootfsFd` into `rootfs.tmp`, checks `isCancelled()`, calls `onFinalizing()`, validates via `Native.validateBackupStore` (`"alpine"` -> `ALPINE`, `"debian"` -> `DEBIAN`, else `INVALID_ARCHIVE`), rechecks cancellation, calls `Native.syncRootfs(tmp)`, rechecks cancellation, and runs `swapStore` (committing `KEY_DISTRO` for default store, queuing `deleteInBackground`). Pre-swap error/cancel stages `rootfs.tmp` to `rootfs.trash-*` for async deletion, leaving `rootfs` intact.
+- `mapBackupError`: translates `"backup:canceled"` -> `Cancelled`, `"backup:nospace"` -> `NO_SPACE`, `"backup:unsupported_distro"` -> `UNSUPPORTED_DISTRO`, `"backup:wrong_architecture"` -> `WRONG_ARCHITECTURE`, `"backup:invalid_archive"` -> `INVALID_ARCHIVE`; passes others through.
+- `swapStore`: under `access.write`, deletes stale `old`, moves `store` -> `old`, moves `tmp` -> `store` (rolling back `old` -> `store` on failure), runs `syncParent`, `onSwapped`, `generation++`, and `stageForCleanup` (`storeName.trash-<nanoTime>-<seq>`, inline delete fallback); runs `retireOld` outside `access.write`.
+- `recoverSwap`: run before `isReady` in `TerminalService.startOrImport` (async) and `prepare` (sync). Under `access.write`, restores `old` -> `store` (deleting partial `store`, syncing parent) if `!isReady(store) && isReady(old)`; once ready, stages leftover `tmp`/`old` and collects `trashDirs` to retire outside the lock.
+- `reset`: under `access.write`, advances `generation++`, stages `rootfs.tmp`, `rootfs.old`, and `rootfs` via `stageForCleanup` (inline delete fallback), throws `IOException` if `dir.exists()`, runs `syncDir(parent)`, collects staged/leftover `trashDirs`, and queues `deleteInBackground` outside `access.write` (preserving prefs and cache tarballs).
+- Service orchestration (`TerminalService`): `switchTo` downloads in background while kernel runs, calls `replace` (or defers via `pendingReplace` until `started()`/`startFailed()`), clears login (`Settings.clearLogin`), revokes `Documents` grants before stop and after `reset`, stops kernel, and calls `Rootfs.reset`; if `Rootfs.reset` succeeds, `completeTransition` starts `distro` even if `exiting == true` (whereas a failed reset during exit calls `finishExit(0)`), and `startFailed` calls `deleteTarball` before Alpine fallback only when `distro != null && distro != ALPINE && !isReady(this)`. `startBackup` checks `canExport`/`canImport`, sets `transitioning = true`, stops kernel on `appine-backup`, revokes `Documents` and clears `Tabs`/`Settings.clearLogin` on import success, and restarts via `startOrImport()`.
 
-### Prompt marks
+### Per-start preparation and boot
 
-- Integrated bash, ash and zsh set OSC 2 to the full current `$PWD` at each primary prompt, with
-  control characters replaced by `?`. Before execution, bash and zsh set OSC 2 to the submitted
-  command line, also sanitized, once for the whole pipeline or compound command; for busybox ash
-  (which has no preexec hook) and unmarked shells, `android/vtcore` falls back to the console's
-  foreground process command line when a command sets no OSC 0/2 title. Programs can replace it with
-  OSC 0/2 between prompts; the next primary prompt restores the directory.
-  Bash sends the directory from `__appine_prompt`, zsh from precmd,
-  and ash after the visible PS1 and B mark. Secondary prompts do not replace the title.
-  Bash appends `$(__appine_preexec)` to PS0 once and snapshots `HISTCMD` at each prompt. The
-  preexec function reads `history 1` with no timestamp only when history is enabled and its
-  counter advanced; otherwise it reports `bash`, including ignored duplicate/space-prefixed
-  commands, HISTIGNORE matches and disabled history. It does not install a DEBUG trap or
-  change history settings. Zsh uses preexec's command argument, independent of history storage.
-  The tab bar still shows numbers; these titles are available through long presses and TalkBack.
-  Existing shells retain their loaded hooks until a new shell starts or the full profile is
-  reloaded. Sourcing ashrc alone into an already-marked old PS1 skips its existing-mark guard.
-- For the terminal's shell integration (android/vtcore) the profile has login shells mark their
-  prompts with OSC 133:
-  - bash: the profile sets the coloured PS1 and reads `appine.bashrc`, whose `__appine_prompt`
-    function, put first in `PROMPT_COMMAND` (scalar or bash 5.1+ array, once, however often the
-    file is read), prints, before each prompt, the last command's end with its status (D) and the
-    prompt's start on a fresh line (A, `redraw=last;cl=line`), wraps PS1 (P with `k=i`, `k=c`
-    after `\n` escapes and command-substitution-free literal newlines, … B, the input starting)
-    and PS2 (`k=s`), and appends the output's start (C) to PS0, each again whenever it is missing,
-    so a PS1 that `~/.bashrc` or anything later sets is wrapped from the next prompt on; a later
-    plain assignment to `PROMPT_COMMAND` drops the function and with it every mark. On Alpine,
-    `/etc/bash/bashrc` reads `/etc/bash/appine.sh`, hence `appine.bashrc`, in every interactive
-    bash; on Debian, `ensureShellRcHooks` appends `DEBIAN_BASH_HOOK` once to `/etc/bash.bashrc`
-    (gated by `/var/lib/appine/debian-bashrc-hook-done`), so a nested bash (`bash`, `su` without
-    `-l`) marks its own prompt on both distros;
-  - busybox ash, which has no hook before a command or a prompt (1.37 has no `PROMPT_COMMAND`):
-    PS1 itself carries D with `$?` (expanded at each prompt and redraw), A with `cl=line`, `P;k=c`
-    with `appine_lf=output` after `\n` escapes in multi-line prompts, and after the prompt B (the
-    input starts); PS2 is P with `k=s` and B. ash marks no output start
-    and breaks a command longer than the screen's width into rows itself, so A and P also carry
-    `appine_lf=output`, the app's own option, asking the terminal to read ash's line feeds
-    (android/vtcore): one ash breaks a line with continues the input, any other ends it. `appine.ashrc`
-    calls `__appine_ash_path` to show the physical directory in the stock visible prompt
-    (abbreviated under `HOME`) and the full logical `PWD` in the title. Both replace controls with
-    `?` and double backslashes before BusyBox interprets the prompt escapes. Custom prompt text
-    keeps its own path formatting. The script wraps unmarked PS1 and PS2 only in busybox ash.
-    The profile sources it after setting its coloured PS1, and every interactive ash reads it through
-    `ENV`, a login shell after `/etc/profile` and `~/.profile`, so a PS1 that `~/.profile` sets is
-    marked; one set later (typed, or by a file the user's own `ENV` names) goes without.
-  - zsh: the profile sets the coloured PS1 and reads `appine.zshrc`. On Debian (where
-    `/etc/zsh/zprofile` does not read `/etc/profile`), `login.sh` starts login `zsh` with
-    `ZDOTDIR=/etc/appine/zsh` when `ZDOTDIR` is unset; `/etc/appine/zsh/.zshenv` unsets `ZDOTDIR`
-    immediately, sources `~/.zshenv`, and for interactive login shells on non-Alpine systems
-    sources `/etc/profile.d/appine.sh` in sh emulation (with `__appine_profile_seen` guarding
-    `cat /etc/motd` against double display if `~/.zprofile` also sources it). Once `zsh` is
-    installed, `ensureShellRcHooks` appends `ZSH_RC_HOOK` to `/etc/zsh/zshrc` (Debian) or writes
-    `/etc/zsh/zshrc` beside Alpine's `/etc/zsh/zprofile` once (gated by
-    `/var/lib/appine/zsh-rc-hook-done`), so nested interactive `zsh` (`zsh`, `su` without `-l`)
-    also loads `appine.zshrc`. `__appine_precmd`, appended to `precmd_functions`, prints D with
-    the status before each prompt, restores saved clean prompts, wraps PS1 (A with `cl=line`,
-    `k=c` after `$'\n'` on multi-line prompts, … B), PS2 (`k=s`, `k=c` after `$'\n'`, … B),
-    non-empty `RPROMPT` (`k=r` on single-line PS1, `k=c` on multi-line PS1 so it keeps the
-    continuation row mark, … B so right-prompt cells are prompt rather than input) and non-empty
-    `RPS2` (`k=s` … B) in `%{ %}` (doubling a trailing bare `%`, or emitting `A;cl=line` directly
-    when `prompt_percent` is unset), and moves itself last in `precmd_functions`;
-    `__appine_preexec`, appended to `preexec_functions`, restores the clean prompts before
-    commands and prints the output's start (C) and the command title. Reloading the profile or
-    companion file deduplicates both hook registrations while preserving other hooks, including
-    when sourced in sh emulation. A and B are in PS1, so every redraw by zle sends them again; D
-    is sent once per prompt.
-  - `cl=line` tells the terminal that the three line editors move the cursor with the left and
-    right arrows, so a tap on the typed command moves the cursor there.
-- Every login shell of a tab reads the profile (root's shell `-l`, and `su <account> -c … exec "$SHELL" -l`
-  for others), including login `zsh` on Debian through `/etc/appine/zsh/.zshenv`. `ENV` is
-  exported from every shell that reads the profile (and from `appine.ashrc` when unset), so a
-  nested interactive ash that inherits it (`ash`, `sh` on Alpine, `su` without `-l`, also under
-  bash or zsh) marks its own prompt, the distro's; on Alpine, Appine's `doas.d` rules
-  (`20-wheel.conf` and `30-appine.conf`) pin `setenv { ENV=/etc/profile.d/appine.ashrc }` so
-  `doas -s` / `doas sh` keeps ash's prompt marks too. Nested non-login `bash` (both distros) and
-  `zsh` (once `ensureShellRcHooks` runs after `zsh` is installed) also get prompt marks. Other
-  shells get no marks from it (fish and nushell send their own, and `android/vtcore` falls back to
-  foreground-process detection for unmarked shells and overwritten ash `PS1`), and shells that do
-  not read it still have `TERM`, `LANG` and `NMAP_UNPRIVILEGED` from the console's fixed login
-  environment (android/vt), but show no motd.
-- The shared profile contains no zsh array syntax; only zsh sources `appine.zshrc`. The companion
-  uses an anonymous function with `emulate -L zsh` for registration, so Alpine's sh emulation
-  does not change array filtering or indexing and the caller's options are restored afterwards.
-  Both hooks also use local zsh emulation when invoked.
+- Before `Native.start`, `TerminalService.startKernel` calls `prepareStart` in one `Native.withStore` session wrapped in `runSetupStep(store, handleFailure)`: `importing = true` uses `FAIL_FAST`; existing stores catch `IOException` per helper/sub-step, report `(path, e)` to `onFailure` (`Diagnostics`), and continue so obstructed paths or `ENOSPC` never block repair logins. Order (Alpine-only `ensureLoginTools`/`ensureBashStartup`, conditional `ensureGpuCommand`/`ensureX11Command`/`ensureBrowser`, ending with `OPENRC_DONE` precheck returning `StartPreparation`):
+- `ensureNetworkConfig`: writes loopback-only `/etc/network/interfaces` (`overwrite = false`), avoiding OpenRC `rc_provide` cycles.
+- `ensureContainersConfig`: writes `/etc/containers/containers.rootless.conf.d/appine.conf` (`netns = "host"`, `overwrite = false`, no TUN for pasta/slirp4netns); storage keeps package defaults (`overlay`/`overlayfs`).
+- `ensureLoginTools` (Alpine-only): refreshes `/var/cache/appine/doas.apk` (`writeIfChanged`) and upgrades exact `OLD_DOAS_WHEEL_RULE` (`permit persist :wheel`) in `/etc/doas.d/20-wheel.conf` to add `setenv { ENV=/etc/profile.d/appine.ashrc }`.
+- `ensureBashStartup` (Alpine-only): checks `/var/lib/appine/bash-startup-done` via `readMarker` (non-`ENOENT` reports to `onFailure` and skips). When absent, seeds `/etc/skel/.{bash_profile,bashrc}` (`overwrite = false`) and, for `root` and UID `1000..65533` `/bin/bash` accounts (non-negative GID, skipping missing or regular-file homes via `hasNonRegularEntry`), seeds missing `.bash_profile` (skipped if `.bash_profile`, `.bash_login`, or `.profile` exists/throws) and `.bashrc` (`overwrite = false`, `uid:gid`), writing `bash-startup-done` only if all writes succeed.
+- `ensureGpuCommand` (`gpu = true`) & `ensureX11Command` (`gui = true`): call `ensureExecAsset` for `/usr/local/bin/{appine-gpu,appine-x11}` (`0755`, `overwrite = false`), skipping asset reads/writes if a regular file exists (`IOException` on `readFile` falls through to `writeFile` and `runSetupStep`). `appine-gpu` exits `2` on no args, sets `VK_DRIVER_FILES` to first readable `/usr/share/vulkan/icd.d/{virtio_icd.aarch64.json,virtio_icd.json}` and `exec`s `"$@"`, or exits `1`. `appine-x11` exits `2` on no args, exits `1` if `/run/appine/wayland-0` is not a socket or `Xwayland` is absent, initializes `XDG_RUNTIME_DIR` (`0700 /run/user/$uid` else `0700 /tmp/appine-runtime-$uid`) only when unset/empty, symlinks `/run/appine/wayland-0` -> `$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0}` only when that target is not already a socket, runs `Xwayland -noreset -displayfd 3` via temp FIFO, unsets `WAYLAND_DISPLAY`, exports `DISPLAY=:$disp`, `XDG_SESSION_TYPE=x11`, `GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, `SDL_VIDEODRIVER=x11`, runs `"$@"`, and kills `Xwayland` + removes temp dir on `EXIT`/`INT`/`TERM`/`HUP`.
+- `ensureBrowser` (`browserConfiguration != null`): refreshes `/usr/local/libexec/appine-open-url` (`0755`, `writeIfChanged`), writes `BrowserBridge.CONFIG_PATH` (`/etc/appine/browser`, `0644`; sets `StartPreparation.browserReady`), and writes `xdg-open.sh` (`0755`) to `/usr/local/bin/xdg-open` only if absent/unreadable (`overwrite = false`) or matching legacy SHA-256 `abaf8d81...` (`overwrite = true`), preserving custom launchers.
+- `updateProfile(..., upgradeDoas = false)`: reads `/etc/profile.d/appine.sh` (returns quietly without rc hooks if missing/unreadable); if matching `OLD_PROFILE`, `UNMARKED_PROFILE`, or `REPLACED_PROFILES` SHA-256, runs `writeProfile` (companions, `.zshenv`, Alpine `/etc/bash/appine.sh`, `appine.sh`, `ensureShellRcHooks`), else keeps edited profile and runs `ensureShellRcHooks` (public overload passes `upgradeDoas = true`). `ensureShellRcHooks` appends `DEBIAN_BASH_HOOK` once to `/etc/bash.bashrc` on Debian only when `/etc/bash.bashrc` already exists (`debian-bashrc-hook-done`), and appends/creates `ZSH_RC_HOOK` once at `/etc/zsh/zshrc` (`zsh-rc-hook-done`; creates `zshrc` with `overwrite = false` only if `/etc/zsh/zprofile` is readable and `zshrc` is absent).
+- `openRcDone` (returns `StartPreparation(browserReady, openRcDone)`): `distro == ALPINE && runCatching { access.readFile(OPENRC_DONE) }.getOrNull() != null` (swallows I/O errors so obstructed markers fall through to `ensureOpenRc`).
+- One-time Alpine OpenRC setup (`ensureOpenRc`, skipped if `openRcDone`): `needsOpenRcSetup` returns `false` if `OPENRC_DONE` exists, `true` if `/var/cache/appine/install-openrc.sh` is staged, else runs offline `apk info -e openrc` (`0` -> writes `OPENRC_DONE`, `false`; `1` -> `true`; else throws). `installOpenRc` clears `/var/cache/appine/openrc` (`rm -rf`), opens `withStore` to copy `openrc/` + `bubblewrap/libcap2-*` (`.single`) + `install-openrc.sh`, and runs `sh install-openrc.sh >/var/log/appine-openrc.log 2>&1` (attaching log on failure). `install-openrc.sh` (`set -eu`) installs missing `.apk`s under virtual `.appine-openrc`, runs `apk add openrc` (world), and deletes `.appine-openrc`. `ensureOpenRc` runs `boot(machine)` (`booted = true`), verifies `/run/openrc/exclusive` dir and `/run/openrc/softlevel == default`, deletes `/var/cache/appine/{openrc,install-openrc.sh}`, writes `OPENRC_DONE` via `Native.writeFile`, and passes `IOException` to `onFailure` while returning `booted`.
+- Every boot (`boot(machine)`): spawns `PREFER_OSCLOCK` via `runBootCommand` (adds `osclock` to `boot` if `/sbin/rc-update` executable, `/etc/init.d/osclock` exists, and no `/etc/runlevels/*/{hwclock,osclock,swclock}` entry/symlink exists; exit status ignored, exceptions logged), then runs `Native.boot(machine)`. `failedServices` parses distinct `ERROR: (\S+) failed to start` names from `/var/log/boot.log`.
+
+### Shell integration and prompt marks
+
+- `/etc/profile.d/appine.sh` prints `/etc/motd` once (`__appine_profile_seen`), exports `TERM=xterm-256color`, `LANG=C.UTF-8`, `NMAP_UNPRIVILEGED=1`, exports `CHROMIUM_USER_FLAGS='--disable-gpu-sandbox'` on Alpine (`/etc/alpine-release`) when `${CHROMIUM_USER_FLAGS-}` is unset/empty (mitigating musl `pwritev2` GPU-seccomp crashes), restores `BROWSER=/usr/local/bin/xdg-open` when unset/empty and executable, configures Wayland env when `/run/appine/wayland-0` is a writable socket (`0700` `/run/user/$uid` or `/tmp/appine-runtime-$uid` `XDG_RUNTIME_DIR`, `wayland-0` symlink, `WAYLAND_DISPLAY=wayland-0`, `XDG_SESSION_TYPE=wayland`, `MOZ_ENABLE_WAYLAND`, `QT_QPA_PLATFORM`, `SDL_VIDEODRIVER`, `GDK_BACKEND`, `ELECTRON_OZONE_PLATFORM_HINT`), exports `ENV=/etc/profile.d/appine.ashrc` when unset/empty and readable, and loads bash, ash, or zsh integration (other shells keep defaults; non-profile shells inherit `ConsolePty.ENVIRONMENT` without motd). `cl=line` enables tap-to-move-cursor (`android/vtgestures`); apps may override OSC 0/2 until next primary prompt.
+- Bash (`appine.bashrc`): sets coloured `PS1`; interactive shells enable `histappend` and prepend `__appine_prompt` once to `PROMPT_COMMAND` (array or scalar). Each primary prompt flushes `builtin history -a` (when history enabled, `HISTFILE` nonempty, `HISTFILESIZE != 0`), emits `OSC 133;D;<status>` + `A;redraw=last;cl=line` and sanitized `OSC 2;$PWD` (controls -> `?`), wraps unmarked `PS1` (`P;k=i`, `P;k=c` after `\n` escapes and command-substitution-free literal newlines, `B`) and `PS2` (`P;k=s` ... `B`), appends `\e]133;C\a` + `$(__appine_preexec)` to `PS0` (`OSC 2` from `builtin history 1` when `HISTCMD` advanced, else `bash`), and snapshots `HISTCMD`. Nested interactive bash loads via `/etc/bash/appine.sh` (Alpine) or `/etc/bash.bashrc` (Debian).
+- BusyBox ash (`appine.ashrc`): ensures `ENV` export, defines `__appine_ash_path` (physical `cd -P .` + `~`-abbreviated for `prompt`, logical `PWD` for `title`, controls -> `?`, `\` doubled for BusyBox), replaces plain `\w \$ ` in nested ash, and wraps unmarked `PS1` (`D;$?`, `A;cl=line;appine_lf=output`, `P;k=c;appine_lf=output` after `\n`, `B`, `OSC 2`) and `PS2` (`P;k=s;appine_lf=output` ... `B`). `appine_lf=output` lets `android/vtcore` separate ash line-wraps from output; nested/escalated `ash`/`sh`/`su`/`doas -s` (Alpine `setenv`) re-read `ENV`. No preexec hook (`android/vtcore` uses foreground cmdline).
+- Zsh (`appine.zshrc`): `profile.sh` does not set `ZDOTDIR`; `login.sh` sets `ZDOTDIR=/etc/appine/zsh` before `zsh -l` when unset so zsh reads `/etc/appine/zsh/.zshenv`, which unsets `ZDOTDIR`, sources `~/.zshenv`, and in `always` sources `profile.sh` (`/etc/profile.d/appine.sh`) under `emulate sh` on non-Alpine interactive login shells (else `appine.zshrc` if interactive non-login). Nested zsh also loads via `/etc/zsh/zshrc`. Anonymous `emulate -L zsh -o no_aliases` deduplicates and registers `__appine_precmd` (kept last in `precmd_functions`, emitting `D;<ret>` + `OSC 2;$PWD`, restoring saved prompts, wrapping `PS1`, `PS2`, `RPROMPT`, `RPS2` in `%{...%}` with trailing bare `%` doubled under `prompt_percent`, else `A;cl=line`) and `__appine_preexec` (restoring prompts, emitting `C` + sanitized `OSC 2` command).
 
 ### Mirrors
 
-- After obtaining the tarball, `prepare` starts the service's `probeMirrors` measurements in
-  distro list order, one task per mirror. Each measures throughput, checking the 512 KiB and
-  5 s thresholds between reads. The import proceeds while these tasks run.
-- After local configuration, the importer chooses the highest completed successful speed, breaking
-  ties in distro list order and falling back to the official mirror if no speed is available.
-  It writes Alpine's `main` and `community` to `/etc/apk/repositories`, or Debian's deb822
-  HTTP sources for trixie, updates and security to `/etc/apt/sources.list.d/debian.sources`.
-- The importer requests cancellation of outstanding probes before syncing and renaming the
-  temporary store. Probe tasks only measure throughput. A ready store skips the entire import,
-  so users can edit or remove sources in the guest.
+- Import probing: `probeMirrors` runs 1 thread per mirror (`Range: bytes=0-524287`, 5 s timeouts, 16 KiB reads up to 512 KiB / 5 s, `bytes/ms` or `null` on non-2xx/0 B). `selectMirror` picks highest completed speed (`Mirror.entries` breaks ties, fallback `OFFICIAL`), writes Alpine `main`+`community` or Debian HTTP deb822 `trixie`/`trixie-updates` + `trixie-security` (signed with `/usr/share/keyrings/debian-archive-keyring.pgp`), and cancels remaining probes.
+- Live switching: `packageSources` opens a 1x100 console, hashes `distro.sourcesPath` (`link:<sha256(readlink)>`, `<sha256>`, `missing`, or exit 1), and matches presets (`mirror = null` if custom, symlink, or missing). `applyMirror` spawns without console, writes preset to sibling `mktemp` (`0644`), rechecks `fingerprint == previous.fingerprint` (exit 3 -> `false`), and replaces via `mv -fT` (`0` -> `true`, else throws).
 
 ### Accounts and login
 
-- `loginAccount`: `auto` is the regular account (UID 1000–65533, a shell other than empty,
-  `nologin` or `false`) with the lowest UID, else root; `root`; or a named passwd entry, falling
-  back to root. `regularAccounts` lists the same accounts for `android/settings`. `login.sh` picks
-  the account by the same rules, except that it does not require a numeric GID or all seven fields.
-- `login.sh` ignores `SIGINT` (`trap '' INT`) by default so Ctrl-C cannot disrupt short setup
-  commands (passwd lookup, group checks, shadow reads, rules publication, or the `su --help`
-  probe), temporarily catches `SIGINT` (`trap 'interrupted=1' INT`, restoring default disposition
-  in child processes) only around cancellable package-lock waits (`flock 9` in `locked`, `apk add
-  --wait 3600`) and Debian `apt-get` update/sleep/install calls, and restores `trap - INT` right
-  before `exec` into the user shell or `su`. It chooses wheel, doas and
-  `/etc/doas.d/30-appine.conf` on Alpine (`/etc/alpine-release`), else sudo, sudo and
-  `/etc/sudoers.d/appine`, picks the account, and:
-  - every login, root's included: rewrite the NOPASSWD rules for recorded admins still in the
-    group that have no password: a shadow field that, after any leading `!`s, is empty or `*`
-    (`adduser -D` writes `!`); `passwd -l`'s `!` before a hash still counts as a password, and so
-    do a missing shadow entry and an unreadable `/etc/shadow`. The file is written beside it,
-    made 0440 and renamed into place; with nobody qualifying, or without the rules' directory
-    (on Debian, until sudo is installed), it is deleted;
-  - the first service poll for each machine runs `--refresh-rules` as root without a console.
-    Later polls compare the inode, size, mtime and ctime of `/etc`, `/etc/passwd`, `/etc/group`,
-    `/etc/shadow` and `/var/lib/appine/admins`. A changed or unavailable sample triggers
-    another refresh. The worker starts the process and a separate thread waits for its exit.
-    Only a successful exit acknowledges the sample. Changes during a refresh are checked at
-    the next poll after it finishes;
-  - before choosing the account: install procps-ng, then bubblewrap offline when their cache directories
-    exist, under the install lock, testing `apk info -e <package>` (BusyBox already provides ps/top/free),
-    re-add each by name for upgrades, and delete its cache under the lock only on success. Failure
-    leaves the cache for the next login and still opens a shell; later user removal is respected.
-    This works with any login shell; `--refresh-rules` returns before installing;
-  - every login whose account's passwd shell is `/bin/bash` while bash is missing and
-    `/var/cache/appine/bash` exists: install those packages offline, then add `bash` once more by
-    name (so world records it and `apk upgrade` upgrades it), under the install lock (below), and
-    delete the directory once bash is there, so bash removed later is not installed again; if it
-    is still missing (Ctrl-C while the install waited, below), say so and use `/bin/sh` this time,
-    and the next login tries again;
-  - root: `cd` to the directory (else root's home, else `/`) and `exec` root's passwd shell (or
-    `/bin/sh` when it is not executable) as a login shell;
-  - a regular account not yet in `/var/lib/appine/admins` (matched literally): add it to wheel
-    (Alpine, with `permit persist setenv { ENV=/etc/profile.d/appine.ashrc } :wheel` in
-    `20-wheel.conf`, also upgrading an unmodified stock `permit persist :wheel` file on
-    `refresh_rules` and `Rootfs.ensureLoginTools`/`updateProfile`) or sudo (Debian) and record it
-    once it really is in the group (otherwise say so and retry at the next login);
-  - a regular account, while the tool's marker is missing and the tool is not on PATH (whether or
-    not the account was just made an admin): install doas from the bundled package and re-add it
-    by name under the install lock, or sudo from the network showing apt's progress (Ctrl-C skips
-    until the next login; no install lock is taken: `apt_update` retries `apt-get update` every 2 s
-    while another apt holds the package lists' lock, saying so once and showing apt's other errors
-    and warnings after it ends, and `apt-get install` waits up to an hour for dpkg's lock through
-    `DPkg::Lock::Timeout`, which apt shows on the terminal), and touch the marker once the tool is
-    there;
-  - the install lock: a `flock` on `/run/appine-install.lock` held around each install of a bundled
-    package (`locked` runs `flock 9 && "$@"` so commands never run if acquiring the lock fails), so concurrent logins install bash, doas, procps-ng and bubblewrap one after another, each first
-    checking whether an earlier holder installed it already; each `apk add` (`apk_add`) that fails
-    on apk's own lock, held by an apk the user runs, prints that another apk is running and is
-    retried with `--wait 3600`, so the login waits until that apk ends; Ctrl-C stops the wait and
-    skips the install until the next login;
-  - switch with `su <account> -c '<cd dir or home>; exec "$SHELL" -l'` (`--session-command` when
-    util-linux su offers it), adding `-s /bin/sh` when the account's shell is not executable (su
-    would otherwise fail and the tab close); package commands read from `/dev/null` so early typing
-    reaches the shell.
+- `loginAccount` and `regularAccounts` parse `/etc/passwd` (`>= 7` fields, non-negative `uid`/`gid`): `auto` picks lowest-UID regular user (`1000..65533`, nonempty shell not ending in `/nologin` or `/false`), else `root` (`0:0:/root` fallback if unreadable); missing named account falls back to `root`. `login.sh` `first()` checks numeric `uid` and `shell` only; named lookup checks `$1 == u`.
+- `LoginRules.poll(context, sampledInputs = null, hasSampledInputs = false)` (2 s poll) skips while `isRefreshing`, reuses `sampledInputs` if `hasSampledInputs` (else samples `Native.loginRuleInputs(machine)` on `/etc`, `/etc/{passwd,group,shadow}`, `/var/lib/appine/admins`), clears `appliedInputs` on change/`null`, spawns `login.sh --refresh-rules` without console on `appine-login-rules`, and records `appliedInputs` only on exit `0`.
+- `login.sh` (`set -u`, `trap '' INT`, `cancellable()` trapping `INT` -> `interrupted=1` with child default `SIGINT` around `flock 9`, `apk add --wait 3600`, `apt-get`, and retry `sleep 2`; `trap - INT` before `exec`) detects Alpine (`wheel`, `doas`, `/etc/doas.d/{30-appine,20-wheel}.conf`) vs Debian (`sudo`, `sudo`, `/etc/sudoers.d/appine`). `--refresh-rules` runs `refresh_rules`.
+- Pre-account & shell setup: installs `/var/cache/appine/{procps,bubblewrap}` offline under `locked` (`/run/appine-install.lock`, `umask 077`, braced group) checking `apk info -e`, re-adding by name, and removing cache only on success (preserving retries and user removals). `ensure_shell` installs staged `/var/cache/appine/bash` offline under `locked` only when the account's shell is `/bin/bash` (and missing from apk/filesystem) and deletes the bundle only after `apk_add bash` succeeds (still execs `/bin/bash` on world-registration failure; falls back to `/bin/sh` if non-executable). `apk_add` runs offline (`--no-network --repositories-file /dev/null`) and retries with `cancellable apk add --wait 3600` on lock contention.
+- `refresh_rules` (subshell, `umask 077`, `/run/appine-rules.lock`): upgrades stock `20-wheel.conf` on Alpine, deduplicates `admins`, filters admins still in `$group` (`ingroup`) and passwordless in `/etc/shadow` (field 2 after leading `!`s is empty or `*`; `!hash`, missing entry, or unreadable shadow counts as passworded), writes `0440` `$rules.new.$$`, and `mv -f`s to `$rules` (deleting `$rules` if none qualify/dir missing, and deleting `$tmp` + `$rules` on failure).
+- Root vs non-root login: when `/run/appine/wayland-0` is a socket, root creates `1777` `/tmp/.X11-unix` and non-root also creates `0700` `/run/user/$uid` (`$uid:$gid`). Root runs `refresh_rules`, enters `<cwd>` (else home, `/`), runs `ensure_shell`, sets `SHELL`/`HOME`/`ZDOTDIR`, restores `SIGINT`, and `exec "$shell" -l`. Non-root runs `ensure_admin` (if absent from `admins`, holds `/run/appine-rules.lock`, adds to `wheel` + `20-wheel.conf` or `usermod -aG sudo`, appends to `admins` once `ingroup` succeeds), runs `install_doas` only on Alpine for non-root logins until `doas-installed` exists (`locked install_doas` -> `doas.apk` + `apk_add doas`, `apk_add doas`, or keeps custom non-apk `doas`; touches `doas-installed`) or Debian `sudo` (`apt_update` 2 s lock-retry loop + `cancellable` `apt-get -o DPkg::Lock::Timeout=3600 install -y sudo` without install lock; touches `sudo-installed`), runs `refresh_rules` + `ensure_shell`, passes `-s /bin/sh` if non-executable (or `ZDOTDIR` for `zsh`), and `exec`s `su --session-command=<cmd> <user>` (util-linux) or `su <user> -c <cmd>` (BusyBox) entering `<cwd>` (else home) and `exec "$SHELL" -l`. All package installs read `/dev/null`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `TerminalService` (`android/service`: start, import, switch, reset, the mirror probe, per-start
-  files, boot, the poll's `LoginRules`, login accounts), `SettingsFragment` (`android/settings`:
-  `Distro`, `installed`, `regularAccounts`, `loginAccount`), `Documents` (`android/documents`:
-  `loginAccount`, `installed`, `isReady`, `access`), `ConsolePty` (`android/vt`: runs `login.sh`),
-  the instrumentation tests (`fetch`, `prepare` into another store with supplied probe results, `updateProfile`,
-  `PREFER_OSCLOCK`).
+- `TerminalService` (`android/service`): `recoverSwap`, `isReady`, `importing`, `store`, `installed`, `prepare`, `probeMirrors`, `prepareStart`, `access`, `ensureOpenRc`, `boot`, `failedServices`, `LoginRules`, `deleteTarball`, `loginAccount`, `exportBackup`, `importBackup`, `download`, `reset`, `Distro`, `Cancelled`, `BackupError`, `BackupFailure`.
+- `SettingsFragment` (`android/settings`): `Distro`, `Mirror`, `Account`, `PackageSources`, `installed`, `regularAccounts`, `packageSources`, `applyMirror`.
+- `Documents` (`android/documents`): `isReady`, `installed`, `store`, `access`, `loginAccount`.
+- `Diagnostics` (`android/reports`): `installed`; `ConsolePty` (`android/vt`): loads/runs `login.sh`.
+- Build/CI/CLI (`android/app/build.gradle.kts`, `scripts/{release-sources,difftest,ltp,survey}`, `.github/workflows/{ci,android,full}.yml`, `hosts/cli/tests/{rootfs,audio,wayland_apps}.rs`): consume `scripts/fetch-rootfs` and `target/rootfs/`.
+- Tests (`android/tests` `MachineTest`/`BackupTest`/`DisplayTest`, `StartConfigTest`, `BackupUnitTest`, `TerminalServiceLifecycleTest`): `prepare`, `fetch`, `deleteTarball`, `prepareStart`, `ensure*`, `updateProfile`, `ensureOpenRc`, `PREFER_OSCLOCK`, `failedServices`, `LoginRules`, `packageSources`, `applyMirror`, `exportBackup`, `importBackup`, `swapStore`, `recoverSwap`, `mapBackupError`, `runSetupStep`, `Distro`.
 
 ### Outbound
 
-- `Native.importRootfs`, `syncRootfs`, `writeFile` (creates parent directories, does not follow
-  symlinks), `readFile` (null when missing), `loginRuleInputs`, `spawn` and `waitFor` (`android/native`);
-  `HttpURLConnection` (system proxy); `BuildConfig` (Alpine branch); the bundled assets
-  (`android/build`).
+- `Native` (`android/native` -> `kernel/store-host`, `kernel/store`): `importRootfs`, `importRootfsFd`, `exportRootfs`, `validateBackupStore`, `syncRootfs`, `withStore` (thread-local `STORE_SESSIONS` + `in_use` guard), `storeReadFile`, `storeWriteFile` (commits per write without WAL sync), `readFile`, `writeFile` (creates parents, never follows symlinks), `openConsole`, `read`, `closeConsole`, `spawn`, `waitFor`, `boot`, `loginRuleInputs`, `poll`, cancel flags, `start`.
+- `ConsolePty` (`android/vt`): `LOGIN_AUTO`, `LOGIN_ROOT`, `ENVIRONMENT`, `argv`, `script`; `BrowserBridge.CONFIG_PATH` (`android/service`); `android/vtcore`/`android/vtview` (`vt.c` `cl=line`/`appine_lf=output` marks).
+- `BuildConfig.ALPINE_BRANCH`, APK assets (`android/build`), `R.string.mirror_*` (`android/terminal`), `HttpURLConnection` (system proxy), `Os.{open,fsync,close}`, `ParcelFileDescriptor`, `SharedPreferences`, upstream Alpine/GitHub URLs (`scripts/alpine-ncopa.asc`).
 
 ## Invariants and gotchas
 
-- Reset advances the in-process rootfs generation (`Rootfs.generation`) under the write lock.
-  Upstream's terminal imports check it before publishing a staged file; with `android/file-import`
-  retired here, nothing reads it.
-- `Rootfs.access`: provider calls hold the read lock; starting the kernel and deleting the store
-  hold the write lock, so the kernel's exclusive boot open never overlaps a provider open. The
-  import (including package sources in the temporary store) and the per-start files run without it.
-- A store becomes ready only when the synced import is renamed into place, so a half-imported
-  `rootfs.tmp` never counts and is deleted by the next `prepare` or `reset`.
-- An import interrupted by a kill (a first run, a distro switch, a reset) is redone with the same
-  distro on the next launch, from the verified tarball still in the cache or by downloading it
-  again with the usual progress; if that fails and the service falls back to Alpine,
-  `Rootfs.deleteTarball` deletes the abandoned cached tarball (and any `.part` file) before
-  starting the Alpine fallback import.
-- The distro record is committed before the import starts, so an existing store always has it;
-  only the app's own store writes it, but an import into another store (only the
-  instrumentation tests make one) still overwrites (Alpine) and deletes the shared cached tarball.
-- `writeFile` while the kernel runs is seen at once (the store's commit counter invalidates kernel
-  caches).
-- `updateProfile` replaces only the versions it knows, compared whole (`OLD_PROFILE` and
-  `UNMARKED_PROFILE` by text, later ones by sha256 in `REPLACED_PROFILES`): changing `profile.sh`
-  must add the sha256 of the text it replaces (the committed asset, byte for byte), or stores keep
-  the version they have; `ashrc.sh`, `bashrc.sh` and `zshrc.sh` are written only with the profile,
-  so a change to any companion alone reaches no existing store (change `profile.sh` with it); and
-  the motd is written only at import, so it is never updated.
-- apk takes its database lock without waiting unless given `--wait` (which apk 3 accepts though
-  its help does not list it): hence the install lock and the retry with `--wait`; a tab whose login
-  waits for an apk the user runs shows only that line until the apk ends or Ctrl-C. apt 3's
-  `DPkg::Lock::Timeout` covers dpkg's frontend lock but not the package lists' lock, which
-  `apt-get update` takes, hence the retries there; apt shows its own wait only on a terminal. The
-  branch's mirrors keep only each package's latest build, so a rebuild of a pinned package makes a
-  fresh `scripts/fetch-rootfs` fail until it is pinned anew.
-- The marks rely on the shell redrawing its prompt on SIGWINCH (the terminal clears the prompt's
-  rows on a resize; `android/vtcore`): bash, busybox ash and zsh do.
-- Every rule writer takes the root-only rules lock before reading the accounts and holds it
-  through publication or removal. A failed publication attempts to remove stale grants.
-  Reading account files and publishing in the rules subdirectory do not change the sampled
-  inputs. The service polls every 2 s independently of the Files app's directory notifications.
-- `login.sh` runs without job control (its children share its process group), so `SIGINT` stays
-  ignored except inside `cancellable` waits/installs (`locked` uses a braced group rather than a
-  subshell so `interrupted=1` propagates while fd 9 still closes on exit) and is reset with
-  `trap - INT` immediately before every `exec`.
-
-## Confirmed bugs / technical debt
-
-(None currently; busybox ash automatic command titles and unmarked-shell busy/completion fallback are now covered by foreground-process detection in `android/vtcore`, and Alpine `doas -s` preserves `ENV=/etc/profile.d/appine.ashrc`.)
+- `Rootfs.access.write` serializes `Native.start`, `exportBackup`, `swapStore`, `recoverSwap`, and `reset` against `Documents` `access.read`; `prepare` takes `access.write` only in `recoverSwap`, and `prepareStart` runs without `access`. `Rootfs.generation` advances under `access.write` in `reset`/`swapStore`.
+- A store is ready only when `meta.db` exists after synced rename; `prepare` commits `KEY_DISTRO` before import (default store only) and deletes the tarball only after rename + `syncDir`, while `TerminalService.startFailed` calls `deleteTarball` on non-Alpine failure (`distro != null && distro != ALPINE && !isReady`). Test stores skip `KEY_DISTRO` but share `cacheDir/<distro>.tar.gz`.
+- A crash between `swapStore`'s `syncDir` and `commitDistro` briefly desyncs `KEY_DISTRO`; `importBackup` needs headroom for both `rootfs` and `rootfs.tmp`, while `rootfs.trash-*` reclaims asynchronously until `awaitCleanup()` (`prepare`, `importBackup`) or `recoverSwap`.
+- `updateProfile` updates `appine.sh` and companions only when `appine.sh` matches `OLD_PROFILE`, `UNMARKED_PROFILE`, or `REPLACED_PROFILES` SHA-256 (missing/unreadable `appine.sh` skips `ensureShellRcHooks` too). Edits to `profile.sh` must append the prior SHA-256 to `REPLACED_PROFILES`; `/etc/motd` is import-only.
+- `writeIfChanged` skips byte-identical `doas.apk` and `appine-open-url` (keeping mode/owner); `ensureExecAsset` (`appine-gpu`, `appine-x11`) and `ensureBrowser` (`xdg-open`) skip asset reads/writes for non-legacy regular files, so `appine-gpu.sh`/`appine-x11.sh` updates do not auto-roll out.
+- `installOpenRc` requires `.single { it.startsWith("libcap2-") }` in `bubblewrap/`, and `install-openrc.sh` assumes `<pkg>-<ver>-r<rel>.apk` naming. Alpine mirrors retain only the latest `-rN` rebuild, breaking `scripts/fetch-rootfs` until repinned.
+- `/run/appine-rules.lock` and `/run/appine-install.lock` never nest, use `umask 077`, and restore umask immediately. `refresh_rules` deletes `$rules` on error so stale `NOPASSWD` never lingers; removing a user from `wheel`/`sudo` after first login permanently revokes auto-admin (`admins` retains the record).
+- `parsePasswd` rejects `< 7` fields or negative `uid`/`gid`, whereas `login.sh` `first()` ignores `gid` and named lookup checks `$1 == u`. `apk` 3 requires `--wait 3600` on lock contention; `apt` 3 `DPkg::Lock::Timeout` omits `apt-get update`'s lists lock (2 s retry loop). `applyMirror` rechecks fingerprint before `mv -fT` (small guest-edit race remains).
+- Prompt marks require bash/ash/zsh redrawing on `SIGWINCH`; `profile.sh` `[ -z "${CHROMIUM_USER_FLAGS-}" ]` overwrites unset and `""` on Alpine while keeping non-empty values; `writeFile` updates are visible immediately via the store commit counter.
 
 ## Open questions
 
-- Should a failed optional per-start write (the network, containers, doas package or profile file,
-  for example through a directory the user replaced with a symlink, which `writeFile` refuses) fail
-  the whole start rather than be logged?
+None.
 
 ## To verify
 
-- Alpine `.bash_profile`/`.bashrc` seeding on 16 KB-page devices and live `TerminalService`
-  upgrade cold starts (4 KB-page API 36 instrumentation tests passed).
-- Android device execution and end-to-end migration of the extracted `zshrc.sh` companion (host
-  zsh native/sh-emulation and ash/dash profile checks passed).
-- Browser defaults and Codex authorization flow on Android (host container PTY checks passed;
-  existing stores receive the profile update at restart only when unmodified).
-- Shell command titles with custom prompt frameworks, history changes in later `PROMPT_COMMAND`
-  entries and live upgrades of already-running shells.
-- That Alpine's doas reads `/etc/doas.d/*.conf` in lexical order (the NOPASSWD file relies on coming
-  after `20-wheel.conf`), and that doas reads only `*.conf` and sudo skips names with a dot (the
-  temporary rules files rely on it).
-- The profile's bash marks in the app on Debian (verified in Debian trixie container for nested
-  bash and on Pixel 4a API 34 emulator for Alpine multi-line PS1/hook installation) and with a
-  prompt tool that rewrites PS1 after it each time.
-- The profile's zsh marks in the app (verified in macOS zsh 5.9 PTY, Alpine/Debian trixie
-  containers, and `VtShellIntegrationTest` on Pixel 4a API 34 emulator for right prompts,
-  multi-line PS1 continuations, `nopromptpercent` and Debian `ZDOTDIR`/rc hooks) with third-party
-  prompt frameworks (oh-my-zsh, powerlevel10k).
+- Alpine `.bash_profile`/`.bashrc` seeding, `TerminalService` upgrade cold starts, and `DisplayTest#lazyThreadLifecycleAndProfileEnv` (`CHROMIUM_USER_FLAGS`) on 16 KB-page / physical devices.
+- Large-store backup export/import swap and asynchronous cleanup on physical devices.
+- Real Android OAuth/browser authorization with `appine-open-url` and Debian's static launcher.
+- Alpine `doas` lexical ordering of `/etc/doas.d/*.conf` (`30-appine.conf` after `20-wheel.conf`), `doas` ignoring non-`*.conf` temp files, and Debian `sudo` ignoring dotted temp filenames (`appine.new.$$`).
+- In-app Debian bash/zsh marks and command titles with third-party prompt/history frameworks (oh-my-zsh, powerlevel10k, late `PROMPT_COMMAND` mutators) and live upgrades of already-running shells.

@@ -24,4 +24,9 @@
     <color name="appine_surface_container_highest">@color/appine_dark_surface_container_highest</color>
     <color name="appine_outline">@color/appine_dark_outline</color>
     <color name="appine_outline_variant">@color/appine_dark_outline_variant</color>
+
+    <!-- Dark terminal colours; values/colors.xml has the light pair, and
+         hosts/android/src/vt.c uses the same values for the terminal's native defaults. -->
+    <color name="terminal_background">#ff000000</color>
+    <color name="terminal_foreground">#ffffffff</color>
 </resources>

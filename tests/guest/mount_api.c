@@ -1,5 +1,5 @@
 /*
- * Regression tests for Linux 6.1 new mount API semantics (open_tree, move_mount, mount_setattr):
+ * Regression tests for Linux 6.12 new mount API semantics (open_tree, move_mount, mount_setattr):
  *  1. No-lookup paths (AT_EMPTY_PATH fd, ".", "/") do not lift to overmounts in open_tree,
  *     move_mount (source and MOVE_MOUNT_SET_GROUP), and mount_setattr, while named lookups
  *     (including with AT_NO_AUTOMOUNT) and move_mount's attachment target (lock_mount) do lift;

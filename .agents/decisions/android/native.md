@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/native"`
 >
-> Last distilled: 2026-11-21 (HEAD = 125f3d00). D1–D4 were seeded by hand from the retired design
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D4 were seeded by hand from the retired design
 > doc §11 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -22,6 +22,27 @@
 - **D21** — Static catalog subtitles keep license names and qualifiers without descriptive suffixes across locales, leaving descriptions and Appine's source URL in details (d35669e1; 20137e4c; bd580227; d053be24; 39e55b4b)
 - **D22** — `androidx.preference:preference:1.2.1` is a direct non-KTX catalog dependency whose upgrades must stay compatible with Material/AppCompat and pass notice and lint checks (f8822b8b; 20137e4c; bd580227; d053be24; 39e55b4b)
 
+> Full text of D35: `git show 3ad68857ee83ca9bb227d4d55db8611416ae226b:.agents/decisions/android/native.md`
+
+- **D35** — Native.writeFile uses one JNI symbol and Kotlin zero defaults for optional uid/gid (no Java five-argument overload), and callers must reject negatives before Rust converts to u32 (125f3d00)
+
+> Full text of D2, D3, D8, D9, D10, D16, D19, D20, D23, D27, D29, D30, D31, D32: `git show 1ea0c1ef9d686d7126bec2029fc928d4f6fdfc6b:.agents/decisions/android/native.md`
+
+- **D2** — Debug APKs build `arm64-v8a` with the release profile plus `test-hooks` and `borrow-check` while release APKs use `android-release` without `test-hooks` (checked in `.so`, `android/build` D5), so Rust debug assertions never run on Android (rounds 07 (`07-m5`), 21 (`21-robustness-finish`), 89 (`89-release-borrow-check`); 7b3e57c5)
+- **D3** — The APK targets `arm64-v8a` only (minSdk 30, target 37) with `useLegacyPackaging = false` for 16 KB-aligned uncompressed `.so` mapping and `rootfs.tgz` to prevent AAPT unpacking, linking API 30 bionic so newer libc functions fail `dlopen` on older devices (round 07 (`07-m5`); 0709982)
+- **D8** — Instrumentation verifies pinned-length download caps (`file:` URLs only), homeless/`/` DocumentsProvider accounts (needing distinct login settings to avoid cached homes), and repeated saved-tab reads before kernel start assuming transcripts are the only `.txt` files in `files/tabs` (544418f, 711b034, d5dbe29; 7c35183)
+- **D9** — `Native.kt` and `hosts/android/src/lib.rs` follow a kernel's lifecycle (`MACHINES` opening the kernel section, helpers last) and `MachineTest` groups by app flow, so new JNI functions must be placed in matching order in both files (a546fea, 55d75ac)
+- **D10** — `kotlin.compilerOptions.allWarningsAsErrors` and `lint.warningsAsErrors` fail local and CI builds (keeping five external-data lint checks informational), so SDK/AGP/library upgrades or dropped informational issue IDs can surface new build failures (4c1a3ce)
+- **D16** — `Native.start` passes `exception_trace: true` for every kernel start so unhandled guest faults reach dmesg bug reports without a UI toggle, and `MachineTest.guestCrashesReachTheKernelLog` expects the `undefined[400000+1000]` mapping layout from `elf()` (7b7f73b)
+- **D19** — Prompt-mark instrumentation checks explicit ash B/continuation marks, customized/nested ash, and fresh Alpine bash imports while stripping controls for text checks, so raw-byte assertions must track profile updates and isolated runs need the app stopped to free the store lock (6c5f921, 2b04a43; a809c5a8; 7aa817af; 20137e4c; d053be24; 39e55b4b)
+- **D20** — `build.gradle.kts` stays one file (configuration before task classes, which must not capture script-level members) with a libraries-only version catalog (`AGP` separate), `newestFetched` inputs, and static notices replacing `NoticesTask` (D24) (ef7a803; bd580227; d053be24; 39e55b4b)
+- **D23** — `Native.guestCpuTime` exposes a guarded guest-only CPU aggregate (-1 when unavailable, conservatively preserving wakefulness) with both-tier/idle/stopped test coverage on an API 34 emulator only, leaving physical hardware and 16 KB pages unverified (1e5de64e; 20137e4c; d053be24; 39e55b4b)
+- **D27** — `TerminalInputTest` uses an isolated rootfs, shell-free session (supplied via reflection), and capturing host to verify real IME encoding, confirmation dialogs, and paste handling, leaving real keyboard UI, physical devices, and 16 KB pages unverified (6f5be4da; d053be24; 39e55b4b)
+- **D29** — `TerminalFilesTest` runs seven arm64 bundled-rootfs cases covering copies, collisions, sanitization, home confinement, failures, literal shell arguments, and locked-picker retention, leaving cloud/vendor pickers, physical devices, and process interruption unverified (165b5f99; d053be24; 39e55b4b)
+- **D30** — Seven isolated view-pixel tests (pre-split, now `android/tests`) verify resize-preview release and detach cleanup via direct layout/draw calls, leaving hardware composition and vendor IME timing unverified (2e73a06a; 39e55b4b)
+- **D31** — Isolated bash/ash instrumentation (`ShellTitleTest`, now `android/tests`) and host zsh PTY checks verify PWD restoration, command titles, history fallback, and reload safety, leaving custom prompt frameworks, live upgrades, and other device configurations uncovered (b04ebd4e, 9f9ba8d7; 39e55b4b)
+- **D32** — RecyclerView 1.2.1 stays a direct catalog dependency (upgrades must update static notices) with three shell-free title-list tests for identity, 50-tab viewport, and focus (real IME/vendor behavior unproven; owned by `android/build` and `android/tests`) (34348eda; 39e55b4b)
+
 ## Active (full detail)
 
 ### D1: Kernels cross JNI as handles into a table
@@ -30,19 +51,6 @@
 - **Tradeoffs**: Every call takes the table lock briefly.
 - **Watch out**: Drop the table guard before dropping the last `Arc`, since `Machine`'s drop kills processes and joins threads: bind a removed or replaced entry and drop it after the statement, because a temporary is dropped while the statement's guard is still held.
 - **Source**: rounds 07 (`07-m5`), 99 (`99-choose-rootfs`); 7f79758
-
-### D2: Debug and release APKs use distinct optimized native profiles
-- **What**: cargo-ndk builds arm64-v8a with the release profile plus test-hooks and borrow-check for debug APKs and the dedicated android-release profile for release APKs (android/build D5).
-- **Why**: The instrumentation tests need the hooks to simulate kernel and engine bugs inside the app process, and the release APK must not contain them (checked in the `.so`); the BKL borrow check, once debug-only, was made a feature so release builds can run it too.
-- **Tradeoffs**: Rust debug assertions never run on Android.
-- **Source**: rounds 07 (`07-m5`), 21 (`21-robustness-finish`), 89 (`89-release-borrow-check`); 7b3e57c5
-
-### D3: The APK is arm64 only and ships its native library uncompressed
-- **What**: minSdk 30 (cargo-ndk `--platform 30`), target 37, `arm64-v8a` only; `useLegacyPackaging = false` so the 16 KB-aligned library maps straight from the APK; the rootfs asset is named `rootfs.tgz`.
-- **Why**: Only aarch64 hosts are supported (Tier 1 translates aarch64 to aarch64); the user dropped Android 10 so the app calls API 30's platform APIs (`ParcelFileDescriptor.wrap`, `ApplicationExitInfo`) directly; NDK 29 aligns `LOAD` segments to 16 KB, so uncompressed storage works on 16 KB-page devices; AAPT would unpack an asset ending in `.gz`.
-- **Tradeoffs**: Android 10 devices can no longer install the app.
-- **Watch out**: The library links against API 30 bionic, so a libc function newer than API 30 still fails at dlopen on devices below its level.
-- **Source**: round 07 (`07-m5`); 0709982
 
 ### D4: Released sources are generated by a script, without running downloaded build code
 - **What**: `scripts/release-sources` bundles Appine at clean HEAD, vendored crates, aports/checksum-verified upstream sources for GPL origins found in the rootfs and bundled APK metadata, and libghostty-vt’s published source/dependency tarballs without evaluating downloaded build code.
@@ -54,9 +62,9 @@
 ### D5: Runtime JNI is separate from Android packaging and instrumentation
 - **What**: android/native owns runtime JNI, kernel handles, application initialization and the guest browser entry point, while build configuration and release packaging belong to android/build and instrumentation source to android/tests.
 - **Why**: Separating independently maintained subsystems makes the oversized parent map practical to read and maintain.
-- **Tradeoffs**: Cross-boundary work follows child maps, while historical decisions keep their original parent tags and stable IDs.
-- **Watch out**: The full refresh d9e1f0c recorded open debts: the release build is signed with the debug key and unminified, lib.rs's array loops never delete local references, and the release source bundles have gaps (D4) that matter for AGPL compliance once the APK ships; both risks recorded at the first mapping are fixed (D1, D15); these pre-split qualifications remain discoverable through the child maps and are not resolved by the ownership split.
-- **Source**: 12c4afa, 16ac7a2; d9e1f0c (bug list); ef7a803 (versionName 1.0.0, unrecorded); 67d40c70 (version correction); f61072f3; bd580227; 9c6c51a7; 9015b244, 8a17e4a9, 81f60bef; d053be24; 60790c14; 39e55b4b
+- **Tradeoffs**: Cross-boundary work follows child maps, historical decisions keep their original parent tags and stable IDs, and the `2026-12-16` full refresh (`f4140be4`) kept JNI, GPU, audio, and display native backends in one concise map while deferring further splits.
+- **Watch out**: The full refresh d9e1f0c recorded open debts: the release build is signed with the debug key and unminified, lib.rs's array loops never delete local references, and the release source bundles have gaps (D4) that matter for AGPL compliance once the APK ships; both risks recorded at the first mapping are fixed (D1, D15); these pre-split qualifications remain discoverable through the child maps and are not resolved by the ownership split; `f4140be4` verified 15 claims with three confirmed bugs and three device-dependent residuals recorded, leaving `audio.rs` and `display.rs` as split candidates if native backends expand further.
+- **Source**: 12c4afa, 16ac7a2; d9e1f0c (bug list); ef7a803 (versionName 1.0.0, unrecorded); 67d40c70 (version correction); f61072f3; bd580227; 9c6c51a7; 9015b244, 8a17e4a9, 81f60bef; d053be24; 60790c14; 39e55b4b; f4140be4
 
 ### D6: libghostty-vt 1.0.0 is built offline with Zig into every Android library and shipped with its notices and sources
 - **What**: `scripts/fetch-ghostty` downloads libghostty-vt-1.0.0.tar.gz and its `-deps` tarball with pinned sha256s and runs no Zig; for Android targets build.rs runs `zig build -Demit-lib-vt -Dcpu=baseline -Doptimize=ReleaseFast --system <src>-deps` (Zig 0.17.0) with a global cache of its own in the source (`.zig-global-cache`), adds the Wuffs C directory found by pkg/wuffs's `build.zig.zon` hash to vt.c's include path, and links libghostty-vt.a, vt.c and the system's libjnigraphics into libappine.so; the notices list libghostty-vt 1.0.0, uucode (with the Unicode and Hoehrmann licences), simdutf, Highway, Wuffs, translate-c 2.0.0, Zig's compiler_rt and JetBrains Mono from copies in `android/licenses`.
@@ -65,32 +73,11 @@
 - **Watch out**: A global cache that ever held a package archive (such as `~/.cache/zig`) makes Zig 0.17 panic with "reached unreachable code", so the build must keep its own; an upgrade can change the C API silently, need a newer Zig or add linked components the notices miss (list libghostty-vt.a's objects again); build.rs reruns only on vt.c, the source's `LIB_VERSION` and `build.zig.zon` and its environment variables, not when pkg/wuffs's `.zon` changes; the notices test now expects libghostty-vt and translate-c titles, while shared app state or stale emulator stores can still break login tests.
 - **Source**: 394aecf, b38d29c, 8811c32, 172be7c; a1367531; 20137e4c; d053be24; 39e55b4b
 
-### D8: Instrumentation tests cover oversized downloads, homeless accounts and repeated reads of saved tabs
-- **What**: `downloadsAreVerified` expects a download one byte past its pinned length to fail with no partial file, `documentsWithoutAHomeDirectory` checks the roots and refused writes for a home of `/` and a missing home, and the saved-tabs test (its tabs built without names since 7c35183) reads the same tabs twice before the kernel is up and expects one content-named transcript per saved tab.
-- **Why**: The fetch cap, homes of `/` and keeping the killed-run marker had no device-side coverage, and the saved-tabs test still expected the marker to be deleted.
-- **Tradeoffs**: Only the `file:` URL path is exercised, not HTTP resumption, and loading an index written by a version with tab names is untested.
-- **Watch out**: The saved-tabs test assumes transcripts are the only `.txt` files in `files/tabs`, and each home case needs its own login setting so the provider's cached home is not reused.
-- **Source**: 544418f, 711b034, d5dbe29; 7c35183
-
-### D9: `Native` and the JNI bridge follow a kernel's life
-- **What**: `Native` runs init, the store, browsing, start, boot, `setRoutes`, the console functions, the poll's calls in poll order, `trimMemory`, shutdown and stop; hosts/android's JNI functions follow Native.kt's order with `MACHINES` opening the kernel section and the string and error helpers last; `MachineTest` is grouped by app flow without pinning JUnit's method order.
-- **Why**: The user wanted each file to read in the order its code runs; Native's functions and MachineTest's tests followed neither a kernel's life nor the app's flow, and the bridge's helpers sat above the JNI functions using them.
-- **Tradeoffs**: git blame on the moved lines points at these commits unless read with -M or an ignore-revs file; MachineTest's diff is large for no change in behaviour.
-- **Watch out**: A function added to Native.kt goes to the same place in the Rust bridge.
-- **Source**: a546fea, 55d75ac
-
-### D10: Kotlin compiler and lint warnings fail the build
-- **What**: `kotlin.compilerOptions.allWarningsAsErrors` covers every compilation, local builds included, and `lint.warningsAsErrors` is on with GradleDependency, AndroidGradlePluginVersion, OldTargetApi, ExpiringTargetSdkVersion and OutdatedLibrary informational, since they follow data outside the repository; no formatter, detekt or extraWarnings.
-- **Why**: CI ran lintDebug without failing on its warnings and Kotlin warnings were ignored, while the Rust code is held to clippy `-D warnings`.
-- **Tradeoffs**: A warning stops local builds too, unlike local cargo builds; outdated dependencies and target SDK deadlines fail nothing and must be noticed in the report; formatting stays manual.
-- **Watch out**: Upgrading compileSdk, AGP, Kotlin or a library can surface new deprecations or checks as failures; Play SDK Index errors from outside data can still fail lint; an informational issue ID that a later AGP drops would be reported as unknown, now an error.
-- **Source**: 4c1a3ce
-
 ### D12: Builds package independent offline Alpine bundles
-- **What**: Version ordering selects fetched artifacts, requiring four bash, seven procps and two bubblewrap/libcap2 assets in independent bundles, with shared ncurses payloads duplicated but attribution counted once and package metadata still driving release-source discovery.
+- **What**: The pinned input inventory selects fetched artifacts (android/build), requiring four bash, seven procps and two bubblewrap/libcap2 assets in independent bundles, with shared ncurses payloads duplicated but attribution counted once and package metadata still driving release-source discovery.
 - **Why**: Each offline login bundle needs complete dependencies independent of the selected shell or other installers.
 - **Tradeoffs**: Bash adds about 0.86 MB, procps about 0.62 MB and bubblewrap/libcap2 53,886 compressed bytes, while notices are now updated manually.
-- **Watch out**: Newest fetched artifacts can differ from release pins; preserve failure/retry, concurrent offline login, independent-install, user-removal and sandbox tests, with full source-archive and 16 KB-page validation still outstanding.
+- **Watch out**: Preserve failure/retry, concurrent offline login, independent-install, user-removal and sandbox tests, with full source-archive and 16 KB-page validation still outstanding.
 - **Source**: b014e84; 7aa817af; 410ef192; 20137e4c; bd580227, 0815b3e4; d053be24; 39e55b4b
 
 ### D15: Every JNI function catches panics
@@ -99,35 +86,6 @@
 - **Tradeoffs**: Kernel state a panic left half done (a poisoned lock, a held BKL) is not repaired, so later calls on that machine may fail or wait; Kotlin callers of non-throwing functions see an ordinary failure (an ended console or process) rather than a kernel-bug report.
 - **Watch out**: A new JNI function written without `guarded!` aborts again on a panic, and `return` inside a guarded body returns only from the body.
 - **Source**: be72f31
-
-### D16: Every kernel the app starts reports guest crashes in its kernel log
-- **What**: `Native.start` passes `exception_trace: true` (kernel/process D35) for every kernel start (app start, restart, distribution change), so unhandled guest faults are reported in the kernel log (kernel/signal D23) that copied bug reports carry, and `MachineTest.guestCrashesReachTheKernelLog` runs a one-instruction `udf #0` ELF and finds its report in dmesg.
-- **Why**: On Appine a guest crash is often Appine's own bug, as the shared-translation SIGILL was.
-- **Tradeoffs**: There is no switch in the app; a user who wants the reports off writes the sysctl after each start.
-- **Watch out**: The instrumentation test expects the mapping `undefined[400000+1000]`, which changes if the `elf()` helper's layout does.
-- **Source**: 7b7f73b
-
-### D19: An instrumentation test checks the login shells' prompt marks
-- **What**: Instrumentation retains explicit ash B/continuation marks, checks customized and nested ash, tests a fresh Alpine bash import separately, and strips terminal controls for textual login assertions.
-- **Why**: The marks come from guest shell code the build never runs (android/setup D20), so a regression in profile.sh would only show as a terminal that quietly stops closing at the prompt.
-- **Tradeoffs**: Tests still share app state in places, and Debian integration and lock cases need separate coverage.
-- **Watch out**: Raw-byte prompt assertions must follow profile changes, and isolated instrumentation still needs the app stopped to release its store lock.
-- **Source**: 6c5f921, 2b04a43; a809c5a8 (test refinement); 7aa817af; 20137e4c; d053be24; 39e55b4b
-
-### D20: The app's build script stays one file, configuration first, with a libraries-only version catalog
-- **What**: The app keeps one build.gradle.kts with configuration before task classes and a libraries-only version catalog, uses newestFetched for packaged inputs and no longer registers NoticesTask or generated notice assets.
-- **Why**: The script had grown to about 600 lines with its configuration split around the task classes, and the library versions were written inline.
-- **Tradeoffs**: The script is still long, its task classes stay untestable outside a build, and AGP's version sits apart from the catalog.
-- **Watch out**: Task classes must not capture script-level members, and static notice maintenance now replaces build-time discovery (D24).
-- **Source**: ef7a803; bd580227; d053be24; 39e55b4b
-
-### D23: JNI exposes one guarded guest-CPU aggregate for the screen-off policy
-
-- **What**: `Native.guestCpuTime` uses the handle table and panic guard, returns -1 when unavailable, and has coverage for both tiers, live/exited/pooled threads, idle/stopped handles and preference/grace behavior.
-- **Why**: The service needs safe guest-only activity accounting.
-- **Tradeoffs**: The aggregate does not identify workloads, and failures conservatively preserve wakefulness.
-- **Watch out**: Tests ran on an API 34 emulator rather than physical hardware or a 16 KB-page image.
-- **Source**: 1e5de64e; 20137e4c; d053be24; 39e55b4b
 
 ### D24: Notices are checked-in catalog and HTML assets with isolated reader tests
 
@@ -153,14 +111,6 @@
 - **Watch out**: API 34 emulator results do not cover real biometrics, vendor windows, persisted picker grants or 16 KB-page devices.
 - **Source**: d0ddf170, f61072f3; d053be24; 39e55b4b
 
-### D27: Terminal input tests use real encoding and dialogs without a shell
-
-- **What**: TerminalInputTest uses an isolated rootfs, a shell-free session and capturing host to exercise immediate delivery, no replay, composition/Enter, confirmation, bracketed paste, unsafe terminators and optional trailing-newline removal.
-- **Why**: The real input connection and delayed confirmation callbacks lacked regression coverage.
-- **Tradeoffs**: Instrumentation needs Android and a rootfs, uses reflection to supply the terminal and can capture themed-dialog screenshots.
-- **Watch out**: API 34 with 4 KB pages does not establish real keyboard UI, physical-device or 16 KB-page behavior.
-- **Source**: 6f5be4da; d053be24; 39e55b4b
-
 ### D28: Diagnostics initialize at application startup and share only scoped archives
 
 - **What**: MainApplication installs Diagnostics and a non-exported FileProvider exposes only the share directory through read-only grants, with tests for retention, contents, ownership, confinement and privacy.
@@ -168,38 +118,6 @@
 - **Tradeoffs**: Capture adds startup work and cache use without new permissions or dependencies.
 - **Watch out**: API 30 trace attachments, real native-crash/ANR capture and 16 KB-page devices remain unverified.
 - **Source**: c7309c0c; d053be24; 39e55b4b
-
-### D29: File-import tests exercise native storage and literal shell arguments
-
-- **What**: Seven TerminalFilesTest cases cover binary/empty copies, collisions, name sanitization, home restrictions, read/close failures, literal shell arguments and locked-picker retention across recreation.
-- **Why**: Import behavior needs real store and activity-lifecycle coverage rather than mock-only tests.
-- **Tradeoffs**: Tests require arm64 Android and the bundled rootfs and do not drive cloud providers.
-- **Watch out**: API 34 emulator coverage leaves vendor pickers, physical devices and process interruption unverified.
-- **Source**: 165b5f99; d053be24; 39e55b4b
-
-### D30: View-pixel tests cover resize-preview release and cleanup
-
-- **What**: Seven isolated instrumentation cases exercise queued full frames, subrow layouts, partial controls, quiet output, timeout, complete repaint and detach cleanup with controlled native output.
-- **Why**: Compilation and native-only tests missed view-level preview cancellation.
-- **Tradeoffs**: Tests need Android and bundled rootfs but avoid shell and IME scheduling.
-- **Watch out**: Direct layout/draw calls do not establish hardware composition or vendor IME timing; these pre-split tests now belong to android/tests.
-- **Source**: 2e73a06a; 39e55b4b
-
-### D31: Shell-title tests exercise real shell hooks and restoration
-
-- **What**: Isolated bash/ash tests cover PWD restoration, program titles and Unicode/control paths, with ShellTitleTest also covering external/compound commands, pipelines, history fallback, exit status and repeated hook loading.
-- **Why**: Command-title reporting must preserve directory titles and shell behavior.
-- **Tradeoffs**: Instrumentation requires Android while zsh uses host PTY checks.
-- **Watch out**: Custom prompt frameworks, live upgrades and other device configurations remain uncovered; pre-split history stays here although tests now belong to android/tests.
-- **Source**: b04ebd4e, 9f9ba8d7; 39e55b4b
-
-### D32: The title list declares its existing RecyclerView dependency and tests
-
-- **What**: RecyclerView 1.2.1 is a direct catalog/app dependency matching resolved classpaths and notices, with three shell-free cases for row identity after removal, a 50-tab viewport and focus across list lifecycle.
-- **Why**: Direct RecyclerView use needs an explicit dependency and view-level regression coverage.
-- **Tradeoffs**: The existing version is retained and tests require Android instrumentation.
-- **Watch out**: Real IME/vendor behavior remains unproven and upgrades must update static notices; build and test ownership now belongs to android/build and android/tests.
-- **Source**: 34348eda; 39e55b4b
 
 ### D33: A private app-UID `:venus` service probes both BLOB sharing directions
 
@@ -217,13 +135,141 @@
 - **Watch out**: OEM schedulers delaying `:venus` beyond 3 s will still miss the probe on that startup.
 - **Source**: b605a0a3
 
-### D35: `Native.writeFile` accepts default zero `uid` and `gid` parameters
+### D36: Start the stderr reader before redirecting fd 2
 
-- **What**: `Java_io_github_mthli_appine_Native_writeFile` and `Native.writeFile` add `uid: Int = 0, gid: Int = 0` so existing 5-argument Kotlin call sites remain source-compatible under one JNI symbol while callers can create user-owned files.
-- **Why**: `Rootfs` needs to create user-owned `.bash_profile` and `.bashrc` files in pre-existing regular users' home directories before kernel start.
-- **Tradeoffs**: Relies on Kotlin's synthetic `$default` helper rather than a Java-visible 5-argument overload.
-- **Watch out**: Negative `uid`/`gid` values convert via `as u32`, so callers must validate non-negative IDs.
-- **Source**: 125f3d00
+- **What**: Start the logging thread while the pipe writer is open, then redirect stderr only after the thread starts.
+- **Why**: A failed thread start could leave stderr connected to a pipe without a reader.
+- **Tradeoffs**: Both temporary descriptors need explicit failure handling.
+- **Watch out**: Closing the writer too early signals EOF to the reader.
+- **Source**: 6f2776f3
+
+### D37: JNI import callbacks borrow the writable fd
+
+- **What**: The native import hands Java a borrowed descriptor and preserves the original exception if its writer fails.
+- **Why**: The callback supplies contents while native code controls publication.
+- **Tradeoffs**: Descriptor ownership spans the JNI call.
+- **Watch out**: A wrapper must leave the native descriptor valid.
+- **Source**: f6a9510b
+
+### D38: JNI batches metadata and releases local references per element
+
+- **What**: Read document generations in one store snapshot, return ordered account metadata as longs, and release each temporary Java string while assembling or consuming arrays.
+- **Why**: Large directory and report batches can exhaust the JNI local-reference table.
+- **Tradeoffs**: Java and Rust share the metadata ordering contract.
+- **Watch out**: Changes to the tuple layout must reach every consumer.
+- **Source**: 68b70897, d5b808e8, ae1e05e0
+
+### D39: JNI translates browse failures by errno
+
+- **What**: Map missing paths, existing destinations and denied access to distinct Java exceptions and preserve other I/O failures as such.
+- **Why**: Provider callers act differently on absence, collision and access denial.
+- **Tradeoffs**: The bridge maintains an explicit errno mapping.
+- **Watch out**: ENOTDIR follows the missing-path mapping.
+- **Source**: 9b179de1
+
+### D40: Stack-scoped thread-local store sessions batch JNI reads and writes
+
+- **What**: `Native.withStore(store, LongConsumer)`, `Native.storeWriteFile`, and `Native.storeReadFile` share one short-lived `Store` via a thread-local `STORE_SESSIONS` map with an RAII `StoreSessionGuard`, an `in_use` re-entrancy guard returning `EBADF`, and shared `read_file_result` error mapping.
+- **Why**: Kotlin setup runs conditional read-then-write steps across many files and needs one shared `!Sync` `Store` across JNI calls without leaking connections or sharing handles across threads.
+- **Tradeoffs**: Session handles remain valid only synchronously on the callback thread and add three JNI entry points.
+- **Watch out**: Passing a session handle across threads or beyond `withStore` fails with `EBADF`, and `withStore` relies on preserving pending Java exceptions via `env.exception_check()` like `browseImport`.
+- **Source**: 641769ab
+
+### D41: Listen events carry the socket bind details
+
+- **What**: `takeListens` emits the guest port, host port, bind IP or dual-stack marker, interface index and process name in that order.
+- **Why**: Android needs the socket’s bind details to choose an address another device can use.
+- **Tradeoffs**: Rust and Kotlin share a tab-delimited record format.
+- **Watch out**: Split only at the first four tabs so a tab in the process name cannot invalidate the event.
+- **Source**: 118e3d96
+
+### D42: Kotlin decodes live port mappings at the JNI boundary
+
+- **What**: `readPortMappings` converts private JNI triples ordered by protocol, phone port and guest port into Kotlin `PortMapping` records.
+- **Why**: The terminal needs to distinguish the port a peer connects to from the port the guest opened.
+- **Tradeoffs**: Kotlin allocates one record per live binding.
+- **Watch out**: Keep the field order and supported protocol values in sync across Rust and Kotlin.
+- **Source**: 46f3f5e5
+
+### D43: The Clippy exception for the store-session initializer stays local
+
+- **What**: Allow `clippy::missing_const_for_thread_local` only on the `STORE_SESSIONS` declaration and keep its `const` initializer.
+- **Why**: Rust 1.90 flags this initializer in the Android Clippy job even though it is already constant.
+- **Tradeoffs**: The exception affects linting only and leaves runtime initialization unchanged.
+- **Watch out**: Keep the initializer constant when editing this declaration because Clippy’s check is suppressed here.
+- **Source**: 0483e1a0
+
+### D44: Backup JNI streams over duplicated SAF fds with a handle-table cancel flag and `backup:*` error sentinels
+
+- **What**: `hosts/android/src/lib.rs` and `Native.kt` add `newCancelFlag`/`cancelFlag`/`freeCancelFlag` (backed by a mutex-guarded `BTreeMap` `CANCEL_FLAGS` table of `Arc<AtomicBool>`), `exportRootfs`, `importRootfsFd` (duplicating SAF fds via `F_DUPFD_CLOEXEC`), and `validateBackupStore`, map `ECANCELED`/`ENOSPC`/validation errors to `backup:*` `IOException` sentinels, and keep `BackupProgress.onProgress` in `proguard-rules.pro`.
+- **Why**: Multi-GB rootfs backups must stream directly over SAF file descriptors without staging in `cacheDir` and check cancellation without JNI upcalls inside the 64 KiB I/O loop.
+- **Tradeoffs**: Adds a small global handle table (`CANCEL_FLAGS`) and string-sentinel error decoding across JNI instead of custom Java exception classes.
+- **Watch out**: Keep `proguard-rules.pro` and `Native.kt` signatures synchronized with `hosts/android/src/lib.rs` so R8 never strips `BackupProgress.onProgress`.
+- **Source**: 7c8c57c9
+
+### D45: Batched poll JNI, kill rollback, input guards, and forward-probe GPU UUID routing harden the bridge
+
+- **What**: `Native.pollBatch` and `Native.setTrackChangedDirs` batch service polling via `set_raw_object_slot` with `restore_kills` rollback, JNI wrappers reject negative `uid`/`gid` and return 0 immediately on 0-length `Native.read`, `GpuConnection` verifies `service.transact` and `!closed.get()`, and forward GPU probing routes `ProbeRoute::Forward` UUID into `appine_mapper_create` while checking `coherent_types` and UUID inside the physical-device loop.
+- **Why**: Unbatched polling and unhardened JNI/GPU handshake edges allowed dropped kill reports, blocking zero-length reads, negative-ID leaks, ignored binder transaction failures, and broken multi-GPU forward UUID/coherency selection.
+- **Tradeoffs**: Expands the JNI surface and keeps extra handshake/rollback state in `hosts/android/src/lib.rs`, `GpuService.kt`, and `hosts/android/gpu/`.
+- **Watch out**: Forward UUID pinning depends on `probe.c` supplying a non-zero UUID and `cpu_type < 32`, falling back to `NULL` otherwise.
+- **Source**: 0dbe5b03
+
+### D46: An in-process NDK AAudio backend handles virtual ALSA playback without post-stop flushing
+
+- **What**: `AndroidAudioBackend` and `AndroidAudioStream` (`hosts/android/src/audio.rs`) use raw NDK `libaaudio` FFI (`AAUDIO_SHARING_MODE_SHARED`, float preferred with `i16` fallback, adaptive `NONE`/`LOW_LATENCY`, lock-free `Arc::new_cyclic` callback, `Box`-owned `CallbackCtx`, and `Condvar`-interruptible reconnect worker), are wired unconditionally in `Native.start`, and stop streams with `AAudioStream_requestStop` alone without calling `AAudioStream_requestFlush`.
+- **Why**: Android needs zero-permission in-process mixing of up to 16 guest substreams across route changes without AudioFocus takeover, and calling `AAudioStream_requestFlush` immediately after `requestStop` fails in AAudio's asynchronous `STOPPING` state on physical devices.
+- **Tradeoffs**: Maintains raw C FFI against API 26–28 AAudio symbols without grabbing AudioFocus or explicitly flushing legacy output buffers before `STOPPED`.
+- **Watch out**: OEM sample-rate conversion, Bluetooth reconnect timing, rapid `DROP`/`PREPARE`/`START` frame tails, and 16 KiB-page hardware still need physical-device validation.
+- **Source**: becaa503, 314b2709
+
+### D47: Rootfs import keeps only file-path and whole-fd JNI entry points
+
+- **What**: The JNI bridge exposes `importRootfs` and `importRootfsFd` without a third `Native.importRootfsAsset` byte-range import symbol.
+- **Why**: Maintaining a dedicated APK byte-range descriptor import JNI method added surface area and repackaging fragility for only a minor one-time 4 MB cache copy.
+- **Tradeoffs**: Native code cannot directly import a byte-range slice of a host file descriptor.
+- **Watch out**: Preserve the existing `importRootfs` file-path contract alongside `importRootfsFd`.
+- **Source**: fcdbaa3d, a1fcba86
+
+### D48: `AndroidDisplay` lazily hosts the GLES Wayland renderer and bridges compositor lifecycle via JNI
+
+- **What**: `AndroidDisplay` (`hosts/android/src/display.rs`) wraps `appine_wayland::WaylandCompositor`, spawns `appine-gles` only during `displayAttachSurface` and joins it synchronously on `displayDetachSurface` and machine shutdown so `EGLSurface`/`ANativeWindow` release before `surfaceDestroyed` returns, falls back to `SIGBUS`-proof `pread` for unsealed `wl_shm` fds, swizzles little-endian BGRA to RGBA in the GLES 3.0 fragment shader, and exposes display lifecycle JNI methods and `DisplayListener`.
+- **Why**: Wayland compositing onto an Android `Surface` must incur zero idle GPU overhead, avoid BKL contention, and handle unsealed `wl_shm` pools without installing a process-wide `SIGBUS` handler.
+- **Tradeoffs**: Re-entering `DisplayActivity` recreates the EGL context and re-uploads live textures once, while unsealed pools copy into a reusable scratch buffer.
+- **Watch out**: Physical Adreno, Mali, and PowerVR drivers may show surface-resize timing or `eglSwapBuffers` quirks not reproduced on SwiftShader emulators, and pixel-upload/VSync mechanics follow D52.
+- **Source**: de5bb148
+
+### D49: Display input and IME JNI translate coordinates natively and send atomic X/Y scroll frames with axis stops
+
+- **What**: `AndroidDisplay` converts physical view pixels and deltas to logical Wayland coordinates in `px_to_logical` using `compute_output_config`, exposes guarded pointer, touch, keyboard, and IME JNI methods—including atomic dual-axis `displayPointerAxis(dx, dy, discreteX, discreteY, source, timeMs)` and `displayPointerAxisStop` in matching lifecycle order—and forwards `zwp_text_input_v3` activation via `DisplayListener.onImeState`.
+- **Why**: Input translation must use the compositor's authoritative output scale, scroll events need atomic X/Y frames and `wl_pointer.axis_stop` delivery, and IME activation must reach Android without waiting on a 2 s poll timer.
+- **Tradeoffs**: Expands `Native.kt`/`lib.rs` (74 `@JvmStatic external` methods) and takes the short `metrics` mutex on pointer/touch calls.
+- **Watch out**: Keep all display input JNI handlers lock-short and keep parameter order synchronized across `Native.kt`, `lib.rs`, and `display.rs`.
+- **Source**: 9de424ff, 6c2037fc
+
+### D50: Display clipboard JNI bridges host offers and guest clipboard updates through `DisplayListener`
+
+- **What**: `Native.displaySetClipboard` (nullable `String` to clear/revoke host offers) and `DisplayListener.onGuestClipboard(String)` via `DisplayShared::with_listener` bridge host and guest Wayland UTF-8 clipboards.
+- **Why**: Guest clipboard updates should reach `TerminalService` immediately over the existing `DisplayListener` channel instead of polling or adding a separate listener class.
+- **Tradeoffs**: Guest clipboard text crosses JNI as a UTF-8 `jstring` (bounded to 1 MiB by `core/wayland`) on `appine-clip-rx`.
+- **Watch out**: Keep the `onGuestClipboard` JNI signature in `display.rs` aligned with `Native.kt` and `proguard-rules.pro`.
+- **Source**: 23a6ba8d
+
+### D51: Auto HiDPI output scaling targets a 540 px minimum logical edge snapped to 0.25 increments
+
+- **What**: `compute_output_config` raises Auto scaling's minimum logical edge from `480.0` to `540.0` and snaps Auto scale down to `0.25` steps (`floor(raw * 4) / 4`, clamped `>= 1.0`), yielding exact `2.0x` on 1080p phones while letting tablets follow native density.
+- **Why**: A `480 px` floor caused right-edge toolbar clipping in Firefox and 3x software downsampling overhead on 1080p phones.
+- **Tradeoffs**: UI elements render slightly smaller on 1080p phones than at `2.25x`, and `720 px`/`1440 px` screens step down to `1.25x`/`2.5x`.
+- **Watch out**: Users wanting larger UI on compact 1080p screens must choose a manual scale override from the floating display toolbar.
+- **Source**: d61dc77c
+
+### D52: GLES display compositing uses `eglSwapInterval(0)`, eager pre-VSync `GL_UNPACK_ROW_LENGTH = 0` uploads, 2-slot ping-pong, overdraw culling, and no-op swap skipping
+
+- **What**: `GlRenderer` sets `eglSwapInterval(0)` under `Choreographer` pacing, overrides `request_vsync()` without setting `dirty`, wakes `appine-gles` immediately on `request_frame()` for eager pre-VSync `prepare_snapshot()` and early `finish_frame_upload` buffer release, skips `glDrawArrays`/`eglSwapBuffers` when `PresentedScene` matches `last_presented`, culls occluded layers via `draw_plan_with` with `glInvalidateFramebuffer` on fullscreen-opaque frames, ping-pongs large (`>= 75%` area) updates onto a lazy second texture slot, and always uploads with `GL_UNPACK_ROW_LENGTH = 0` (expanding `>= 75%`-width tight-stride rects horizontally and packing narrow/padded rects into `scratch`).
+- **Why**: Post-VSync single-texture `GL_UNPACK_ROW_LENGTH != 0` uploads, `eglSwapInterval(1)` stalls, redundant clears, and callback-only swaps caused multi-frame latency and 8–24 ms upload stalls.
+- **Tradeoffs**: Actively full-frame-animating surfaces allocate a second GL texture slot lazily (~10 MiB VRAM at 1104×2340), narrow sub-rects copy briefly into `scratch`, and pacing relies on `Choreographer`/SurfaceFlinger rather than EGL swap interval.
+- **Watch out**: Verified on `Pixel_4a_API_34` (`-gpu host`) only; physical Adreno/Mali GPUs and 16 KiB-page devices still need runtime checks for `glInvalidateFramebuffer`, ping-pong VRAM pressure, and real-app pacing.
+- **Source**: 5c5ec746, d6fe729e
 
 ## Superseded
 
@@ -236,3 +282,7 @@
 - ~~NoticesTask generation and license allow-list validation, including D7, D12–D14, D20–D22 qualifications~~ → replaced by **D24** in bd580227 (2026-11-14)
 - ~~D5 combined ownership of the newly extracted child modules~~ → replaced by **D5** in 60790c14 (2026-11-15; scope only, inherited implementation decisions remain here)
 - ~~The shared --release build for every APK in D2~~ → replaced by **android/build D5** in 7b3e57c5 (2026-11-17), retaining the debug hooks.
+- ~~Calling `AAudioStream_requestFlush` immediately after `AAudioStream_requestStop` in `AndroidAudioStream::stop` (becaa503)~~ → replaced by **D46** in 314b2709 (2026-12-12, implicit refinement)
+- ~~Strided `GL_UNPACK_ROW_LENGTH` single-texture post-VSync uploads in 5c5ec746 (and initial `GL_UNPACK_ROW_LENGTH` upload path in de5bb148)~~ → replaced by **D52** in d6fe729e (2026-12-14)
+- ~~Single-axis `Native.displayPointerAxis` without `wl_pointer.axis_stop` in 9de424ff~~ → replaced by **D49** in 6c2037fc (2026-12-14, implicit refinement)
+- ~~Duplicate the APK descriptor and limit reads to the supplied range in `Native.importRootfsAsset` (fcdbaa3d)~~ → replaced by **D47** in a1fcba86 (2026-12-16)

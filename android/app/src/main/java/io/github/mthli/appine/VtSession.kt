@@ -21,7 +21,8 @@ import kotlin.math.abs
  * shell starts when a view first knows the grid ([start]), and until then a restored tab's saved
  * terminal and messages wait. Input goes out on the tab's own writer thread, so a program that
  * stops reading blocks only its tab. Calls are on the main thread, except [console],
- * [resolvedLogin], [takeSnapshot] and [savedSnapshot], which saving uses on the service's worker.
+ * [resolvedLogin], [takeTranscript], [takeSnapshot] and [savedSnapshot], which saving uses on the
+ * service's worker.
  */
 internal class VtSession(
     /** Names the tab in a notification's intent (from the service, never reused in a run). */
@@ -29,10 +30,13 @@ internal class VtSession(
     private val pty: ConsolePty,
     private val machine: Long,
     private val events: Events,
+    private val resolveAutoLogin: (() -> String)? = null,
 ) {
 
     /** What the service hears about (main thread). */
     interface Events {
+        fun onStarted(session: VtSession) {}
+
         fun onTitleChanged(session: VtSession)
 
         /** A program rang the bell (BEL); several in one read of the console count once. */
@@ -109,9 +113,8 @@ internal class VtSession(
     val login: String get() = pty.login
 
     /**
-     * The account an `auto` login resolved to, found when the tab is first saved and kept, so a
-     * restored tab logs in as the same user even if the regular accounts change (only the
-     * service's worker thread uses it).
+     * The account an `auto` login resolved to, captured when the console starts so a restored tab
+     * logs in as the same user even if the regular accounts change before the first save.
      */
     @Volatile
     var resolvedLogin: String? = null
@@ -156,6 +159,9 @@ internal class VtSession(
     private var cursorStyle = VtNative.CURSOR_BLOCK
     private var cursorBlink = true
 
+    /** Whether the terminal uses the light theme ([setTheme]); applied when the terminal exists. */
+    private var lightTheme = false
+
     // The grid the terminal and the console have
     private var cols = 0
     private var rows = 0
@@ -163,9 +169,11 @@ internal class VtSession(
     private var cellHeight = 0
 
     /**
-     * The last transcript of the primary screen (as much as [transcriptText] returns), kept for
-     * saves while a full-screen program runs or nothing changed the screen.
+     * The last transcript of the primary screen (as much as [takeTranscript] returns), kept for
+     * saves while a full-screen program runs or nothing changed the screen (only the service's
+     * worker thread uses it).
      */
+    @Volatile
     private var lastTranscript: String? = null
 
     /**
@@ -231,22 +239,23 @@ internal class VtSession(
 
     /**
      * Plain text of the primary screen and its scrollback for saving the tab, as much of its end as
-     * saving keeps ([Tabs.MAX_TRANSCRIPT]); null while the shell has not started (a restored tab
-     * not shown yet).
+     * saving keeps ([Tabs.MAX_TRANSCRIPT]), on the service's worker; null while the shell has not
+     * started (a restored tab not shown yet).
      */
-    val transcriptText: String?
-        get() {
-            if (tab == 0L) return null
-            VtNative.transcript(tab)?.let {
-                // Kept for later saves: the rest of a full scrollback would sit in the heap unused
-                lastTranscript = it.takeLast(Tabs.MAX_TRANSCRIPT)
-                return lastTranscript
-            }
-            // Unchanged since the last one, which formatting again would only make the scrollback
-            // decompress for; or the alternate screen (vim, less): what the tab showed before it,
-            // not the program's screen without scrollback
-            return lastTranscript.orEmpty()
+    fun takeTranscript(): String? {
+        val t = tab
+        if (t == 0L) return null
+        VtNative.transcript(t)?.let {
+            // Kept for later saves: the rest of a full scrollback would sit in the heap unused
+            val trimmed = it.takeLast(Tabs.MAX_TRANSCRIPT)
+            lastTranscript = trimmed
+            return trimmed
         }
+        // Unchanged since the last one, which formatting again would only make the scrollback
+        // decompress for; or the alternate screen (vim, less): what the tab showed before it,
+        // not the program's screen without scrollback
+        return lastTranscript.orEmpty()
+    }
 
     /**
      * A snapshot of the whole terminal for saving the tab ([VtNative.snapshot]), on the service's
@@ -268,6 +277,21 @@ internal class VtSession(
         cursorBlink = blink
         if (tab == 0L) return
         VtNative.setCursor(tab, style, blink)
+        view?.invalidate()
+    }
+
+    /**
+     * Applies the terminal's light or dark theme (the service gives it to every tab): default
+     * colours and palette, the colour scheme programs are told, and any mode 2031 report.
+     */
+    fun setTheme(light: Boolean) {
+        val changed = lightTheme != light
+        lightTheme = light
+        if (tab == 0L || !changed) return
+        // Replies the theme change made (the mode 2031 report) go out at once, not after the
+        // program's next output
+        val replies = VtNative.setTheme(tab, light)
+        if (replies != null && replies.isNotEmpty()) write(replies)
         view?.invalidate()
     }
 
@@ -305,6 +329,9 @@ internal class VtSession(
     fun start(cols: Int, rows: Int, cellWidth: Int, cellHeight: Int) {
         if (started || released || hungUp.get()) return
         started = true
+        if (login == ConsolePty.LOGIN_AUTO && resolvedLogin == null) {
+            resolveAutoLogin?.let { resolvedLogin = it() }
+        }
         val error = try {
             pty.start(cols, rows)
             null
@@ -323,6 +350,8 @@ internal class VtSession(
             return
         }
         tab = t
+        events.onStarted(this)
+        VtNative.setTheme(t, lightTheme)
         VtNative.setCursor(t, cursorStyle, cursorBlink)
         this.cols = cols
         this.rows = rows

@@ -68,7 +68,7 @@ static void *vdso_sym(const char *name)
     }
     char *strings = NULL;
     Elf64_Sym *syms = NULL;
-    Elf32_Word *hash = NULL;
+    Elf32_Word *hash = NULL, *gnu_hash = NULL;
     for (; dyn->d_tag; dyn++) {
         if (dyn->d_tag == DT_STRTAB)
             strings = (char *)(load + dyn->d_un.d_ptr);
@@ -76,8 +76,29 @@ static void *vdso_sym(const char *name)
             syms = (void *)(load + dyn->d_un.d_ptr);
         else if (dyn->d_tag == DT_HASH)
             hash = (void *)(load + dyn->d_un.d_ptr);
+        else if (dyn->d_tag == DT_GNU_HASH)
+            gnu_hash = (void *)(load + dyn->d_un.d_ptr);
     }
-    for (Elf32_Word i = 0; i < hash[1]; i++)
+    Elf32_Word nsyms = 0;
+    if (hash) {
+        nsyms = hash[1];
+    } else if (gnu_hash) {
+        Elf32_Word nbuckets = gnu_hash[0], symoffset = gnu_hash[1], bloom_size = gnu_hash[2];
+        Elf32_Word *buckets = gnu_hash + 4 + bloom_size * 2;
+        Elf32_Word *chains = buckets + nbuckets;
+        Elf32_Word last = 0;
+        for (Elf32_Word b = 0; b < nbuckets; b++)
+            if (buckets[b] > last)
+                last = buckets[b];
+        if (last == 0) {
+            nsyms = symoffset;
+        } else {
+            while (!(chains[last - symoffset] & 1))
+                last++;
+            nsyms = last + 1;
+        }
+    }
+    for (Elf32_Word i = 0; i < nsyms; i++)
         if (syms[i].st_shndx && !strcmp(strings + syms[i].st_name, name))
             return (void *)(load + syms[i].st_value);
     return NULL;

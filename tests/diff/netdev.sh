@@ -11,11 +11,8 @@
 #   extack messages iproute2 prints, only those that both 6.1 and 6.8 have are compared.
 # - Natively a bridge learns that a port's carrier changed only through linkwatch (up to 1 second
 #   late), so after bringing a port up wait a moment before looking.
-# - Differences between 6.1 and 6.8 not compared here: renaming an interface that is up (EBUSY on
-#   6.1, allowed from 6.2 on); the operstate after a veth is brought down while its peer is in
-#   another namespace (6.8 looks at the peer's carrier). Moving lo into the namespace it is in:
-#   EINVAL on 6.1 and 6.8, while newer kernels (CI's) do nothing, so it is moved to another
-#   namespace (EINVAL everywhere).
+# - The veth operstate after a peer in another namespace goes down varies by kernel.
+#   Moving loopback to a different namespace gives EINVAL across the comparison kernels.
 # - Native IPv4 sysctls in a new namespace copy the host's (Ubuntu has ip_forward and rp_filter
 #   on), so only the entries that are at their defaults on both sides are compared.
 exec 2>&1
@@ -28,6 +25,8 @@ norm() { sed -E "s/([0-9a-f]{2}:){5}[0-9a-f]{2}/MAC/g; s/fe80::[0-9a-f:]+/fe80::
 # Local routes of link-local addresses sort by the (random) address: move them to the end, sorted
 llsort() { norm | awk "/^local fe80::LL/ { print > \"/tmp/ll\"; next } { print }"; sort /tmp/ll 2>/dev/null; rm -f /tmp/ll; }
 echo 0 > /proc/sys/net/ipv6/conf/default/accept_dad
+# This default is distribution-configured and inherited by the new bridge.
+echo 0 > /proc/sys/net/ipv4/conf/default/promote_secondaries
 
 echo "== create"
 ip link add br0 type bridge
@@ -64,6 +63,13 @@ ip -6 addr add fd00::2/64 dev v1 nodad
 ip addr show v1 | norm
 busybox ip addr show v0 | norm
 ip -4 -o addr | cut -d" " -f2-4
+
+echo "== live rename"
+ip link set br0 name br0
+ip link set br0 name live%d
+ip -4 -o addr show dev live0 | cut -d" " -f2- | sed -E "s/ +valid_lft.*//"
+busybox ip link set live0 name v0
+ip link set live0 name br0
 
 echo "== routes"
 ip route show table all | llsort
@@ -196,6 +202,15 @@ ls /proc/sys/net/ipv4/conf | tr "\n" " "; echo
 ip route show table all dev br0 | llsort
 ip link show br0 | grep -o "link/ether [0-9a-f:]*"
 ip link del veth0; ip link show veth1
+
+ip link set dev lo up
+ip addr add 127.1.2.3/8 dev lo label lo:tag
+ip link set lo name loopback
+ip -4 -o addr show dev loopback
+grep -c "00200200 *loopback$" /proc/net/ipv6_route
+ip -o link show dev loopback | norm
+ip link set loopback name lo
+ip link set dev lo down
 '
 
 echo "== the initial namespace"

@@ -426,15 +426,21 @@ class Documents : DocumentsProvider() {
         private var homeParent: String? = null
 
         /**
-         * Samples `/etc/passwd` metadata and [changedDirs] on the service worker. Returns true
-         * when [rootsChanged] was triggered.
+         * Samples `/etc/passwd` metadata and [changedDirs] on the service worker, reusing
+         * [sampledInputs] when the caller already fetched `loginRuleInputs` on this tick.
+         * Returns true when [rootsChanged] was triggered.
          */
-        fun poll(context: Context, changedDirs: Array<String>? = null): Boolean {
+        fun poll(
+            context: Context,
+            changedDirs: Array<String>? = null,
+            sampledInputs: LongArray? = null,
+            hasSampledInputs: Boolean = false,
+        ): Boolean {
             if (!Settings.fileAccess(context) || Settings.login(context) != ConsolePty.LOGIN_AUTO || !Rootfs.isReady(context)) {
                 reset()
                 return false
             }
-            val inputs = Native.loginRuleInputs(machine) ?: return false
+            val inputs = (if (hasSampledInputs) sampledInputs else Native.loginRuleInputs(machine)) ?: return false
             if (inputs.size < PASSWD_STAMP_END) return false
             val stamp = inputs.copyOfRange(PASSWD_STAMP_START, PASSWD_STAMP_END)
             val previous = passwdStamp

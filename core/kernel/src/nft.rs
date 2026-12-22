@@ -2,16 +2,15 @@
 //! `NETLINK_NETFILTER`, and the `nft_compat` that iptables-nft uses (revision queries of xt
 //! extensions).
 //!
-//! One per network namespace ([`crate::nsproxy::NetNs::nft`]). Follows Linux's
-//! `nf_tables_api.c`; the format of answers and the error codes were checked against a 6.8
-//! kernel:
+//! Each network namespace owns a ruleset ([`crate::nsproxy::NetNs::nft`]). Object replies and
+//! error codes follow Linux 6.8's `nf_tables_api.c`. Batch framing follows Linux 6.12.
 //!
-//! - Changes all come in batches (`NFNL_MSG_BATCH_BEGIN` to `NFNL_MSG_BATCH_END`, in one
-//!   datagram): a batch is committed only if all of it succeeds, and then the generation number
-//!   (`NFT_MSG_GETGEN`, the `res_id` of every answer) goes up by one; if any message fails, the
-//!   whole batch is discarded and the failed messages are reported (with the offset of the
-//!   offending attribute when `NETLINK_EXT_ACK` is set). Needs `CAP_NET_ADMIN` in the
-//!   namespace's owner (queries too, `nfnetlink_rcv`).
+//! - Only a leading batch begin selects batch handling. The kernel acknowledges a valid begin and a
+//!   successful end when each requests `NLM_F_ACK`. Failed or incomplete batches roll back
+//!   and return accumulated ACKs and errors. A request-flagged nested begin discards the batch
+//!   and its replies. A commit advances the generation if at least one operation succeeds,
+//!   excluding unchanged table declarations. All requests, including queries, need
+//!   `CAP_NET_ADMIN` over the network namespace's owner.
 //! - Rule expressions are recorded as given and returned as given in dumps (iptables' `-C`
 //!   compares dumps); only lookups referring to anonymous sets and jumps by id are rewritten to
 //!   names (`__set0`). Table handles come from a counter in the namespace, and those of chains,
@@ -27,6 +26,7 @@
 //!   as the rule not matching. `limit`, `quota` and xt's `limit` keep their state with the rule;
 //!   a packet's length is that of its headers, as `meta len` gives it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -46,6 +46,7 @@ const NFNL_SUBSYS_CTNETLINK: u16 = 1;
 const NFNL_SUBSYS_CTNETLINK_EXP: u16 = 2;
 const NFNL_SUBSYS_NFTABLES: u16 = 10;
 const NFNL_SUBSYS_NFT_COMPAT: u16 = 11;
+const NFNL_SUBSYS_COUNT: u16 = 13;
 const NFNL_MSG_BATCH_BEGIN: u16 = 16;
 const NFNL_MSG_BATCH_END: u16 = 17;
 const NFNL_BATCH_GENID: u16 = 1;
@@ -81,11 +82,15 @@ const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
+const NLM_F_ECHO: u16 = 8;
 const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_EXCL: u16 = 0x200;
+const NLM_F_CREATE: u16 = 0x400;
 const NLM_F_APPEND: u16 = 0x800;
 const NLM_F_NONREC: u16 = 0x100;
+/// `NFNLGRP_NFTABLES` (1-based multicast group number on `NETLINK_NETFILTER`).
+pub(crate) const NFNLGRP_NFTABLES: u32 = 7;
 /// ERESTART: the generation number given at the start of the batch is out of date
 /// (`NFNL_BATCH_GENID`).
 const ERESTART: i32 = 85;
@@ -93,6 +98,9 @@ const ERESTART: i32 = 85;
 // Attributes
 const TABLE_NAME: u16 = 1;
 const TABLE_FLAGS: u16 = 2;
+const TABLE_F_DORMANT: u32 = 0x1;
+const TABLE_F_OWNER: u32 = 0x2;
+const TABLE_F_PERSIST: u32 = 0x4;
 const TABLE_USE: u16 = 3;
 const TABLE_HANDLE: u16 = 4;
 const TABLE_USERDATA: u16 = 6;
@@ -168,6 +176,7 @@ const COMPAT_TYPE: u16 = 3;
 const NFT_CHAIN_BASE: u32 = 1;
 const NFT_SET_ANONYMOUS: u32 = 1;
 const NFT_SET_INTERVAL: u32 = 4;
+const NFT_SET_TIMEOUT: u32 = 0x10;
 const NFT_SET_ELEM_INTERVAL_END: u32 = 1;
 const NFT_JUMP: i32 = -3;
 const NFT_GOTO: i32 = -4;
@@ -723,23 +732,136 @@ struct Set {
     /// Other attributes (KEY_TYPE, DATA_TYPE, DATA_LEN, POLICY, DESC, TIMEOUT, USERDATA and so
     /// on), returned as given in dumps.
     other: Vec<(u16, Vec<u8>)>,
-    /// Elements (contents of `NFTA_LIST_ELEM`).
-    elems: std::cell::RefCell<Vec<Vec<u8>>>,
+    /// Netlink elements in insertion order.
+    elems: std::cell::RefCell<Vec<SetElement>>,
     dynamic: std::cell::RefCell<HashMap<Vec<u8>, DynamicElement>>,
 }
 
 #[derive(Debug, Clone)]
-struct DynamicElement {
+struct SetElement {
+    /// Normalized element attributes, without the remaining expiration.
     wire: Vec<u8>,
-    exprs: Vec<(Vec<u8>, Vec<u8>)>,
-    rates: Rates,
     expires: Option<Instant>,
 }
 
-impl DynamicElement {
+impl SetElement {
     fn live(&self, now: Instant) -> bool {
         self.expires.is_none_or(|until| now < until)
     }
+
+    fn snapshot(&self, now: Instant) -> Cow<'_, [u8]> {
+        let Some(until) = self.expires else {
+            return Cow::Borrowed(&self.wire);
+        };
+        if elem_flags(&self.wire) & NFT_SET_ELEM_INTERVAL_END != 0 {
+            return Cow::Borrowed(&self.wire);
+        }
+        let mut wire = self.wire.clone();
+        let remaining = until.saturating_duration_since(now).as_millis() as u64;
+        attr(&mut wire, SET_ELEM_EXPIRATION, &be64(remaining));
+        Cow::Owned(wire)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DynamicElement {
+    elem: SetElement,
+    exprs: Vec<(Vec<u8>, Vec<u8>)>,
+    rates: Rates,
+}
+
+impl Set {
+    fn other(&self, kind: u16) -> Option<&[u8]> {
+        self.other
+            .iter()
+            .find(|(t, _)| *t == kind)
+            .map(|(_, d)| d.as_slice())
+    }
+
+    fn initial_index(&self, key: &[u8], flags: u32) -> Option<usize> {
+        self.elems
+            .borrow()
+            .iter()
+            .position(|e| elem_key(&e.wire).as_deref() == Some(key) && elem_flags(&e.wire) == flags)
+    }
+
+    fn sync_interval_ends(&self, elems: &mut [SetElement]) {
+        if self.flags & NFT_SET_INTERVAL == 0 || self.flags & NFT_SET_TIMEOUT == 0 {
+            return;
+        }
+        // Keep wire insertion order for dumps. At a shared key the end closes the
+        // preceding interval before the start opens the next one.
+        let mut endpoints: Vec<_> = elems
+            .iter()
+            .enumerate()
+            .filter_map(|(i, elem)| {
+                let attrs = crate::route::attrs(&elem.wire);
+                if get(&attrs, SET_ELEM_KEY_END).is_some() {
+                    return None;
+                }
+                let key = data_value(get(&attrs, SET_ELEM_KEY)?)?;
+                let is_start =
+                    get_be32(&attrs, SET_ELEM_FLAGS).unwrap_or(0) & NFT_SET_ELEM_INTERVAL_END == 0;
+                Some((key, is_start, i))
+            })
+            .collect();
+        endpoints.sort_unstable();
+        let mut start_deadline = None;
+        for (_, is_start, i) in endpoints {
+            if is_start {
+                start_deadline = elems[i].expires;
+            } else {
+                elems[i].expires = start_deadline.take();
+            }
+        }
+    }
+
+    fn element_deadline(
+        &self,
+        attrs: &[(u16, &[u8])],
+        now: Instant,
+    ) -> Result<Option<Instant>, Fail> {
+        let timeout = get(attrs, SET_ELEM_TIMEOUT);
+        let expiration = get(attrs, SET_ELEM_EXPIRATION);
+        let interval_end =
+            get_be32(attrs, SET_ELEM_FLAGS).unwrap_or(0) & NFT_SET_ELEM_INTERVAL_END != 0;
+        if self.flags & NFT_SET_TIMEOUT == 0 || interval_end {
+            return if timeout.is_some() || expiration.is_some() {
+                Err(fail(Errno::EINVAL))
+            } else {
+                Ok(None)
+            };
+        }
+        let timeout = timeout
+            .or_else(|| self.other(SET_TIMEOUT))
+            .map(timeout_ms)
+            .transpose()?
+            .unwrap_or(0);
+        if timeout == 0 {
+            return if expiration.is_some() {
+                Err(fail(Errno::EOPNOTSUPP))
+            } else {
+                Ok(None)
+            };
+        }
+        let expiration = expiration.map(timeout_ms).transpose()?.unwrap_or(0);
+        if expiration > timeout {
+            return Err(fail(Errno::ERANGE));
+        }
+        let ms = if expiration == 0 { timeout } else { expiration };
+        now.checked_add(Duration::from_millis(ms))
+            .map(Some)
+            .ok_or_else(|| fail(Errno::ERANGE))
+    }
+}
+
+/// nf_msecs_to_jiffies64 checks the range before converting milliseconds to nanoseconds.
+fn timeout_ms(data: &[u8]) -> Result<u64, Fail> {
+    let ms = u64::from_be_bytes(data.try_into().map_err(|_| fail(Errno::ERANGE))?);
+    if ms >= u64::MAX / 1_000_000 {
+        return Err(fail(Errno::ERANGE));
+    }
+    Ok(ms)
 }
 
 // ---- Requests ----
@@ -782,6 +904,144 @@ impl Req<'_> {
     fn dump(&self) -> bool {
         self.flags & NLM_F_DUMP == NLM_F_DUMP
     }
+
+    fn echo(&self) -> bool {
+        self.flags & NLM_F_ECHO != 0
+    }
+}
+
+/// One committed nftables notification (`NLM_F_ECHO` and/or `NFNLGRP_NFTABLES` multicast).
+pub(crate) struct NftNote {
+    pub msg: Vec<u8>,
+    /// True when already queued unicast onto the sending socket via `NLM_F_ECHO`: multicast
+    /// broadcast skips the sender so a subscribed sender does not receive a duplicate.
+    pub echo: bool,
+}
+
+/// Result of handling one `NETLINK_NETFILTER` datagram: items queued on the sender (replies,
+/// resumable dumps, `NLM_F_ECHO` notifications, and `NLMSG_ERROR` acks) plus committed multicast
+/// notifications for `NFNLGRP_NFTABLES` listeners in the same namespace.
+#[derive(Default)]
+pub(crate) struct HandleResult {
+    pub replies: Vec<NetlinkItem>,
+    pub notes: Vec<NftNote>,
+}
+
+impl HandleResult {
+    fn reply(msg: Vec<u8>) -> Self {
+        Self {
+            replies: vec![NetlinkItem::reply(msg)],
+            notes: Vec::new(),
+        }
+    }
+}
+
+/// One staged notification recorded while applying a batch, finalized with the committed
+/// generation only if the whole batch succeeds.
+struct NftEvent {
+    msg: u8,
+    flags: u16,
+    seq: u32,
+    family: u8,
+    attrs: Vec<u8>,
+    echo: bool,
+}
+
+/// Staged notifications for one batch.
+#[derive(Default)]
+struct Events(Vec<NftEvent>);
+
+impl Events {
+    fn push(&mut self, r: &Req<'_>, msg: u8, flags: u16, attrs: Vec<u8>) {
+        self.push_family(r, r.family, msg, flags, attrs);
+    }
+
+    fn push_family(&mut self, r: &Req<'_>, family: u8, msg: u8, flags: u16, attrs: Vec<u8>) {
+        self.0.push(NftEvent {
+            msg,
+            flags,
+            seq: r.seq,
+            family,
+            attrs,
+            echo: r.echo(),
+        });
+    }
+
+    fn push_del_rules(&mut self, r: &Req<'_>, family: u8, table: &Table, chain: &Chain) {
+        for i in 0..chain.rules.len() {
+            self.push_family(r, family, DELRULE, 0, table.rule_attrs(chain, i, false));
+        }
+    }
+
+    fn push_del_sets(&mut self, r: &Req<'_>, attrs: Vec<Vec<u8>>) {
+        for a in attrs {
+            self.push(r, DELSET, 0, a);
+        }
+    }
+
+    fn push_elem(
+        &mut self,
+        r: &Req<'_>,
+        msg: u8,
+        flags: u16,
+        table: &[u8],
+        set: &[u8],
+        wire: &[u8],
+    ) {
+        self.push(r, msg, flags, encode_elems_attrs(table, set, [wire]));
+    }
+
+    /// Finalizes staged events for a committed batch: appends trailing `NFT_MSG_NEWGEN`, encodes
+    /// every event with `res_id = generation & 0xffff`, and orders `NLM_F_ECHO` replies before
+    /// `acks`.
+    fn finish(
+        mut self,
+        generation: u32,
+        begin: &Req<'_>,
+        peer: &Peer<'_>,
+        acks: Vec<NetlinkItem>,
+    ) -> HandleResult {
+        if !self.0.is_empty() {
+            let any_echo = begin.echo() || self.0.iter().any(|e| e.echo);
+            let gen_seq = self
+                .0
+                .iter()
+                .find(|e| e.seq != 0)
+                .map_or(begin.seq, |e| e.seq);
+            let mut p = Vec::new();
+            attr(&mut p, GEN_ID, &be32(generation));
+            attr(&mut p, GEN_PROC_PID, &be32(peer.proc_pid));
+            attr(&mut p, GEN_PROC_NAME, &cstr(peer.comm));
+            self.0.push(NftEvent {
+                msg: NEWGEN,
+                flags: 0,
+                seq: gen_seq,
+                family: 0,
+                attrs: p,
+                echo: any_echo,
+            });
+        }
+        let res_id = (generation & 0xffff) as u16;
+        let mut replies = Vec::new();
+        let mut notes = Vec::new();
+        for ev in self.0 {
+            let msg = nfmsg(
+                nft_type(ev.msg),
+                ev.flags,
+                ev.seq,
+                peer.pid,
+                ev.family,
+                res_id,
+                &ev.attrs,
+            );
+            if ev.echo {
+                replies.push(NetlinkItem::reply(msg.clone()));
+            }
+            notes.push(NftNote { msg, echo: ev.echo });
+        }
+        replies.extend(acks);
+        HandleResult { replies, notes }
+    }
 }
 
 /// Where answers go: the socket's `nl_pid`, `NETLINK_EXT_ACK` and `NETLINK_CAP_ACK`, and the
@@ -794,43 +1054,37 @@ pub(crate) struct Peer<'a> {
     pub comm: &'a [u8],
 }
 
-/// Handles one datagram the guest sent on `NETLINK_NETFILTER`, returning single datagrams or
-/// resumable multipart dumps.
+/// Handles one datagram the guest sent on `NETLINK_NETFILTER`, returning only the sender's items.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn handle(ns: &NetNs, cred: &Cred, data: &[u8], peer: &Peer<'_>) -> Vec<NetlinkItem> {
+    handle_with_notes(ns, cred, data, peer).replies
+}
+
+/// The first header selects standalone or batch dispatch for the entire netfilter datagram.
+/// Returns sender replies and committed `NFNLGRP_NFTABLES` notifications. Messages after the
+/// batch end are ignored.
+pub(crate) fn handle_with_notes(
+    ns: &NetNs,
+    cred: &Cred,
+    data: &[u8],
+    peer: &Peer<'_>,
+) -> HandleResult {
     let msgs = split(data);
     let Some(first) = msgs.first() else {
-        return Vec::new();
+        return HandleResult::default();
     };
     // Needs CAP_NET_ADMIN in the namespace's owner (nfnetlink_rcv: only the first message is
     // acknowledged, the rest are dropped)
     if !cred.ns_capable(&ns.owner, cap::NET_ADMIN) {
-        return vec![NetlinkItem::reply(ack(
-            first,
-            Err(fail(Errno::EPERM)),
-            peer,
-        ))];
+        return HandleResult::reply(ack(first, Err(fail(Errno::EPERM)), peer));
     }
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < msgs.len() {
-        let m = msgs[i];
-        let ty = u16::from_le_bytes([m[4], m[5]]);
-        if ty == NFNL_MSG_BATCH_BEGIN {
-            let end = msgs[i + 1..]
-                .iter()
-                .position(|x| u16::from_le_bytes([x[4], x[5]]) == NFNL_MSG_BATCH_END);
-            let Some(end) = end.map(|e| i + 1 + e) else {
-                // A batch without an end is discarded, and nothing is answered
-                return out;
-            };
-            out.extend(batch(ns, m, &msgs[i + 1..end], peer));
-            i = end + 1;
-            continue;
-        }
-        out.extend(single(ns, m, peer));
-        i += 1;
+    if u16::from_le_bytes([first[4], first[5]]) == NFNL_MSG_BATCH_BEGIN {
+        return batch(ns, first, &msgs[1..], peer);
     }
-    out
+    HandleResult {
+        replies: msgs.into_iter().flat_map(|m| single(ns, m, peer)).collect(),
+        notes: Vec::new(),
+    }
 }
 
 /// The messages in one datagram.
@@ -848,84 +1102,107 @@ fn split(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// One batch: applied message by message on a copy of the ruleset, which replaces the ruleset
-/// only if all succeed.
-fn batch(ns: &NetNs, begin: &[u8], msgs: &[&[u8]], peer: &Peer<'_>) -> Vec<NetlinkItem> {
-    let b = parse(begin);
-    let res = begin
-        .get(18..20)
-        .map_or(0, |r| u16::from_be_bytes([r[0], r[1]]));
-    if res != NFNL_SUBSYS_NFTABLES {
-        return vec![NetlinkItem::reply(ack(
-            begin,
-            Err(fail(Errno::EOPNOTSUPP)),
-            peer,
-        ))];
+/// Stages operations on a ruleset copy. A valid begin and a successful end each honor
+/// `NLM_F_ACK`. A failed or missing end leaves the ruleset intact and returns the accumulated
+/// ACKs and errors. A request-flagged nested begin discards those replies too. On commit,
+/// requested object echoes and the trailing `NFT_MSG_NEWGEN` echo precede all batch ACKs.
+fn batch(ns: &NetNs, begin: &[u8], msgs: &[&[u8]], peer: &Peer<'_>) -> HandleResult {
+    if begin.len() < 20 {
+        return HandleResult::reply(ack(begin, Err(fail(Errno::EINVAL)), peer));
     }
-    let mut st = ns.nft.borrow().clone();
+    let res = u16::from_be_bytes([begin[18], begin[19]]);
+    if res >= NFNL_SUBSYS_COUNT {
+        return HandleResult::reply(ack(begin, Err(fail(Errno::EINVAL)), peer));
+    }
+    if res != NFNL_SUBSYS_NFTABLES {
+        return HandleResult::reply(ack(begin, Err(fail(Errno::EOPNOTSUPP)), peer));
+    }
+    let b = parse(begin);
     if let Some(genid) = get_be32(&b.attrs, NFNL_BATCH_GENID)
         && genid != 0
-        && genid != st.generation
+        && genid != ns.nft.borrow().generation
     {
-        return vec![NetlinkItem::reply(ack(
+        return HandleResult::reply(ack(
             begin,
             Err(Fail {
                 errno: ERESTART,
                 at: None,
             }),
             peer,
-        ))];
+        ));
     }
-    let mut replies = Vec::new();
+    let mut st = ns.nft.borrow().clone();
+    let mut acks = Vec::new();
+    if b.flags & NLM_F_ACK != 0 {
+        acks.push(NetlinkItem::reply(ack(begin, Ok(()), peer)));
+    }
+    let mut events = Events::default();
     let mut failed = false;
     let mut changed = false;
-    for m in msgs {
+    let mut complete = false;
+    for &m in msgs {
         let r = parse(m);
         let ty = u16::from_le_bytes([m[4], m[5]]);
-        let res = if ty >> 8 != NFNL_SUBSYS_NFTABLES {
+        let event_count = events.0.len();
+        let res = if r.flags & NLM_F_REQUEST == 0 {
+            Err(fail(Errno::EINVAL))
+        } else if ty == NFNL_MSG_BATCH_BEGIN {
+            return HandleResult::default();
+        } else if ty == NFNL_MSG_BATCH_END {
+            complete = true;
+            if !failed && r.flags & NLM_F_ACK != 0 {
+                acks.push(NetlinkItem::reply(ack(m, Ok(()), peer)));
+            }
+            break;
+        } else if ty >> 8 != NFNL_SUBSYS_NFTABLES {
             Err(fail(Errno::EINVAL))
         } else {
-            st.apply(&r)
+            st.apply(&r, &mut events)
         };
         match res {
             Ok(()) => {
-                changed = true;
+                changed |= r.msg != NEWTABLE || events.0.len() != event_count;
                 if r.flags & NLM_F_ACK != 0 {
-                    replies.push(NetlinkItem::reply(ack(m, Ok(()), peer)));
+                    acks.push(NetlinkItem::reply(ack(m, Ok(()), peer)));
                 }
             }
             Err(f) => {
                 failed = true;
-                replies.push(NetlinkItem::reply(ack(m, Err(f), peer)));
+                acks.push(NetlinkItem::reply(ack(m, Err(f), peer)));
             }
         }
     }
-    if !failed {
-        if changed {
-            st.generation = st.generation.wrapping_add(1).max(1);
-        }
-        // Ids (NFTA_CHAIN_ID, NFTA_SET_ID) are valid only within one batch
-        for t in &mut st.tables {
-            t.chains.iter_mut().for_each(|c| c.id = None);
-            t.sets.iter_mut().for_each(|s| s.id = None);
-        }
-        let mut names = std::collections::HashSet::new();
-        for table in &st.tables {
-            for m in table
-                .chains
-                .iter()
-                .flat_map(|c| &c.rules)
-                .flat_map(|r| &r.recent)
-                .map(|(_, m)| m)
-            {
-                names.insert(m.name.as_slice());
-            }
-        }
-        st.recent.retain(|name, _| names.contains(name.as_slice()));
-        st.hashlimits.retain(|_, table| table.strong_count() != 0);
-        *ns.nft.borrow_mut() = st;
+    if failed || !complete {
+        return HandleResult {
+            replies: acks,
+            notes: Vec::new(),
+        };
     }
-    replies
+    if changed {
+        st.generation = st.generation.wrapping_add(1).max(1);
+    }
+    let generation = st.generation;
+    // Ids (NFTA_CHAIN_ID, NFTA_SET_ID) are valid only within one batch
+    for t in &mut st.tables {
+        t.chains.iter_mut().for_each(|c| c.id = None);
+        t.sets.iter_mut().for_each(|s| s.id = None);
+    }
+    let mut names = std::collections::HashSet::new();
+    for table in &st.tables {
+        for m in table
+            .chains
+            .iter()
+            .flat_map(|c| &c.rules)
+            .flat_map(|r| &r.recent)
+            .map(|(_, m)| m)
+        {
+            names.insert(m.name.as_slice());
+        }
+    }
+    st.recent.retain(|name, _| names.contains(name.as_slice()));
+    st.hashlimits.retain(|_, table| table.strong_count() != 0);
+    *ns.nft.borrow_mut() = st;
+    events.finish(generation, &b, peer, acks)
 }
 
 /// One message outside a batch: queries, `NFT_MSG_GETGEN`, xt extension revisions, conntrack.
@@ -1002,9 +1279,9 @@ fn ack(req: &[u8], r: Result<(), Fail>, peer: &Peer<'_>) -> Vec<u8> {
 
 // ---- Changes ----
 
-/// Known expressions (those `nft_expr_type_get` finds, the ones commonly built into 6.1): others
+/// Known expressions (those `nft_expr_type_get` finds, the ones commonly built into 6.12): others
 /// are ENOENT.
-const EXPRS: [&str; 39] = [
+const EXPRS: [&str; 40] = [
     "bitwise",
     "byteorder",
     "cmp",
@@ -1019,6 +1296,7 @@ const EXPRS: [&str; 39] = [
     "fwd",
     "hash",
     "immediate",
+    "inner",
     "last",
     "limit",
     "log",
@@ -1047,15 +1325,15 @@ const EXPRS: [&str; 39] = [
 ];
 
 impl Nft {
-    /// One change in a batch (`nf_tables_newtable` and so on).
-    fn apply(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    /// One change in a batch (`nf_tables_newtable` and so on), staging notifications in `events`.
+    fn apply(&mut self, r: &Req<'_>, events: &mut Events) -> Result<(), Fail> {
         // nf_tables_deltable: family NFPROTO_UNSPEC, or neither a name nor a handle, flushes
         // instead (`nft flush ruleset`, the first line of most nftables.conf files), for any family
         if matches!(r.msg, DELTABLE | DESTROYTABLE)
             && (r.family == 0
                 || get(&r.attrs, TABLE_NAME).is_none() && get(&r.attrs, TABLE_HANDLE).is_none())
         {
-            self.flush(r);
+            self.flush(r, events);
             return Ok(());
         }
         if !valid_family(r.family) {
@@ -1068,13 +1346,22 @@ impl Nft {
                 attrs: r.attrs.clone(),
                 ..*r
             };
-            return match self.apply(&del) {
-                Err(f) if f.errno == Errno::ENOENT.0 => Ok(()),
+            let before = events.0.len();
+            let result = if r.msg == DESTROYSETELEM {
+                self.set_elems(&del, events, true)
+            } else {
+                self.apply(&del, events)
+            };
+            return match result {
+                Err(f) if f.errno == Errno::ENOENT.0 => {
+                    events.0.truncate(before);
+                    Ok(())
+                }
                 x => x,
             };
         }
         match r.msg {
-            NEWTABLE => self.new_table(r),
+            NEWTABLE => self.new_table(r, events),
             DELTABLE => {
                 let t = self.table_of(r, TABLE_NAME, Some(TABLE_HANDLE))?;
                 // NLM_F_NONREC: refuse to delete a table that still has chains or sets (EBUSY).
@@ -1083,16 +1370,16 @@ impl Nft {
                 {
                     return Err(fail(Errno::EBUSY));
                 }
-                self.tables.remove(t);
+                self.remove_table(t, r, events);
                 Ok(())
             }
-            NEWCHAIN => self.new_chain(r),
-            DELCHAIN => self.del_chain(r),
-            NEWRULE => self.new_rule(r),
-            DELRULE => self.del_rule(r),
-            NEWSET => self.new_set(r),
-            DELSET => self.del_set(r),
-            NEWSETELEM | DELSETELEM => self.set_elems(r),
+            NEWCHAIN => self.new_chain(r, events),
+            DELCHAIN => self.del_chain(r, events),
+            NEWRULE => self.new_rule(r, events),
+            DELRULE => self.del_rule(r, events),
+            NEWSET => self.new_set(r, events),
+            DELSET => self.del_set(r, events),
+            NEWSETELEM | DELSETELEM => self.set_elems(r, events, false),
             NEWOBJ | NEWFLOWTABLE => Err(fail(Errno::EOPNOTSUPP)),
             // Queries are not in batches (nfnetlink_rcv_batch: callbacks that are not
             // NFNL_CB_BATCH)
@@ -1100,24 +1387,54 @@ impl Nft {
         }
     }
 
+    /// Removes table `idx` and stages cascading `DELRULE`, `DELSET`, `DELCHAIN`, and `DELTABLE`
+    /// notifications in Linux's commit order.
+    fn remove_table(&mut self, idx: usize, r: &Req<'_>, events: &mut Events) {
+        let mut table = self.tables.remove(idx);
+        let family = table.family;
+        for c in &table.chains {
+            events.push_del_rules(r, family, &table, c);
+        }
+        for s in &table.sets {
+            events.push_family(r, family, DELSET, 0, table.set_attrs(s));
+        }
+        for c in &mut table.chains {
+            c.rules.clear();
+        }
+        table.sets.clear();
+        for c in &table.chains {
+            events.push_family(r, family, DELCHAIN, 0, table.chain_attrs(c));
+        }
+        table.chains.clear();
+        events.push_family(r, family, DELTABLE, 0, table.table_attrs());
+    }
+
     /// `nft_flush`: deletes every table of the request's family (of all families for
     /// NFPROTO_UNSPEC), only those with its name when it has one; a handle is ignored. Matching
     /// nothing is not an error.
-    fn flush(&mut self, r: &Req<'_>) {
+    fn flush(&mut self, r: &Req<'_>, events: &mut Events) {
         let name = get_str(&r.attrs, TABLE_NAME);
-        self.tables.retain(|t| {
-            !((r.family == 0 || t.family == r.family) && name.is_none_or(|n| t.name == n))
-        });
+        let mut i = 0;
+        while i < self.tables.len() {
+            let matches = (r.family == 0 || self.tables[i].family == r.family)
+                && name.is_none_or(|n| self.tables[i].name == n);
+            if matches {
+                self.remove_table(i, r, events);
+            } else {
+                i += 1;
+            }
+        }
     }
 
-    fn new_table(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    fn new_table(&mut self, r: &Req<'_>, events: &mut Events) -> Result<(), Fail> {
         let attr = get(&r.attrs, TABLE_NAME);
         let name = get_str(&r.attrs, TABLE_NAME).ok_or_else(|| fail(Errno::EINVAL))?;
         valid_name(name)?;
-        let flags = get_be32(&r.attrs, TABLE_FLAGS).unwrap_or(0);
-        // Only NFT_TABLE_F_DORMANT: NFT_TABLE_F_OWNER (the table goes away when the socket
-        // closes) is not implemented
-        if flags & !1 != 0 {
+        let flags_attr = get_be32(&r.attrs, TABLE_FLAGS);
+        let flags = flags_attr.unwrap_or(0);
+        // OWNER needs table teardown on netlink socket close.
+        let known = TABLE_F_DORMANT | TABLE_F_OWNER | TABLE_F_PERSIST;
+        if flags & (!known | TABLE_F_OWNER) != 0 {
             return Err(fail(Errno::EOPNOTSUPP));
         }
         if let Some(t) = self.table(r.family, name) {
@@ -1127,7 +1444,16 @@ impl Nft {
             if r.flags & NLM_F_REPLACE != 0 {
                 return Err(fail(Errno::EOPNOTSUPP));
             }
-            self.tables[t].flags = flags;
+            let prev = self.tables[t].flags;
+            if let Some(flags) = flags_attr
+                && flags != prev
+            {
+                if (flags ^ prev) & TABLE_F_PERSIST != 0 {
+                    return Err(fail(Errno::EOPNOTSUPP));
+                }
+                self.tables[t].flags = flags;
+                events.push(r, NEWTABLE, 0, self.tables[t].table_attrs());
+            }
             return Ok(());
         }
         self.table_handle += 1;
@@ -1141,10 +1467,16 @@ impl Nft {
             chains: Vec::new(),
             sets: Vec::new(),
         });
+        events.push(
+            r,
+            NEWTABLE,
+            r.flags & (NLM_F_CREATE | NLM_F_EXCL),
+            self.tables.last().unwrap().table_attrs(),
+        );
         Ok(())
     }
 
-    fn new_chain(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    fn new_chain(&mut self, r: &Req<'_>, events: &mut Events) -> Result<(), Fail> {
         let t = self.table_of(r, CHAIN_TABLE, None)?;
         let table = &mut self.tables[t];
         let name = get_str(&r.attrs, CHAIN_NAME);
@@ -1202,15 +1534,22 @@ impl Nft {
                 }
                 _ => None,
             };
+            let mut updated = false;
             if let (Some(b), Some(p)) = (&mut table.chains[ci].base, policy) {
                 b.policy = p;
+                updated = true;
             }
             if let Some(u) = get(&r.attrs, CHAIN_USERDATA) {
                 table.chains[ci].userdata = Some(u.to_vec());
+                updated = true;
             }
             if let Some(new_name) = rename_to {
                 let old_name = std::mem::replace(&mut table.chains[ci].name, new_name.clone());
                 table.rename_chain_refs(&old_name, &new_name);
+                updated = true;
+            }
+            if updated {
+                events.push(r, NEWCHAIN, 0, table.chain_attrs(&table.chains[ci]));
             }
             return Ok(());
         }
@@ -1258,10 +1597,16 @@ impl Nft {
             rules: Vec::new(),
             id: get_be32(&r.attrs, CHAIN_ID),
         });
+        events.push(
+            r,
+            NEWCHAIN,
+            r.flags & (NLM_F_CREATE | NLM_F_EXCL),
+            table.chain_attrs(table.chains.last().unwrap()),
+        );
         Ok(())
     }
 
-    fn del_chain(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    fn del_chain(&mut self, r: &Req<'_>, events: &mut Events) -> Result<(), Fail> {
         let t = self.table_of(r, CHAIN_TABLE, None)?;
         let table = &mut self.tables[t];
         let (c, attr) = match (
@@ -1289,12 +1634,15 @@ impl Nft {
         if refs > 0 {
             return Err(bad(Errno::EBUSY, attr));
         }
-        table.chains.remove(c);
-        table.drop_unused_anonymous();
+        events.push_del_rules(r, r.family, table, &table.chains[c]);
+        let mut removed = table.chains.remove(c);
+        removed.rules.clear();
+        events.push_del_sets(r, table.drop_unused_anonymous());
+        events.push(r, DELCHAIN, 0, table.chain_attrs(&removed));
         Ok(())
     }
 
-    fn new_rule(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    fn new_rule(&mut self, r: &Req<'_>, events: &mut Events) -> Result<(), Fail> {
         let t = self.table_of(r, RULE_TABLE, None)?;
         let table = &mut self.tables[t];
         let c = match (
@@ -1331,7 +1679,8 @@ impl Nft {
             }
             None => None,
         };
-        let position = match get_be64(&r.attrs, RULE_POSITION) {
+        let pos_handle = get_be64(&r.attrs, RULE_POSITION);
+        let position = match pos_handle {
             Some(p) => Some(
                 table.chains[c]
                     .rules
@@ -1363,21 +1712,36 @@ impl Nft {
             userdata,
             rates: Rc::new(RefCell::new(HashMap::new())),
         };
+        if let Some(at) = replace {
+            let old_attrs = table.rule_attrs(&table.chains[c], at, false);
+            table.chains[c].rules[at] = rule;
+            let new_attrs = table.rule_attrs_pos(&table.chains[c], at, pos_handle);
+            // Linux's nf_tables_commit always sets NLM_F_APPEND on replace notifications so
+            // nft -e prints `add rule` rather than `insert rule`.
+            events.push(r, DELRULE, NLM_F_APPEND, old_attrs);
+            events.push(r, NEWRULE, NLM_F_APPEND, new_attrs);
+            events.push_del_sets(r, table.drop_unused_anonymous());
+            return Ok(());
+        }
         let rules = &mut table.chains[c].rules;
-        match (replace, position) {
-            (Some(at), _) => rules[at] = rule,
-            (None, Some(p)) if r.flags & NLM_F_APPEND != 0 => rules.insert(p + 1, rule),
-            (None, Some(p)) => rules.insert(p, rule),
-            (None, None) if r.flags & NLM_F_APPEND != 0 => rules.push(rule),
-            (None, None) => rules.insert(0, rule),
-        }
-        if replace.is_some() {
-            table.drop_unused_anonymous();
-        }
+        let at = match position {
+            Some(p) if r.flags & NLM_F_APPEND != 0 => p + 1,
+            Some(p) => p,
+            None if r.flags & NLM_F_APPEND != 0 => rules.len(),
+            None => 0,
+        };
+        rules.insert(at, rule);
+        let new_attrs = table.rule_attrs_pos(&table.chains[c], at, pos_handle);
+        events.push(
+            r,
+            NEWRULE,
+            r.flags & (NLM_F_CREATE | NLM_F_EXCL | NLM_F_APPEND),
+            new_attrs,
+        );
         Ok(())
     }
 
-    fn del_rule(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    fn del_rule(&mut self, r: &Req<'_>, events: &mut Events) -> Result<(), Fail> {
         let t = self.table_of(r, RULE_TABLE, None)?;
         let table = &mut self.tables[t];
         let chain = get_str(&r.attrs, RULE_CHAIN);
@@ -1387,27 +1751,32 @@ impl Nft {
             return Err(bad(Errno::ENOENT, get(&r.attrs, RULE_CHAIN)));
         }
         let handle = get_be64(&r.attrs, RULE_HANDLE);
-        for c in &mut table.chains {
-            if chain.is_some_and(|n| c.name != n) {
+        for ci in 0..table.chains.len() {
+            if chain.is_some_and(|n| table.chains[ci].name != n) {
                 continue;
             }
             match handle {
                 Some(h) => {
-                    let at = c
+                    let at = table.chains[ci]
                         .rules
                         .iter()
                         .position(|x| x.handle == h)
                         .ok_or_else(|| bad(Errno::ENOENT, get(&r.attrs, RULE_HANDLE)))?;
-                    c.rules.remove(at);
+                    let attrs = table.rule_attrs(&table.chains[ci], at, false);
+                    table.chains[ci].rules.remove(at);
+                    events.push(r, DELRULE, 0, attrs);
                 }
-                None => c.rules.clear(),
+                None => {
+                    events.push_del_rules(r, r.family, table, &table.chains[ci]);
+                    table.chains[ci].rules.clear();
+                }
             }
         }
-        table.drop_unused_anonymous();
+        events.push_del_sets(r, table.drop_unused_anonymous());
         Ok(())
     }
 
-    fn new_set(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    fn new_set(&mut self, r: &Req<'_>, events: &mut Events) -> Result<(), Fail> {
         let t = self.table_of(r, SET_TABLE, None)?;
         let table = &mut self.tables[t];
         let attr = get(&r.attrs, SET_NAME);
@@ -1416,6 +1785,16 @@ impl Nft {
         let key_len = get_be32(&r.attrs, SET_KEY_LEN).unwrap_or(0);
         if key_len == 0 || key_len > 64 {
             return Err(fail(Errno::EINVAL));
+        }
+        let flags = get_be32(&r.attrs, SET_FLAGS).unwrap_or(0);
+        if let Some(raw) = get(&r.attrs, SET_TIMEOUT) {
+            if flags & NFT_SET_TIMEOUT == 0 {
+                return Err(bad(Errno::EINVAL, Some(raw)));
+            }
+            if flags & NFT_SET_ANONYMOUS != 0 {
+                return Err(bad(Errno::EOPNOTSUPP, Some(raw)));
+            }
+            timeout_ms(raw).map_err(|f| bad(Errno(f.errno), Some(raw)))?;
         }
         // A name with %d: take the lowest unused number (anonymous sets are __set%d,
         // nf_tables_set_alloc_name)
@@ -1449,7 +1828,7 @@ impl Nft {
         table.sets.push(Set {
             name,
             handle: table.hgen,
-            flags: get_be32(&r.attrs, SET_FLAGS).unwrap_or(0),
+            flags,
             key_len,
             id: get_be32(&r.attrs, SET_ID),
             other: r
@@ -1461,10 +1840,16 @@ impl Nft {
             dynamic: Default::default(),
             elems: Default::default(),
         });
+        events.push(
+            r,
+            NEWSET,
+            r.flags & (NLM_F_CREATE | NLM_F_EXCL),
+            table.set_attrs(table.sets.last().unwrap()),
+        );
         Ok(())
     }
 
-    fn del_set(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    fn del_set(&mut self, r: &Req<'_>, events: &mut Events) -> Result<(), Fail> {
         let t = self.table_of(r, SET_TABLE, None)?;
         let table = &mut self.tables[t];
         let (s, attr) = match (get_be64(&r.attrs, SET_HANDLE), get_str(&r.attrs, SET_NAME)) {
@@ -1482,11 +1867,18 @@ impl Nft {
         if table.uses_set(&table.sets[s].name) {
             return Err(bad(Errno::EBUSY, attr));
         }
+        let attrs = table.set_attrs(&table.sets[s]);
         table.sets.remove(s);
+        events.push(r, DELSET, 0, attrs);
         Ok(())
     }
 
-    fn set_elems(&mut self, r: &Req<'_>) -> Result<(), Fail> {
+    fn set_elems(
+        &mut self,
+        r: &Req<'_>,
+        events: &mut Events,
+        ignore_enoent: bool,
+    ) -> Result<(), Fail> {
         let t = self.table_of(r, SET_ELEM_LIST_TABLE, None)?;
         let table = &mut self.tables[t];
         let s = match (
@@ -1501,42 +1893,89 @@ impl Nft {
         }
         .ok_or_else(|| bad(Errno::ENOENT, get(&r.attrs, SET_ELEM_LIST_SET)))?;
         let list = get(&r.attrs, SET_ELEM_LIST_ELEMENTS).map(crate::route::attrs);
+        let now = Instant::now();
+        let set = &mut table.sets[s];
         if r.msg == DELSETELEM && list.is_none() {
-            table.sets[s].dynamic.get_mut().clear();
-            table.sets[s].elems.get_mut().clear();
+            let drained = set
+                .elems
+                .get_mut()
+                .drain(..)
+                .chain(set.dynamic.get_mut().drain().map(|(_, entry)| entry.elem));
+            for elem in drained.filter(|e| e.live(now)) {
+                events.push_elem(
+                    r,
+                    DELSETELEM,
+                    0,
+                    &table.name,
+                    &set.name,
+                    &elem.snapshot(now),
+                );
+            }
             return Ok(());
         }
+        set.elems.get_mut().retain(|e| e.live(now));
+        let initial_len = set.elems.get_mut().len();
         for (_, e) in list.unwrap_or_default() {
             let key = elem_key(e).ok_or_else(|| bad(Errno::EINVAL, Some(e)))?;
-            let dynamic = table.sets[s].dynamic.get_mut();
-            if dynamic.get(&key).is_some_and(|e| e.live(Instant::now())) {
-                if r.msg == DELSETELEM {
-                    dynamic.remove(&key);
-                } else if r.flags & NLM_F_EXCL != 0 {
+            let flags = elem_flags(e);
+            let set = &mut table.sets[s];
+            let dynamic = set.dynamic.get_mut();
+            if dynamic.get(&key).is_some_and(|entry| !entry.elem.live(now)) {
+                dynamic.remove(&key);
+            }
+            if r.msg == DELSETELEM {
+                let removed = dynamic.remove(&key).map(|entry| entry.elem).or_else(|| {
+                    let at = set.initial_index(&key, flags)?;
+                    Some(set.elems.get_mut().remove(at))
+                });
+                if let Some(elem) = removed {
+                    events.push_elem(
+                        r,
+                        DELSETELEM,
+                        0,
+                        &table.name,
+                        &set.name,
+                        &elem.snapshot(now),
+                    );
+                } else if !ignore_enoent {
+                    return Err(bad(Errno::ENOENT, Some(e)));
+                }
+                continue;
+            }
+
+            let expires = set
+                .element_deadline(&crate::route::attrs(e), now)
+                .map_err(|f| bad(Errno(f.errno), Some(e)))?;
+            if set.dynamic.get_mut().contains_key(&key) || set.initial_index(&key, flags).is_some()
+            {
+                if r.flags & NLM_F_EXCL != 0 {
                     return Err(bad(Errno::EEXIST, Some(e)));
                 }
                 continue;
             }
-            let at =
-                table.sets[s].elems.borrow().iter().position(|x| {
-                    elem_key(x).as_ref() == Some(&key) && elem_flags(x) == elem_flags(e)
-                });
-            match (r.msg, at) {
-                (NEWSETELEM, Some(_)) if r.flags & NLM_F_EXCL != 0 => {
-                    return Err(bad(Errno::EEXIST, Some(e)));
-                }
-                (NEWSETELEM, Some(_)) => {}
-                (NEWSETELEM, None) => {
-                    let elem = table
-                        .check_verdict(&unflag(e), SET_ELEM_DATA, None)
-                        .map_err(|f| bad(Errno(f.errno), Some(e)))?;
-                    table.sets[s].elems.get_mut().push(elem);
-                }
-                (_, Some(i)) => {
-                    table.sets[s].elems.get_mut().remove(i);
-                }
-                (_, None) => return Err(bad(Errno::ENOENT, Some(e))),
-            }
+            let wire = table
+                .check_verdict(
+                    &unflag_except(e, Some(SET_ELEM_EXPIRATION)),
+                    SET_ELEM_DATA,
+                    None,
+                )
+                .map_err(|f| bad(Errno(f.errno), Some(e)))?;
+            let elem = SetElement { wire, expires };
+            let set = &mut table.sets[s];
+            events.push_elem(
+                r,
+                NEWSETELEM,
+                r.flags & (NLM_F_CREATE | NLM_F_EXCL),
+                &table.name,
+                &set.name,
+                &elem.snapshot(now),
+            );
+            set.elems.get_mut().push(elem);
+        }
+        let set = &table.sets[s];
+        let mut elems = set.elems.borrow_mut();
+        if elems.len() != initial_len {
+            set.sync_interval_ends(&mut elems);
         }
         Ok(())
     }
@@ -1608,6 +2047,7 @@ impl Table {
                     .count()
             })
             .sum();
+        let now = Instant::now();
         let maps: usize = self
             .sets
             .iter()
@@ -1615,7 +2055,7 @@ impl Table {
                 s.elems
                     .borrow()
                     .iter()
-                    .filter(|e| verdict_chain(e, SET_ELEM_DATA) == Some(name))
+                    .filter(|e| e.live(now) && verdict_chain(&e.wire, SET_ELEM_DATA) == Some(name))
                     .count()
             })
             .sum();
@@ -1651,25 +2091,29 @@ impl Table {
                 }
             }
         }
+        let now = Instant::now();
         for s in &mut self.sets {
             for e in s.elems.get_mut() {
-                if verdict_chain(e, SET_ELEM_DATA) == Some(old) {
-                    *e = rewrite_verdict_chain(e, SET_ELEM_DATA, new);
+                if e.live(now) && verdict_chain(&e.wire, SET_ELEM_DATA) == Some(old) {
+                    e.wire = rewrite_verdict_chain(&e.wire, SET_ELEM_DATA, new);
                 }
             }
         }
     }
 
     /// Removes the anonymous sets no rule uses any more (they go away with the rules when those
-    /// are deleted).
-    fn drop_unused_anonymous(&mut self) {
-        let unused: Vec<Vec<u8>> = self
-            .sets
-            .iter()
-            .filter(|s| s.flags & NFT_SET_ANONYMOUS != 0 && !self.uses_set(&s.name))
-            .map(|s| s.name.clone())
-            .collect();
-        self.sets.retain(|s| !unused.contains(&s.name));
+    /// are deleted) and returns each removed set's encoded attributes for `DELSET` notifications.
+    fn drop_unused_anonymous(&mut self) -> Vec<Vec<u8>> {
+        let mut dropped = Vec::new();
+        for (i, s) in self.sets.iter().enumerate() {
+            if s.flags & NFT_SET_ANONYMOUS != 0 && !self.uses_set(&s.name) {
+                dropped.push((i, self.set_attrs(s)));
+            }
+        }
+        for &(i, _) in dropped.iter().rev() {
+            self.sets.remove(i);
+        }
+        dropped.into_iter().map(|(_, attrs)| attrs).collect()
     }
 
     /// Whether some rule uses set `name` (lookup, dynset).
@@ -2061,20 +2505,14 @@ impl Nft {
                 // multipart messages sized to the caller's receive buffer (capped at DUMP_CHUNK),
                 // followed by a final empty NFT_MSG_NEWSETELEM and NLMSG_DONE.
                 let now = Instant::now();
-                let mut elements = s.elems.borrow().clone();
-                for entry in s.dynamic.borrow().values() {
-                    if entry.live(now) {
-                        let mut wire = entry.wire.clone();
-                        if let Some(expires) = entry.expires {
-                            attr(
-                                &mut wire,
-                                SET_ELEM_EXPIRATION,
-                                &be64(expires.duration_since(now).as_millis() as u64),
-                            );
-                        }
-                        elements.push(wire);
-                    }
-                }
+                let elements = s
+                    .elems
+                    .borrow()
+                    .iter()
+                    .chain(s.dynamic.borrow().values().map(|entry| &entry.elem))
+                    .filter(|elem| elem.live(now))
+                    .map(|elem| elem.snapshot(now).into_owned())
+                    .collect();
                 Ok(vec![NetlinkItem::Dump(NetlinkDump::SetElems(
                     SetElemDump::new(
                         r.seq,
@@ -2144,13 +2582,18 @@ impl Table {
     /// A rule; `prev` means including the previous rule's handle, as dumps do
     /// (`NFTA_RULE_POSITION`).
     fn rule_attrs(&self, c: &Chain, i: usize, prev: bool) -> Vec<u8> {
+        let pos = (prev && i > 0).then(|| c.rules[i - 1].handle);
+        self.rule_attrs_pos(c, i, pos)
+    }
+
+    fn rule_attrs_pos(&self, c: &Chain, i: usize, pos: Option<u64>) -> Vec<u8> {
         let r = &c.rules[i];
         let mut p = Vec::new();
         attr(&mut p, RULE_TABLE, &cstr(&self.name));
         attr(&mut p, RULE_CHAIN, &cstr(&c.name));
         attr(&mut p, RULE_HANDLE, &be64(r.handle));
-        if prev && i > 0 {
-            attr(&mut p, RULE_POSITION, &be64(c.rules[i - 1].handle));
+        if let Some(pos) = pos {
+            attr(&mut p, RULE_POSITION, &be64(pos));
         }
         attr(&mut p, RULE_EXPRESSIONS, &r.exprs);
         if let Some(u) = &r.userdata {
@@ -2165,8 +2608,11 @@ impl Table {
         attr(&mut p, SET_NAME, &cstr(&s.name));
         attr(&mut p, SET_HANDLE, &be64(s.handle));
         attr(&mut p, SET_FLAGS, &be32(s.flags));
-        let other = |t: u16| s.other.iter().find(|(x, _)| *x == t).map(|(_, d)| &d[..]);
-        attr(&mut p, SET_KEY_TYPE, other(SET_KEY_TYPE).unwrap_or(&[0; 4]));
+        attr(
+            &mut p,
+            SET_KEY_TYPE,
+            s.other(SET_KEY_TYPE).unwrap_or(&[0; 4]),
+        );
         attr(&mut p, SET_KEY_LEN, &be32(s.key_len));
         // The order of nf_tables_fill_set
         for t in [
@@ -2178,17 +2624,17 @@ impl Table {
             SET_POLICY,
             SET_USERDATA,
         ] {
-            if let Some(d) = other(t) {
+            if let Some(d) = s.other(t) {
                 attr(&mut p, t, d);
             }
         }
         attr(
             &mut p,
             SET_DESC,
-            &other(SET_DESC).map(unflag).unwrap_or_default(),
+            &s.other(SET_DESC).map(unflag).unwrap_or_default(),
         );
         for t in [SET_EXPR, SET_EXPRESSIONS] {
-            if let Some(d) = other(t) {
+            if let Some(d) = s.other(t) {
                 attr(&mut p, t, &unflag(d));
             }
         }
@@ -2510,7 +2956,7 @@ impl Nft {
 
     fn has(&self, hook: u32, nat: bool) -> bool {
         self.tables.iter().any(|t| {
-            t.flags & 1 == 0
+            t.flags & TABLE_F_DORMANT == 0
                 && t.chains.iter().any(|c| {
                     c.base
                         .as_ref()
@@ -2522,7 +2968,7 @@ impl Nft {
     fn base_chains(&self, fam: u8, hook: u32, nat: bool) -> Vec<(&Table, &Chain, i32)> {
         let mut chains = Vec::new();
         for t in &self.tables {
-            if (t.family != fam && t.family != 1) || t.flags & 1 != 0 {
+            if (t.family != fam && t.family != 1) || t.flags & TABLE_F_DORMANT != 0 {
                 continue;
             }
             for c in &t.chains {
@@ -3109,9 +3555,13 @@ impl Eval<'_> {
         let mut dynamic = set.dynamic.borrow_mut();
         if op == 2 {
             if dynamic.remove(&key).is_none() {
-                set.elems
-                    .borrow_mut()
-                    .retain(|e| elem_key(e).as_ref() != Some(&key));
+                let now = Instant::now();
+                let mut initial = set.elems.borrow_mut();
+                let len = initial.len();
+                initial.retain(|e| e.live(now) && elem_key(&e.wire).as_ref() != Some(&key));
+                if initial.len() != len {
+                    set.sync_interval_ends(&mut initial);
+                }
             }
             return true;
         }
@@ -3119,15 +3569,9 @@ impl Eval<'_> {
             return false;
         }
         let now = Instant::now();
-        let other = |kind| {
-            set.other
-                .iter()
-                .find(|(t, _)| *t == kind)
-                .map(|(_, d)| d.as_slice())
-        };
         let timeout = get_be64(a, 6)
             .filter(|&t| t != 0)
-            .or_else(|| Some(u64::from_be_bytes(other(SET_TIMEOUT)?.try_into().ok()?)))
+            .or_else(|| Some(u64::from_be_bytes(set.other(SET_TIMEOUT)?.try_into().ok()?)))
             .unwrap_or(0);
         let deadline = || {
             if timeout == 0 {
@@ -3136,31 +3580,36 @@ impl Eval<'_> {
                 now.checked_add(Duration::from_millis(timeout))
             }
         };
-        if !dynamic.get(&key).is_some_and(|e| e.live(now)) {
+        if !dynamic.get(&key).is_some_and(|e| e.elem.live(now)) {
             dynamic.remove(&key);
             let mut initial = set.elems.borrow_mut();
+            initial.retain(|e| e.live(now));
             let existing = initial
                 .iter()
-                .position(|e| elem_key(e).as_ref() == Some(&key));
-            let max = other(SET_DESC)
+                .position(|e| elem_key(&e.wire).as_ref() == Some(&key));
+            let max = set
+                .other(SET_DESC)
                 .and_then(|d| get_be32(&crate::route::attrs(d), 1))
                 .filter(|&n| n > 0)
                 .unwrap_or(65535) as usize;
             if existing.is_none() && dynamic.len() + initial.len() >= max {
-                dynamic.retain(|_, e| e.live(now));
+                dynamic.retain(|_, e| e.elem.live(now));
                 if dynamic.len() + initial.len() >= max {
                     return inverted;
                 }
             }
-            let mut wire = if let Some(i) = existing {
-                initial.remove(i)
+            let mut elem = if let Some(i) = existing {
+                let elem = initial.remove(i);
+                set.sync_interval_ends(&mut initial);
+                elem
             } else {
                 let mut wire = Vec::new();
                 let mut data = Vec::new();
                 attr(&mut data, DATA_VALUE, &key);
                 attr(&mut wire, SET_ELEM_KEY, &data);
                 if let Some(reg) = get_be32(a, 5) {
-                    let Some(len) = other(SET_DATA_LEN)
+                    let Some(len) = set
+                        .other(SET_DATA_LEN)
                         .and_then(|b| b.try_into().ok())
                         .map(u32::from_be_bytes)
                     else {
@@ -3173,9 +3622,12 @@ impl Eval<'_> {
                     attr(&mut data, DATA_VALUE, val);
                     attr(&mut wire, SET_ELEM_DATA, &data);
                 }
-                wire
+                SetElement {
+                    wire,
+                    expires: deadline(),
+                }
             };
-            let attrs = crate::route::attrs(&wire);
+            let attrs = crate::route::attrs(&elem.wire);
             let (single, list) = if existing.is_some() {
                 (
                     get(&attrs, SET_ELEM_EXPR),
@@ -3185,7 +3637,7 @@ impl Eval<'_> {
                 (get(a, 7), get(a, 10))
             };
             let (single, list) = if single.is_none() && list.is_none() {
-                (other(SET_EXPR), other(SET_EXPRESSIONS))
+                (set.other(SET_EXPR), set.other(SET_EXPRESSIONS))
             } else {
                 (single, list)
             };
@@ -3201,25 +3653,24 @@ impl Eval<'_> {
                 if let Some(exprs) = list {
                     attr(&mut extra, SET_ELEM_EXPRESSIONS, exprs);
                 }
-                wire.extend_from_slice(&extra);
+                elem.wire.extend_from_slice(&extra);
                 if timeout != 0 {
-                    attr(&mut wire, SET_ELEM_TIMEOUT, &be64(timeout));
+                    attr(&mut elem.wire, SET_ELEM_TIMEOUT, &be64(timeout));
                 }
             }
             dynamic.insert(
                 key.clone(),
                 DynamicElement {
-                    wire,
+                    elem,
                     exprs: expressions,
                     rates: Rc::default(),
-                    expires: deadline(),
                 },
             );
         }
-        let elem = dynamic.get_mut(&key).unwrap();
-        let old_rates = self.rates.replace(elem.rates.clone());
+        let entry = dynamic.get_mut(&key).unwrap();
+        let old_rates = self.rates.replace(entry.rates.clone());
         let old_at = self.at;
-        let matched = elem.exprs.iter().enumerate().all(|(at, (name, data))| {
+        let matched = entry.exprs.iter().enumerate().all(|(at, (name, data))| {
             self.at = at;
             match name.as_slice() {
                 b"limit" => self.limit(&crate::route::attrs(data)),
@@ -3230,8 +3681,8 @@ impl Eval<'_> {
         });
         self.rates = old_rates;
         self.at = old_at;
-        if op == 1 && elem.expires.is_some() && timeout != 0 {
-            elem.expires = deadline();
+        if op == 1 && entry.elem.expires.is_some() && timeout != 0 {
+            entry.elem.expires = deadline();
         }
         matched && !inverted
     }
@@ -3693,20 +4144,19 @@ fn reject_errno(ty: u32, code: u8, v6: bool) -> i32 {
 /// KEY_END are [start, end]; those without are sorted endpoints, and the last one not greater
 /// than the key must not be an interval end).
 fn set_find(set: &Set, key: &[u8]) -> Option<Vec<u8>> {
+    let now = Instant::now();
     if let Some(e) = set.dynamic.borrow().get(key)
-        && e.live(Instant::now())
+        && e.elem.live(now)
     {
-        return Some(e.wire.clone());
+        return Some(e.elem.wire.clone());
     }
     let elems = set.elems.borrow();
+    let mut live = elems.iter().filter(|e| e.live(now)).map(|e| &e.wire);
     if set.flags & NFT_SET_INTERVAL == 0 {
-        return elems
-            .iter()
-            .find(|e| elem_key(e).as_deref() == Some(key))
-            .cloned();
+        return live.find(|e| elem_key(e).as_deref() == Some(key)).cloned();
     }
     let mut best: Option<(Vec<u8>, &Vec<u8>)> = None;
-    for e in elems.iter() {
+    for e in live {
         let Some(k) = elem_key(e) else { continue };
         if let Some(end) = elem_key_end(e) {
             if &k[..] <= key && key <= &end[..] {
@@ -3797,7 +4247,11 @@ fn done(seq: u32, pid: u32) -> Vec<u8> {
 
 /// Removes `NLA_F_NESTED` from nested attributes (user space sets it; 6.1 kernels leave it out of
 /// dumps).
-fn unflag(mut b: &[u8]) -> Vec<u8> {
+fn unflag(b: &[u8]) -> Vec<u8> {
+    unflag_except(b, None)
+}
+
+fn unflag_except(mut b: &[u8], skip: Option<u16>) -> Vec<u8> {
     const NLA_F_NESTED: u16 = 0x8000;
     let mut out = Vec::new();
     while b.len() >= 4 {
@@ -3806,12 +4260,16 @@ fn unflag(mut b: &[u8]) -> Vec<u8> {
             break;
         }
         let ty = u16::from_le_bytes([b[2], b[3]]);
-        if ty & NLA_F_NESTED != 0 {
-            attr(&mut out, ty & 0x3fff, &unflag(&b[4..len]));
-        } else {
-            attr(&mut out, ty & 0x3fff, &b[4..len]);
-        }
+        let payload = &b[4..len];
         b = &b[len.next_multiple_of(4).min(b.len())..];
+        if Some(ty & 0x3fff) == skip {
+            continue;
+        }
+        if ty & NLA_F_NESTED != 0 {
+            attr(&mut out, ty & 0x3fff, &unflag(payload));
+        } else {
+            attr(&mut out, ty & 0x3fff, payload);
+        }
     }
     out
 }
@@ -3934,6 +4392,23 @@ pub(crate) mod tests {
             "cmp",
             &[(1, be32(1).to_vec()), (2, be32(0).to_vec()), (3, value(v))],
         )
+    }
+
+    pub(crate) fn set_mark(m: u32) -> [Vec<u8>; 2] {
+        [
+            expr(
+                "immediate",
+                &[(1, be32(1).to_vec()), (2, value(&m.to_ne_bytes()))],
+            ),
+            expr("meta", &[(2, be32(3).to_vec()), (3, be32(1).to_vec())]),
+        ]
+    }
+
+    pub(crate) fn match_mark(m: u32) -> [Vec<u8>; 2] {
+        [
+            expr("meta", &[(2, be32(3).to_vec()), (1, be32(1).to_vec())]),
+            cmp_eq(&m.to_ne_bytes()),
+        ]
     }
 
     pub(crate) fn daddr(ip: [u8; 4]) -> [Vec<u8>; 2] {
@@ -4090,6 +4565,235 @@ pub(crate) mod tests {
         u32::from_be_bytes(find(m, GEN_ID).try_into().unwrap())
     }
 
+    /// Encodes an nftables batch begin or end with the supplied flags and sequence number.
+    fn boundary(ty: u16, flags: u16, seq: u32) -> Vec<u8> {
+        nfmsg(ty, flags, seq, 0, 0, NFNL_SUBSYS_NFTABLES, &[])
+    }
+
+    /// Check the complete NLMSG_ERROR, including sequence, port, and echoed request.
+    fn assert_batch_acks(replies: &[Vec<u8>], expected: &[(&[u8], i32)]) {
+        assert_eq!(replies.len(), expected.len());
+        for (reply, &(req, errno)) in replies.iter().zip(expected) {
+            let mut payload = (-errno).to_le_bytes().to_vec();
+            let flags = if errno == 0 {
+                payload.extend_from_slice(&req[..16]);
+                0x100 // NLM_F_CAPPED
+            } else {
+                payload.extend_from_slice(req);
+                0
+            };
+            let seq = u32::from_le_bytes(req[8..12].try_into().unwrap());
+            assert_eq!(
+                reply,
+                &message(NLMSG_ERROR, flags, seq, peer().pid, &payload)
+            );
+        }
+    }
+
+    #[test]
+    fn nft_batch_flush_and_boundary_acks() {
+        for begin_ack in [0, NLM_F_ACK] {
+            for end_ack in [0, NLM_F_ACK] {
+                for inner_ack in [None, Some(0), Some(NLM_F_ACK)] {
+                    let ns = ns();
+                    let root = Cred::root();
+                    let seed = batch(&[table_msg(2, b"t")]);
+                    assert!(handle(&ns, &root, &seed, &peer()).is_empty());
+                    let start = generation(&ns);
+                    // A begin needs no REQUEST flag. The end's res_id is ignored.
+                    let begin = boundary(NFNL_MSG_BATCH_BEGIN, begin_ack, 80);
+                    let flush = nfmsg(
+                        nft_type(DELTABLE),
+                        NLM_F_REQUEST | inner_ack.unwrap_or(0),
+                        81,
+                        0,
+                        0,
+                        0,
+                        &[],
+                    );
+                    let end = nfmsg(
+                        NFNL_MSG_BATCH_END,
+                        NLM_F_REQUEST | end_ack,
+                        82,
+                        0,
+                        0,
+                        99,
+                        &[],
+                    );
+                    let mut data = begin.clone();
+                    let mut expected = Vec::new();
+                    if begin_ack != 0 {
+                        expected.push((begin.as_slice(), 0));
+                    }
+                    if let Some(flags) = inner_ack {
+                        data.extend_from_slice(&flush);
+                        if flags != 0 {
+                            expected.push((&flush, 0));
+                        }
+                    }
+                    data.extend_from_slice(&end);
+                    if end_ack != 0 {
+                        expected.push((&end, 0));
+                    }
+                    data.extend_from_slice(&seed); // A second batch in this datagram is ignored.
+                    assert_batch_acks(&handle(&ns, &root, &data, &peer()), &expected);
+                    assert_eq!(ns.nft.borrow().tables.is_empty(), inner_ack.is_some());
+                    assert_eq!(generation(&ns), start + u32::from(inner_ack.is_some()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nft_batch_echoes_precede_boundary_acks() {
+        let ns = ns();
+        let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_ECHO;
+        let begin = boundary(NFNL_MSG_BATCH_BEGIN, flags, 10);
+        let mut attrs = Vec::new();
+        a(&mut attrs, TABLE_NAME, b"t\0");
+        let inner = nfmsg(
+            nft_type(NEWTABLE),
+            flags | NLM_F_CREATE,
+            11,
+            0,
+            2,
+            0,
+            &attrs,
+        );
+        let end = boundary(NFNL_MSG_BATCH_END, flags, 12);
+        let data = [begin.as_slice(), &inner, &end].concat();
+        let out = handle_with_notes(&ns, &Cred::root(), &data, &peer());
+        let replies = drain_items(out.replies, DUMP_CHUNK);
+        let (echoes, acks) = replies.split_at(2);
+        for (echo, op) in echoes.iter().zip([NEWTABLE, NEWGEN]) {
+            assert_eq!(u16::from_le_bytes([echo[4], echo[5]]), nft_type(op));
+        }
+        assert_batch_acks(acks, &[(&begin, 0), (&inner, 0), (&end, 0)]);
+        assert_eq!(ns.nft.borrow().tables.len(), 1);
+    }
+
+    #[test]
+    fn nft_batch_abort_keeps_inner_acks_and_discards_changes() {
+        let ns = ns();
+        let start = generation(&ns);
+        let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_ECHO;
+        let begin = boundary(NFNL_MSG_BATCH_BEGIN, flags, 10);
+        let mut attrs = Vec::new();
+        a(&mut attrs, TABLE_NAME, b"t\0");
+        let ok = nfmsg(
+            nft_type(NEWTABLE),
+            flags | NLM_F_CREATE,
+            11,
+            0,
+            2,
+            0,
+            &attrs,
+        );
+        let bad = nfmsg(NFNL_SUBSYS_CTNETLINK << 8, flags, 12, 0, 2, 0, &[]);
+        let no_ack = nfmsg(NFNL_SUBSYS_CTNETLINK << 8, NLM_F_REQUEST, 13, 0, 2, 0, &[]);
+        let end = boundary(NFNL_MSG_BATCH_END, flags, 14);
+        let bad_end = boundary(NFNL_MSG_BATCH_END, NLM_F_ACK, 14);
+        let invalid = Errno::EINVAL.0;
+        let check = |msgs: &[&[u8]], expected: &[(&[u8], i32)]| {
+            let out = handle_with_notes(&ns, &Cred::root(), &msgs.concat(), &peer());
+            assert_batch_acks(&drain_items(out.replies, DUMP_CHUNK), expected);
+            assert!(out.notes.is_empty());
+            assert!(ns.nft.borrow().tables.is_empty());
+            assert_eq!(generation(&ns), start);
+        };
+        check(
+            &[&begin, &ok, &bad, &end],
+            &[(&begin, 0), (&ok, 0), (&bad, invalid)],
+        );
+        check(
+            &[&begin, &bad, &ok, &end],
+            &[(&begin, 0), (&bad, invalid), (&ok, 0)],
+        );
+        check(&[&begin, &no_ack, &end], &[(&begin, 0), (&no_ack, invalid)]);
+        check(&[&begin, &ok], &[(&begin, 0), (&ok, 0)]);
+        check(&[&begin, &bad], &[(&begin, 0), (&bad, invalid)]);
+        check(
+            &[&begin, &ok, &bad_end],
+            &[(&begin, 0), (&ok, 0), (&bad_end, invalid)],
+        );
+        let nested = boundary(NFNL_MSG_BATCH_BEGIN, 0, 15);
+        check(
+            &[&begin, &ok, &nested, &bad, &end],
+            &[(&begin, 0), (&ok, 0), (&nested, invalid), (&bad, invalid)],
+        );
+        check(&[&begin, &ok, &begin, &end], &[]);
+        check(&[&begin], &[(&begin, 0)]);
+        check(&[&end], &[(&end, invalid)]);
+    }
+
+    #[test]
+    fn first_header_selects_batch_dispatch() {
+        let ns = ns();
+        let query = msg(GETGEN, 0, 0, &[]);
+        let good = handle(&ns, &Cred::root(), &query, &peer());
+        let create = table_msg(2, b"late");
+        let end = boundary(NFNL_MSG_BATCH_END, NLM_F_REQUEST, 13);
+        for flags in [0, NLM_F_REQUEST] {
+            let begin = boundary(NFNL_MSG_BATCH_BEGIN, flags, 11);
+            let data = [&query[..], &begin, &create, &end, &query].concat();
+            let out = handle_with_notes(&ns, &Cred::root(), &data, &peer());
+            let replies = drain_items(out.replies, DUMP_CHUNK);
+            assert_eq!(replies.first(), good.first());
+            assert_eq!(replies.last(), good.first());
+            let mut expected = Vec::new();
+            if flags != 0 {
+                expected.push((begin.as_slice(), Errno::EINVAL.0));
+            }
+            expected.extend([(&create[..], Errno::EINVAL.0), (&end, Errno::EINVAL.0)]);
+            assert_batch_acks(&replies[1..replies.len() - 1], &expected);
+            assert!(out.notes.is_empty());
+            assert!(ns.nft.borrow().tables.is_empty());
+        }
+    }
+
+    #[test]
+    fn nft_batch_invalid_begin_only_acknowledges_begin() {
+        let ns = ns();
+        let start = generation(&ns);
+        let flags = NLM_F_REQUEST | NLM_F_ACK;
+        let mut genid = Vec::new();
+        a(&mut genid, NFNL_BATCH_GENID, &be32(start + 1));
+        let end = boundary(NFNL_MSG_BATCH_END, flags, 12);
+        for (begin, errno) in [
+            (
+                message(NFNL_MSG_BATCH_BEGIN, flags, 10, 0, &[]),
+                Errno::EINVAL.0,
+            ),
+            (
+                nfmsg(NFNL_MSG_BATCH_BEGIN, flags, 10, 0, 0, 13, &[]),
+                Errno::EINVAL.0,
+            ),
+            (
+                nfmsg(NFNL_MSG_BATCH_BEGIN, flags, 10, 0, 0, 1, &[]),
+                Errno::EOPNOTSUPP.0,
+            ),
+            (
+                nfmsg(
+                    NFNL_MSG_BATCH_BEGIN,
+                    flags,
+                    10,
+                    0,
+                    0,
+                    NFNL_SUBSYS_NFTABLES,
+                    &genid,
+                ),
+                ERESTART,
+            ),
+        ] {
+            let data = [begin.as_slice(), &table_msg(2, b"t"), &end].concat();
+            let out = handle_with_notes(&ns, &Cred::root(), &data, &peer());
+            assert_batch_acks(&drain_items(out.replies, DUMP_CHUNK), &[(&begin, errno)]);
+            assert!(out.notes.is_empty());
+            assert!(ns.nft.borrow().tables.is_empty());
+            assert_eq!(generation(&ns), start);
+        }
+    }
+
     fn packet<'a>(
         proto: u8,
         dst: &'a [u8],
@@ -4112,6 +4816,71 @@ pub(crate) mod tests {
             ct_state: CT_NEW,
             mark: 0,
         }
+    }
+
+    #[test]
+    fn persist_table_flags_and_notifications() {
+        let ns = ns();
+        let root = Cred::root();
+        let update = |name: &[u8], flags: Option<u32>, errno, notify| {
+            let before = generation(&ns);
+            let mut attrs = Vec::new();
+            a(&mut attrs, TABLE_NAME, &cstr(name));
+            if let Some(f) = flags {
+                a(&mut attrs, TABLE_FLAGS, &be32(f));
+            }
+            let req = msg(NEWTABLE, NLM_F_CREATE | NLM_F_ACK, 2, &attrs);
+            let result = handle_with_notes(&ns, &root, &batch(&[req]), &peer());
+            assert_eq!(errors(&drain_items(result.replies, DUMP_CHUNK)), [errno]);
+            let notes: Vec<_> = result.notes.iter().map(|n| n.msg[4]).collect();
+            if notify {
+                assert_eq!(notes, [NEWTABLE, NEWGEN]);
+            } else {
+                assert!(notes.is_empty());
+            }
+            assert_eq!(generation(&ns), before + u32::from(notify));
+        };
+        let flags = || {
+            let tables = dumped(&handle(
+                &ns,
+                &root,
+                &msg(GETTABLE, NLM_F_DUMP, 2, &[]),
+                &peer(),
+            ));
+            u32::from_be_bytes(find(&tables[0], TABLE_FLAGS).try_into().unwrap())
+        };
+        update(b"persist", Some(TABLE_F_PERSIST), 0, true);
+        assert_eq!(flags(), TABLE_F_PERSIST);
+        let dormant = TABLE_F_DORMANT | TABLE_F_PERSIST;
+        update(b"persist", Some(dormant), 0, true);
+        update(b"persist", None, 0, false);
+        update(b"persist", Some(dormant), 0, false);
+        update(
+            b"persist",
+            Some(TABLE_F_DORMANT),
+            Errno::EOPNOTSUPP.0,
+            false,
+        );
+        assert_eq!(flags(), dormant);
+        update(b"persist", Some(TABLE_F_PERSIST), 0, true);
+        update(b"plain", None, 0, true);
+        update(b"plain", Some(TABLE_F_PERSIST), Errno::EOPNOTSUPP.0, false);
+        for invalid in [TABLE_F_OWNER, 8] {
+            update(b"invalid", Some(invalid), Errno::EOPNOTSUPP.0, false);
+        }
+    }
+
+    #[test]
+    fn inner_expression_breaks_on_an_unencapsulated_packet() {
+        let ns = ns();
+        let msgs = [
+            table_msg(2, b"t"),
+            chain_msg(2, b"t", b"out", Some((HOOK_LOCAL_OUT, 0, b"filter"))),
+            rule_msg(2, b"t", b"out", &[expr("inner", &[]), drop_expr()]),
+        ];
+        assert!(handle(&ns, &Cred::root(), &batch(&msgs), &peer()).is_empty());
+        let p = packet(17, &[127, 0, 0, 1], 4789, &|_| RTN_UNICAST);
+        assert_eq!(ns.nft.borrow().filter(&p), Outcome::Accept);
     }
 
     /// Whether connection tracking is on ([`Nft::tracks`]): an empty nat chain does not turn it
@@ -4795,6 +5564,526 @@ pub(crate) mod tests {
         assert_eq!(reject_errno(0, 4, true), Errno::ECONNREFUSED.0);
     }
 
+    fn test_set(flags: u32, default_ms: Option<u64>) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        a(&mut attrs, SET_TABLE, b"t\0");
+        a(&mut attrs, SET_NAME, b"s\0");
+        a(&mut attrs, SET_FLAGS, &be32(flags));
+        a(&mut attrs, SET_KEY_LEN, &be32(1));
+        if let Some(ms) = default_ms {
+            a(&mut attrs, SET_TIMEOUT, &be64(ms));
+        }
+        msg(NEWSET, NLM_F_CREATE, 2, &attrs)
+    }
+
+    fn element(key: u8, timeout: Option<u64>, expiration: Option<u64>) -> Vec<u8> {
+        let mut wire = Vec::new();
+        a(&mut wire, SET_ELEM_KEY, &value(&[key]));
+        for (ty, ms) in [
+            (SET_ELEM_TIMEOUT, timeout),
+            (SET_ELEM_EXPIRATION, expiration),
+        ] {
+            if let Some(ms) = ms {
+                a(&mut wire, ty, &be64(ms));
+            }
+        }
+        wire
+    }
+
+    fn elements_msg(op: u8, flags: u16, elems: &[Vec<u8>]) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        if elems.is_empty() {
+            a(&mut attrs, SET_ELEM_LIST_TABLE, b"t\0");
+            a(&mut attrs, SET_ELEM_LIST_SET, b"s\0");
+        } else {
+            attrs = encode_elems_attrs(b"t", b"s", elems.iter().map(Vec::as_slice));
+        }
+        msg(op, flags, 2, &attrs)
+    }
+
+    fn expire_initial(ns: &NetNs, key: u8) {
+        let mut nft = ns.nft.borrow_mut();
+        let elem = nft.tables[0].sets[0]
+            .elems
+            .get_mut()
+            .iter_mut()
+            .find(|e| elem_key(&e.wire).as_deref() == Some(&[key]))
+            .unwrap();
+        assert!(elem.expires.is_some());
+        elem.expires = Some(Instant::now());
+    }
+
+    fn batch_errors(ns: &NetNs, msgs: &[Vec<u8>]) -> Vec<i32> {
+        errors(&handle(ns, &Cred::root(), &batch(msgs), &peer()))
+    }
+
+    #[test]
+    fn initial_element_timeout_validation() {
+        for (flags, ms, errno) in [
+            (0, 60000, Errno::EINVAL),
+            (
+                NFT_SET_TIMEOUT | NFT_SET_ANONYMOUS,
+                60000,
+                Errno::EOPNOTSUPP,
+            ),
+            (NFT_SET_TIMEOUT, u64::MAX, Errno::ERANGE),
+        ] {
+            let errors = batch_errors(&ns(), &[table_msg(2, b"t"), test_set(flags, Some(ms))]);
+            assert_eq!(errors, [errno.0]);
+        }
+        for (flags, default, timeout, expiration, errno) in [
+            (0, None, Some(0), None, Errno::EINVAL),
+            (0, None, None, Some(1), Errno::EINVAL),
+            (NFT_SET_TIMEOUT, None, None, Some(0), Errno::EOPNOTSUPP),
+            (
+                NFT_SET_TIMEOUT,
+                Some(60000),
+                Some(0),
+                Some(1),
+                Errno::EOPNOTSUPP,
+            ),
+            (
+                NFT_SET_TIMEOUT,
+                Some(60000),
+                None,
+                Some(70000),
+                Errno::ERANGE,
+            ),
+            (
+                NFT_SET_TIMEOUT,
+                None,
+                Some(u64::MAX / 1_000_000),
+                None,
+                Errno::ERANGE,
+            ),
+        ] {
+            let ns = ns();
+            let errors = batch_errors(
+                &ns,
+                &[
+                    table_msg(2, b"t"),
+                    test_set(flags, default),
+                    elements_msg(NEWSETELEM, 0, &[element(1, timeout, expiration)]),
+                ],
+            );
+            assert_eq!(errors, [errno.0]);
+            assert!(ns.nft.borrow().tables.is_empty());
+        }
+    }
+
+    #[test]
+    fn initial_element_deadlines_drive_dump_delete_and_reinsertion() {
+        let ns = ns();
+        let run = |msgs: &[Vec<u8>]| batch_errors(&ns, msgs);
+        let elems = [
+            element(1, None, None),
+            element(2, Some(120000), Some(0)),
+            element(3, Some(120000), Some(90000)),
+            element(4, Some(0), None),
+        ];
+        let before = Instant::now();
+        assert!(
+            run(&[
+                table_msg(2, b"t"),
+                test_set(NFT_SET_TIMEOUT, Some(60000)),
+                elements_msg(NEWSETELEM, 0, &elems)
+            ])
+            .is_empty()
+        );
+        let after = Instant::now();
+        {
+            let mut nft = ns.nft.borrow_mut();
+            let set = &mut nft.tables[0].sets[0];
+            for (i, ms) in [60000, 120000, 90000].into_iter().enumerate() {
+                let deadline = set.elems.get_mut()[i].expires.unwrap();
+                let duration = Duration::from_millis(ms);
+                assert!((before + duration..=after + duration).contains(&deadline));
+            }
+            assert!(set.elems.get_mut()[3].expires.is_none());
+            // Advance the third member's age without sleeping.
+            set.elems.get_mut()[2].expires = Some(after + Duration::from_secs(30));
+        }
+        let single = |op, flags, key| elements_msg(op, flags, &[element(key, None, None)]);
+        assert_eq!(run(&[single(NEWSETELEM, NLM_F_EXCL, 2)]), [Errno::EEXIST.0]);
+        expire_initial(&ns, 2);
+        let dump = handle(
+            &ns,
+            &Cred::root(),
+            &elements_msg(GETSETELEM, NLM_F_DUMP, &[]),
+            &peer(),
+        );
+        let dump = dumped(&dump);
+        let list = crate::route::attrs(find(&dump[0], SET_ELEM_LIST_ELEMENTS));
+        assert_eq!(
+            list.iter()
+                .map(|(_, e)| elem_key(e).unwrap()[0])
+                .collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        let attrs = crate::route::attrs(list[1].1);
+        assert_eq!(get_be64(&attrs, SET_ELEM_TIMEOUT), Some(120000));
+        assert_eq!(
+            attrs
+                .iter()
+                .filter(|(t, _)| *t == SET_ELEM_EXPIRATION)
+                .count(),
+            1
+        );
+        assert!((1..=30000).contains(&get_be64(&attrs, SET_ELEM_EXPIRATION).unwrap()));
+        assert!(get(&crate::route::attrs(list[2].1), SET_ELEM_EXPIRATION).is_none());
+        assert!(set_find(&ns.nft.borrow().tables[0].sets[0], &[2]).is_none());
+        assert_eq!(run(&[single(DELSETELEM, 0, 2)]), [Errno::ENOENT.0]);
+        for flags in [NLM_F_EXCL, 0] {
+            assert!(run(&[single(NEWSETELEM, flags, 2)]).is_empty());
+            assert!(set_find(&ns.nft.borrow().tables[0].sets[0], &[2]).is_some());
+            expire_initial(&ns, 2);
+        }
+    }
+
+    fn interval_end(key: u8) -> Vec<u8> {
+        let mut end = element(key, None, None);
+        a(&mut end, SET_ELEM_FLAGS, &be32(NFT_SET_ELEM_INTERVAL_END));
+        end
+    }
+
+    fn interval_namespace() -> NetNs {
+        let ns = ns();
+        let setup = batch(&[
+            table_msg(2, b"t"),
+            test_set(NFT_SET_INTERVAL | NFT_SET_TIMEOUT, Some(60000)),
+        ]);
+        assert!(handle(&ns, &Cred::root(), &setup, &peer()).is_empty());
+        ns
+    }
+
+    fn add_endpoints(ns: &NetNs, elems: &[Vec<u8>]) {
+        let add = elements_msg(NEWSETELEM, NLM_F_EXCL, elems);
+        assert!(handle(ns, &Cred::root(), &batch(&[add]), &peer()).is_empty());
+    }
+
+    fn advance_initial_time(ns: &NetNs, elapsed: Duration) {
+        for elem in ns.nft.borrow_mut().tables[0].sets[0].elems.get_mut() {
+            if let Some(deadline) = &mut elem.expires {
+                *deadline -= elapsed;
+            }
+        }
+    }
+
+    // Keep the wire order and distinguish records at a shared key.
+    fn dumped_endpoints(ns: &NetNs) -> Vec<(u8, u32, bool)> {
+        let get_elems = elements_msg(GETSETELEM, NLM_F_DUMP, &[]);
+        let replies = handle(ns, &Cred::root(), &get_elems, &peer());
+        assert!(errors(&replies).is_empty());
+        let mut endpoints = Vec::new();
+        for attrs in dumped(&replies) {
+            for (_, elem) in crate::route::attrs(find(&attrs, SET_ELEM_LIST_ELEMENTS)) {
+                let timed = get(&crate::route::attrs(elem), SET_ELEM_EXPIRATION).is_some();
+                endpoints.push((elem_key(elem).unwrap()[0], elem_flags(elem), timed));
+            }
+        }
+        endpoints
+    }
+
+    fn interval_lookup(ns: &NetNs, key: u8) -> Option<u8> {
+        let wire = set_find(&ns.nft.borrow().tables[0].sets[0], &[key])?;
+        Some(elem_key(&wire).unwrap()[0])
+    }
+
+    #[test]
+    fn expired_endpoints_allow_exclusive_reinsertion_in_either_order() {
+        for end_first in [false, true] {
+            for split in [false, true] {
+                let ns = interval_namespace();
+                let mut pair = [element(30, None, None), interval_end(40)];
+                let mut expected = [(30, 0, true), (40, NFT_SET_ELEM_INTERVAL_END, false)];
+                if end_first {
+                    pair.reverse();
+                    expected.reverse();
+                }
+                if split {
+                    for elem in &pair {
+                        add_endpoints(&ns, std::slice::from_ref(elem));
+                    }
+                } else {
+                    add_endpoints(&ns, &pair);
+                }
+                assert_eq!(dumped_endpoints(&ns), expected);
+                advance_initial_time(&ns, Duration::from_secs(61));
+                assert!(dumped_endpoints(&ns).is_empty());
+                add_endpoints(&ns, &pair);
+                assert_eq!(dumped_endpoints(&ns), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_endpoints_are_silent_on_drain() {
+        for op in [DELSETELEM, DESTROYSETELEM] {
+            let ns = interval_namespace();
+            add_endpoints(&ns, &[element(30, None, None), interval_end(40)]);
+            advance_initial_time(&ns, Duration::from_secs(61));
+            let drain = batch(&[elements_msg(op, NLM_F_ECHO | NLM_F_ACK, &[])]);
+            let result = handle_with_notes(&ns, &Cred::root(), &drain, &peer());
+            assert!(result.notes.is_empty());
+            assert_eq!(errors(&drain_items(result.replies, DUMP_CHUNK)), [0]);
+        }
+    }
+
+    #[test]
+    fn expired_endpoints_do_not_split_later_intervals() {
+        for shared in [false, true] {
+            let ns = interval_namespace();
+            add_endpoints(&ns, &[element(30, None, None), interval_end(40)]);
+            advance_initial_time(&ns, Duration::from_secs(61));
+            let mut replacement = vec![element(20, None, None), interval_end(50)];
+            if shared {
+                replacement.extend([element(40, None, None), interval_end(40)]);
+            }
+            add_endpoints(&ns, &replacement);
+            let second = if shared { 40 } else { 20 };
+            assert_eq!(
+                [19, 20, 35, 40, 45, 50].map(|key| interval_lookup(&ns, key)),
+                [None, Some(20), Some(20), Some(second), Some(second), None]
+            );
+        }
+    }
+
+    #[test]
+    fn aborted_start_deletion_preserves_interval_deadline() {
+        let ns = interval_namespace();
+        add_endpoints(&ns, &[element(30, None, None), interval_end(40)]);
+        let run = |msgs: &[Vec<u8>]| batch_errors(&ns, msgs);
+        let delete = elements_msg(DELSETELEM, 0, &[element(30, None, None)]);
+        let duplicate = elements_msg(NEWSETELEM, NLM_F_EXCL, &[interval_end(40)]);
+        assert_eq!(run(&[delete.clone(), duplicate]), [Errno::EEXIST.0]);
+        assert_eq!(interval_lookup(&ns, 35), Some(30));
+        advance_initial_time(&ns, Duration::from_secs(61));
+        assert!(dumped_endpoints(&ns).is_empty());
+
+        add_endpoints(&ns, &[element(30, None, None), interval_end(40)]);
+        assert!(run(&[delete]).is_empty());
+        advance_initial_time(&ns, Duration::from_secs(61));
+        assert_eq!(
+            dumped_endpoints(&ns),
+            [(40, NFT_SET_ELEM_INTERVAL_END, false)]
+        );
+    }
+
+    #[test]
+    fn dynset_removal_or_promotion_unpairs_the_initial_end() {
+        for op in [0, 2] {
+            let ns = interval_namespace();
+            add_endpoints(&ns, &[element(30, None, None), interval_end(40)]);
+            let nft = ns.nft.borrow();
+            let table = &nft.tables[0];
+            let packet = packet(IPPROTO_TCP, &[127, 0, 0, 1], 80, &|_| RTN_LOCAL);
+            let mut eval = nft.eval(&packet, &[], &[], 0);
+            assert!(eval.store(1, &[30]));
+            assert!(eval.dynset(table, &[(1, b"s\0"), (4, &be32(1)), (3, &be32(op))]));
+            let elems = table.sets[0].elems.borrow();
+            assert_eq!(elems.len(), 1);
+            assert_eq!(elem_key(&elems[0].wire), Some(vec![40]));
+            assert!(elems[0].expires.is_none());
+        }
+    }
+
+    #[test]
+    fn shared_boundary_endpoints_expire_with_their_own_start() {
+        const END: u32 = NFT_SET_ELEM_INTERVAL_END;
+        for timed_first in [false, true] {
+            let ns = interval_namespace();
+            let (left, right) = if timed_first { (60000, 0) } else { (0, 60000) };
+            // The closed interval inside [10, 20) must not lend its deadline to 20(END).
+            let mut closed = element(12, Some(right), None);
+            a(&mut closed, SET_ELEM_KEY_END, &value(&[13]));
+            add_endpoints(
+                &ns,
+                &[
+                    interval_end(0),
+                    element(20, Some(right), None),
+                    interval_end(30),
+                    closed,
+                    element(10, Some(left), None),
+                    interval_end(20),
+                ],
+            );
+            advance_initial_time(&ns, Duration::from_secs(61));
+            let lookup = [15, 20, 25, 30].map(|key| interval_lookup(&ns, key));
+            if timed_first {
+                assert_eq!(
+                    dumped_endpoints(&ns),
+                    [
+                        (0, END, false),
+                        (20, 0, false),
+                        (30, END, false),
+                        (12, 0, false)
+                    ]
+                );
+                assert_eq!(lookup, [None, Some(20), Some(20), None]);
+            } else {
+                assert_eq!(
+                    dumped_endpoints(&ns),
+                    [(0, END, false), (10, 0, false), (20, END, false)]
+                );
+                assert_eq!(lookup, [Some(10), None, None, None]);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_verdict_map_intervals_release_chain_references() {
+        let ns = ns();
+        let run = |msgs: &[Vec<u8>]| batch_errors(&ns, msgs);
+        let mut range = element(10, None, None);
+        a(&mut range, SET_ELEM_KEY_END, &value(&[20]));
+        a(
+            &mut range,
+            SET_ELEM_DATA,
+            &verdict(NFT_JUMP, Some(b"target")),
+        );
+        let end = interval_end(40);
+        assert!(
+            run(&[
+                table_msg(2, b"t"),
+                chain_msg(2, b"t", b"target", None),
+                test_set(NFT_SET_TIMEOUT | NFT_SET_INTERVAL | 8, Some(60000)),
+                elements_msg(
+                    NEWSETELEM,
+                    0,
+                    &[range, element(30, None, None), end.clone()]
+                )
+            ])
+            .is_empty()
+        );
+        for kind in [SET_ELEM_TIMEOUT, SET_ELEM_EXPIRATION] {
+            let mut invalid = end.clone();
+            a(&mut invalid, kind, &be64(60000));
+            assert_eq!(
+                run(&[elements_msg(NEWSETELEM, 0, &[invalid])]),
+                [Errno::EINVAL.0]
+            );
+        }
+        let mut chain = Vec::new();
+        a(&mut chain, CHAIN_TABLE, b"t\0");
+        a(&mut chain, CHAIN_NAME, b"target\0");
+        let uses = || {
+            let reply = dumped(&handle(
+                &ns,
+                &Cred::root(),
+                &msg(GETCHAIN, 0, 2, &chain),
+                &peer(),
+            ));
+            u32::from_be_bytes(find(&reply[0], CHAIN_USE).try_into().unwrap())
+        };
+        let lookup = |k| set_find(&ns.nft.borrow().tables[0].sets[0], &[k]);
+        assert_eq!(
+            verdict_chain(&lookup(15).unwrap(), SET_ELEM_DATA),
+            Some(&b"target"[..])
+        );
+        assert!(lookup(39).is_some() && lookup(40).is_none());
+        {
+            let nft = ns.nft.borrow();
+            let elems = nft.tables[0].sets[0].elems.borrow();
+            assert!(elems[1].expires.is_some());
+            assert_eq!(elems[2].expires, elems[1].expires);
+        }
+        assert_eq!(uses(), 1);
+        assert_eq!(run(&[msg(DELCHAIN, 0, 2, &chain)]), [Errno::EBUSY.0]);
+        advance_initial_time(&ns, Duration::from_secs(61));
+        assert!(lookup(15).is_none() && lookup(39).is_none());
+        assert_eq!(uses(), 0);
+        assert!(run(&[msg(DELCHAIN, 0, 2, &chain)]).is_empty());
+    }
+
+    #[test]
+    fn destroy_set_elements_preserves_order_and_skips_absent_members() {
+        let ns = ns();
+        let run = |msgs: &[Vec<u8>]| handle_with_notes(&ns, &Cred::root(), &batch(msgs), &peer());
+        let key = |k| element(k, None, None);
+        let mut stale = key(2);
+        a(&mut stale, SET_ELEM_DATA, &value(&[99]));
+        let seeded = run(&[
+            table_msg(2, b"t"),
+            test_set(NFT_SET_TIMEOUT, Some(60000)),
+            elements_msg(NEWSETELEM, 0, &[key(1), stale, key(3), key(4), key(5)]),
+        ]);
+        assert!(seeded.replies.is_empty());
+        expire_initial(&ns, 2);
+        {
+            let nft = ns.nft.borrow();
+            let table = &nft.tables[0];
+            let packet = packet(IPPROTO_TCP, &[127, 0, 0, 1], 80, &|_| RTN_LOCAL);
+            let set = &table.sets[0];
+            let deadline = set.elems.borrow()[set.initial_index(&[5], 0).unwrap()]
+                .expires
+                .unwrap();
+            let mut eval = nft.eval(&packet, &[], &[], 0);
+            for k in [2, 5] {
+                assert!(eval.store(1, &[k]));
+                assert!(eval.dynset(table, &[(1, b"s\0"), (4, &be32(1))]));
+            }
+            // Expired key 2 was recreated. Key 5 was promoted with its deadline.
+            let dynamic = set.dynamic.borrow();
+            assert!(
+                get(
+                    &crate::route::attrs(&dynamic[&[2][..]].elem.wire),
+                    SET_ELEM_DATA
+                )
+                .is_none()
+            );
+            assert_eq!(dynamic[&[5][..]].elem.expires, Some(deadline));
+        }
+        expire_initial(&ns, 3);
+        let keys = [1, 9, 9, 3, 1, 2, 2].map(key);
+        let start = generation(&ns);
+        let fail = run(&[elements_msg(DELSETELEM, NLM_F_ECHO, &keys)]);
+        assert_eq!(
+            errors(&drain_items(fail.replies, DUMP_CHUNK)),
+            [Errno::ENOENT.0]
+        );
+        assert!(fail.notes.is_empty());
+        assert_eq!(generation(&ns), start);
+
+        let destroy = |elems: &[Vec<u8>], expected: &[u8]| {
+            let request = elements_msg(DESTROYSETELEM, NLM_F_ACK | NLM_F_ECHO, elems);
+            let result = run(std::slice::from_ref(&request));
+            let replies = drain_items(result.replies, DUMP_CHUNK);
+            let (echoes, acks) = replies.split_at(result.notes.len());
+            assert_batch_acks(acks, &[(&request, 0)]);
+            assert_eq!(echoes.len(), expected.len() + 1);
+            for (echo, note) in echoes.iter().zip(&result.notes) {
+                assert!(note.echo);
+                assert_eq!(echo, &note.msg);
+            }
+            assert_eq!(parse(echoes.last().unwrap()).msg, NEWGEN);
+            for (echo, key) in echoes.iter().zip(expected) {
+                let r = parse(echo);
+                assert_eq!(r.msg, DELSETELEM);
+                let list = crate::route::attrs(get(&r.attrs, SET_ELEM_LIST_ELEMENTS).unwrap());
+                assert_eq!(list.len(), 1);
+                assert_eq!(elem_key(list[0].1), Some(vec![*key]));
+            }
+        };
+        destroy(&keys, &[1, 2]);
+        assert_eq!(generation(&ns), start + 1);
+        assert!(
+            run(&[elements_msg(NEWSETELEM, 0, &[key(6)])])
+                .replies
+                .is_empty()
+        );
+        expire_initial(&ns, 6);
+        // The drain skips 6 and emits the live initial and dynamic keys.
+        destroy(&[], &[4, 5]);
+        for (table, set) in [(&b"absent"[..], &b"s"[..]), (b"t", b"absent"), (b"t", b"s")] {
+            let attrs = encode_elems_attrs(table, set, [&key(9)[..]]);
+            let before = generation(&ns);
+            let result = run(&[msg(DESTROYSETELEM, NLM_F_ACK | NLM_F_ECHO, 2, &attrs)]);
+            assert_eq!(errors(&drain_items(result.replies, DUMP_CHUNK)), [0]);
+            assert!(result.notes.is_empty());
+            assert_eq!(generation(&ns), before + 1);
+        }
+    }
+
     /// Interval sets: sorted endpoints, with end elements carrying NFT_SET_ELEM_INTERVAL_END;
     /// those with KEY_END are closed intervals.
     #[test]
@@ -4808,7 +6097,10 @@ pub(crate) mod tests {
             if end {
                 a(&mut e, SET_ELEM_FLAGS, &be32(NFT_SET_ELEM_INTERVAL_END));
             }
-            e
+            SetElement {
+                wire: e,
+                expires: None,
+            }
         };
         let mut s = Set {
             name: b"s".to_vec(),
@@ -5096,20 +6388,6 @@ pub(crate) mod tests {
     #[test]
     fn prerouting_filter_priority_splits_around_dnat() {
         let root = Cred::root();
-        let reg = |r: u32| be32(r).to_vec();
-        let set_mark = |m: u32| {
-            [
-                expr("immediate", &[(1, reg(1)), (2, value(&m.to_ne_bytes()))]),
-                expr("meta", &[(2, reg(3)), (3, reg(1))]), // NFTA_META_KEY=2 (MARK=3), SREG=3
-            ]
-        };
-        let match_mark = |m: u32| {
-            [
-                expr("meta", &[(2, reg(3)), (1, reg(1))]),
-                cmp_eq(&m.to_ne_bytes()),
-            ]
-        };
-
         let pre_ip = [10, 80, 0, 1];
         let post_ip = [10, 81, 0, 3];
         let addr_type = |a: &[u8]| if a == pre_ip { RTN_LOCAL } else { RTN_UNICAST };
@@ -5225,6 +6503,215 @@ pub(crate) mod tests {
         assert_eq!(
             st2.filter_prerouting(&pre, &post, false),
             (Outcome::Drop, 0)
+        );
+    }
+
+    /// `NLM_F_ECHO` replies, `NFNLGRP_NFTABLES` multicast notifications, and `NFT_MSG_NEWGEN`:
+    /// - Committed batches emit echoes (ordered before `NLMSG_ERROR` acks) and multicast notes
+    ///   carrying `res_id = generation` and trailing `NFT_MSG_NEWGEN` (`GEN_ID`, `PROC_PID`,
+    ///   `PROC_NAME`).
+    /// - Replace emits `DELRULE` + `NEWRULE`; set element adds/deletes/flushes emit per-element
+    ///   notifications; chain/table/ruleset flushes cascade `DELRULE` -> `DELSET` -> `DELCHAIN` ->
+    ///   `DELTABLE`.
+    /// - Failed batches roll back cleanly and emit zero echoes, zero monitor notes, and zero
+    ///   `NFT_MSG_NEWGEN`.
+    /// - `NetlinkSocket::notify_proto` delivers `NFNLGRP_NFTABLES` only to subscribed
+    ///   `NETLINK_NETFILTER` sockets.
+    #[test]
+    fn echo_and_monitor_notifications_follow_linux() {
+        let root = Cred::root();
+        let ns = ns();
+        let p = Peer {
+            pid: 77,
+            ext_ack: false,
+            cap_ack: true,
+            proc_pid: 1234,
+            comm: b"nft",
+        };
+        let hdr = |m: &[u8]| {
+            let ty = u16::from_le_bytes([m[4], m[5]]);
+            let flags = u16::from_le_bytes([m[6], m[7]]);
+            let seq = u32::from_le_bytes(m[8..12].try_into().unwrap());
+            let pid = u32::from_le_bytes(m[12..16].try_into().unwrap());
+            let fam = m.get(16).copied().unwrap_or(0);
+            let res_id = m
+                .get(18..20)
+                .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+            (ty, flags, seq, pid, fam, res_id)
+        };
+        let attrs = |items: &[(u16, &[u8])]| {
+            let mut out = Vec::new();
+            for &(t, v) in items {
+                a(&mut out, t, v);
+            }
+            out
+        };
+        let req = |op: u8, flags: u16, seq: u32, fam: u8, body: &[u8]| {
+            nfmsg(nft_type(op), NLM_F_REQUEST | flags, seq, 0, fam, 0, body)
+        };
+        let send = |msgs: &[Vec<u8>]| super::handle_with_notes(&ns, &root, &batch(msgs), &p);
+        let ops = |res: &HandleResult| res.notes.iter().map(|n| n.msg[4]).collect::<Vec<_>>();
+
+        // 1. Create table + chain + rule with NLM_F_ECHO | NLM_F_ACK:
+        //    echoes + NEWGEN arrive before NLMSG_ERROR acks, with res_id = generation (2).
+        let res = send(&[
+            req(
+                NEWTABLE,
+                NLM_F_CREATE | NLM_F_ECHO | NLM_F_ACK,
+                10,
+                2,
+                &attrs(&[(TABLE_NAME, &cstr(b"t"))]),
+            ),
+            req(
+                NEWCHAIN,
+                NLM_F_CREATE | NLM_F_ECHO | NLM_F_ACK,
+                11,
+                2,
+                &attrs(&[(CHAIN_TABLE, &cstr(b"t")), (CHAIN_NAME, &cstr(b"c"))]),
+            ),
+            req(
+                NEWRULE,
+                NLM_F_CREATE | NLM_F_APPEND | NLM_F_ECHO | NLM_F_ACK,
+                12,
+                2,
+                &attrs(&[(RULE_TABLE, &cstr(b"t")), (RULE_CHAIN, &cstr(b"c"))]),
+            ),
+        ]);
+        let reply_dgrams = drain_items(res.replies, 4096);
+        assert_eq!(reply_dgrams.len(), 7); // 3 echoes + NEWGEN + 3 acks
+        assert_eq!(res.notes.len(), 4); // NEWTABLE, NEWCHAIN, NEWRULE, NEWGEN
+        assert!(res.notes.iter().all(|n| n.echo));
+        // Echoes come first, followed by NEWGEN, then NLMSG_ERROR acks.
+        assert_eq!(
+            hdr(&reply_dgrams[0]),
+            (nft_type(NEWTABLE), NLM_F_CREATE, 10, 77, 2, 2)
+        );
+        assert_eq!(
+            hdr(&reply_dgrams[1]),
+            (nft_type(NEWCHAIN), NLM_F_CREATE, 11, 77, 2, 2)
+        );
+        assert_eq!(
+            hdr(&reply_dgrams[2]),
+            (nft_type(NEWRULE), NLM_F_CREATE | NLM_F_APPEND, 12, 77, 2, 2)
+        );
+        assert_eq!(hdr(&reply_dgrams[3]), (nft_type(NEWGEN), 0, 10, 77, 0, 2));
+        let gen_attrs: Vec<(u16, Vec<u8>)> = crate::route::attrs(&reply_dgrams[3][20..])
+            .into_iter()
+            .map(|(t, d)| (t, d.to_vec()))
+            .collect();
+        assert_eq!(find(&gen_attrs, GEN_ID), &be32(2));
+        assert_eq!(find(&gen_attrs, GEN_PROC_PID), &be32(1234));
+        assert_eq!(find(&gen_attrs, GEN_PROC_NAME), &cstr(b"nft"));
+        for (idx, seq) in [(4, 10), (5, 11), (6, 12)] {
+            assert_eq!(
+                u16::from_le_bytes([reply_dgrams[idx][4], reply_dgrams[idx][5]]),
+                NLMSG_ERROR
+            );
+            assert_eq!(
+                u32::from_le_bytes(reply_dgrams[idx][8..12].try_into().unwrap()),
+                seq
+            );
+            assert_eq!(
+                i32::from_le_bytes(reply_dgrams[idx][16..20].try_into().unwrap()),
+                0
+            );
+        }
+
+        // 2. Replace rule emits DELRULE + NEWRULE + NEWGEN; without NLM_F_ECHO, replies stay
+        //    empty while monitor notes still fire.
+        let rep = attrs(&[
+            (RULE_TABLE, &cstr(b"t")),
+            (RULE_CHAIN, &cstr(b"c")),
+            (RULE_HANDLE, &be64(2)),
+        ]);
+        let res = send(&[req(NEWRULE, NLM_F_REPLACE, 20, 2, &rep)]);
+        assert!(res.replies.is_empty());
+        assert_eq!(res.notes.len(), 3);
+        assert!(res.notes.iter().all(|n| !n.echo));
+        assert_eq!(
+            hdr(&res.notes[0].msg),
+            (nft_type(DELRULE), NLM_F_APPEND, 20, 77, 2, 3)
+        );
+        assert_eq!(
+            hdr(&res.notes[1].msg),
+            (nft_type(NEWRULE), NLM_F_APPEND, 20, 77, 2, 3)
+        );
+        assert_eq!(hdr(&res.notes[2].msg), (nft_type(NEWGEN), 0, 20, 77, 0, 3));
+
+        // 3. Set + elements + flush set + flush ruleset cascade.
+        let sp = attrs(&[
+            (SET_TABLE, &cstr(b"t")),
+            (SET_NAME, &cstr(b"s")),
+            (SET_KEY_LEN, &be32(4)),
+        ]);
+        let elem1 = attrs(&[(SET_ELEM_KEY, &value(&[10, 0, 0, 1]))]);
+        let elem2 = attrs(&[(SET_ELEM_KEY, &value(&[10, 0, 0, 2]))]);
+        let elist = attrs(&[(LIST_ELEM, &elem1), (LIST_ELEM, &elem2)]);
+        let ep = attrs(&[
+            (SET_ELEM_LIST_TABLE, &cstr(b"t")),
+            (SET_ELEM_LIST_SET, &cstr(b"s")),
+            (SET_ELEM_LIST_ELEMENTS, &elist),
+        ]);
+        let res = send(&[
+            req(NEWSET, NLM_F_CREATE | NLM_F_ECHO, 30, 2, &sp),
+            req(NEWSETELEM, NLM_F_CREATE | NLM_F_ECHO, 31, 2, &ep),
+        ]);
+        assert_eq!(ops(&res), [NEWSET, NEWSETELEM, NEWSETELEM, NEWGEN]);
+        assert_eq!(drain_items(res.replies, 4096).len(), 4);
+
+        // Flush set emits one DELSETELEM per element + NEWGEN.
+        let fp = attrs(&[
+            (SET_ELEM_LIST_TABLE, &cstr(b"t")),
+            (SET_ELEM_LIST_SET, &cstr(b"s")),
+        ]);
+        let res = send(&[req(DELSETELEM, 0, 32, 2, &fp)]);
+        assert_eq!(ops(&res), [DELSETELEM, DELSETELEM, NEWGEN]);
+
+        // 4. Failed batch emits zero echoes, zero monitor notes, and does not advance generation.
+        let gen_before = generation(&ns);
+        let res = send(&[
+            req(
+                NEWTABLE,
+                NLM_F_CREATE | NLM_F_ECHO,
+                40,
+                2,
+                &attrs(&[(TABLE_NAME, &cstr(b"t2"))]),
+            ),
+            req(
+                NEWCHAIN,
+                NLM_F_CREATE | NLM_F_ECHO,
+                41,
+                2,
+                &attrs(&[(CHAIN_TABLE, &cstr(b"missing")), (CHAIN_NAME, &cstr(b"x"))]),
+            ),
+        ]);
+        assert!(res.notes.is_empty());
+        assert_eq!(errors(&drain_items(res.replies, 4096)), [Errno::ENOENT.0]);
+        assert_eq!(generation(&ns), gen_before);
+
+        // 5. Flush ruleset cascades DELRULE -> DELSET -> DELCHAIN -> DELTABLE -> NEWGEN.
+        let res = send(&[req(DELTABLE, 0, 50, 0, &[])]);
+        assert_eq!(ops(&res), [DELRULE, DELSET, DELCHAIN, DELTABLE, NEWGEN]);
+
+        // 6. NetlinkSocket::notify_proto delivers NFNLGRP_NFTABLES only to subscribed
+        //    NETLINK_NETFILTER sockets (not NETLINK_ROUTE).
+        let mut mon = crate::net::NetlinkSocket::new(crate::net::NETLINK_NETFILTER, 3);
+        let mut rtnl = crate::net::NetlinkSocket::new(crate::net::NETLINK_ROUTE, 3);
+        mon.groups = Some(1 << (NFNLGRP_NFTABLES - 1));
+        rtnl.groups = Some(1 << (NFNLGRP_NFTABLES - 1));
+        assert!(!rtnl.notify_proto(
+            crate::net::NETLINK_NETFILTER,
+            NFNLGRP_NFTABLES,
+            &res.notes[0].msg
+        ));
+        assert!(mon.notify_proto(
+            crate::net::NETLINK_NETFILTER,
+            NFNLGRP_NFTABLES,
+            &res.notes[0].msg
+        ));
+        assert_eq!(
+            mon.dequeue(4096, false),
+            Some((res.notes[0].msg.clone(), NFNLGRP_NFTABLES))
         );
     }
 }

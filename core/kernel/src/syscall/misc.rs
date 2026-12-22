@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use super::{IO_CHUNK, SysResult, get, put, read_timespec, write_pair};
 use crate::cred::{cap, secbit};
 use crate::errno::Errno;
-use crate::futex::{Enqueued, Key};
+use crate::futex::{Enqueued, Key, futex2_private, futex2_u32, futex2_wake_count, parse_waitv};
 use crate::itimer::{CpuTimer, Expiry, ITimer};
 use crate::kernel::{Cx, Tid, wake};
 use crate::klog;
+use crate::mm::mdwe;
 use crate::process::{RLIM_NLIMITS, RLIMIT_NOFILE, Rusage, Signal};
 use crate::uaccess::UserSlice;
 
@@ -70,6 +71,17 @@ const PR_SET_CHILD_SUBREAPER: i32 = 36;
 const PR_GET_CHILD_SUBREAPER: i32 = 37;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const PR_GET_NO_NEW_PRIVS: i32 = 39;
+const PR_SET_MDWE: i32 = 65;
+const PR_GET_MDWE: i32 = 66;
+const PR_SET_MEMORY_MERGE: i32 = 67;
+const PR_GET_MEMORY_MERGE: i32 = 68;
+const PR_SET_VMA: i32 = 0x5356_4d41;
+const PR_SET_VMA_ANON_NAME: u64 = 0;
+const ANON_VMA_NAME_MAX_LEN: usize = 80;
+const PR_GET_SHADOW_STACK_STATUS: i32 = 74;
+const PR_SET_SHADOW_STACK_STATUS: i32 = 75;
+const PR_LOCK_SHADOW_STACK_STATUS: i32 = 76;
+const PR_GET_AUXV: i32 = 0x4155_5856;
 /// The highest capability number (`CAP_CHECKPOINT_RESTORE`).
 const CAP_LAST_CAP: u64 = 40;
 
@@ -78,7 +90,7 @@ const GRND_RANDOM: u32 = 2;
 const GRND_INSECURE: u32 = 4;
 
 /// The kernel version `uname -r` reports, that is, the ABI contract (the kernel/signal map).
-const RELEASE: &[u8] = b"6.1.0-appine";
+const RELEASE: &[u8] = b"6.12.0-appine";
 
 pub(super) fn futex(
     cx: &mut Cx<'_>,
@@ -117,9 +129,7 @@ pub(super) fn futex(
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if cmd == FUTEX_WAIT { u32::MAX } else { val3 };
-            if bitset == 0 {
-                return Err(Errno::EINVAL);
-            }
+            check_bitset(bitset)?;
             // FUTEX_WAIT's timeout is relative (CLOCK_MONOTONIC), WAIT_BITSET's is absolute
             let deadline = match (timeout, early) {
                 (0, _) => None,
@@ -138,13 +148,11 @@ pub(super) fn futex(
                     })
                 }
             };
-            futex_wait(cx, (uaddr, private, val, bitset), deadline)
+            futex_wait_inner(cx, (uaddr, private, val, bitset), deadline, true)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
             let bitset = if cmd == FUTEX_WAKE { u32::MAX } else { val3 };
-            if bitset == 0 {
-                return Err(Errno::EINVAL);
-            }
+            check_bitset(bitset)?;
             let key = futex_key(cx, uaddr, private)?;
             Ok(cx.shared.futexes().wake(key, wake_count(val), bitset) as u64)
         }
@@ -157,12 +165,14 @@ pub(super) fn futex(
             }
             let key = futex_key(cx, uaddr, private)?;
             let key2 = futex_key(cx, uaddr2, private)?;
-            let mut futexes = cx.shared.futexes();
-            if cmd == FUTEX_CMP_REQUEUE && u32::from_le_bytes(get(cx, uaddr)?) != val3 {
-                return Err(Errno::EAGAIN);
-            }
             // In REQUEUE the fourth argument is the number to requeue, not a timeout
-            let n = futexes.requeue(key, val, key2, timeout as u32);
+            let n = cx
+                .shared
+                .futexes()
+                .requeue_if(key, val, key2, timeout as u32, || {
+                    Ok(cmd != FUTEX_CMP_REQUEUE || u32::from_le_bytes(get(cx, uaddr)?) == val3)
+                })?
+                .ok_or(Errno::EAGAIN)?;
             Ok(n as u64)
         }
         // LOCK_PI's timeout is absolute on CLOCK_REALTIME, LOCK_PI2's on CLOCK_MONOTONIC unless
@@ -188,6 +198,14 @@ pub(super) fn futex(
             crate::stub::hit(cx, crate::stub::Stub::Futex(cmd));
             Err(Errno::ENOSYS)
         }
+    }
+}
+
+fn check_bitset(bitset: u32) -> Result<(), Errno> {
+    if bitset == 0 {
+        Err(Errno::EINVAL)
+    } else {
+        Ok(())
     }
 }
 
@@ -222,74 +240,74 @@ fn futex_wake_op(
     if encoded >> 28 & FUTEX_OP_OPARG_SHIFT != 0 {
         oparg = 1 << (oparg & 31);
     }
-    let mut futexes = cx.shared.futexes();
-    let mm = cx.mm();
-    let word = crate::futex::writable_word(&mm, uaddr2).ok_or(Errno::EFAULT)?;
-    // FUTEX_OP_SET, ADD, OR, ANDN, XOR
-    let apply = |old: i32| match op {
-        0 => Some(oparg),
-        1 => Some(old.wrapping_add(oparg)),
-        2 => Some(old | oparg),
-        3 => Some(old & !oparg),
-        4 => Some(old ^ oparg),
-        _ => None,
-    };
-    let old = word
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-            apply(v as i32).map(|n| n as u32)
-        })
-        .map_err(|_| Errno::ENOSYS)? as i32;
-    // FUTEX_OP_CMP_EQ, NE, LT, LE, GT, GE
-    let matched = match cmp {
-        0 => old == cmparg,
-        1 => old != cmparg,
-        2 => old < cmparg,
-        3 => old <= cmparg,
-        4 => old > cmparg,
-        5 => old >= cmparg,
-        _ => return Err(Errno::ENOSYS),
-    };
-    let mut woken = futexes.wake(key, wake_count(nr), u32::MAX);
-    if matched {
-        woken += futexes.wake(key2, wake_count(nr2), u32::MAX);
-    }
+    let woken = cx
+        .shared
+        .futexes()
+        .wake_op(key, wake_count(nr), key2, wake_count(nr2), || {
+            let mm = cx.mm();
+            let word = crate::futex::writable_word(&mm, uaddr2).ok_or(Errno::EFAULT)?;
+            // FUTEX_OP_SET, ADD, OR, ANDN, XOR
+            let apply = |old: i32| match op {
+                0 => Some(oparg),
+                1 => Some(old.wrapping_add(oparg)),
+                2 => Some(old | oparg),
+                3 => Some(old & !oparg),
+                4 => Some(old ^ oparg),
+                _ => None,
+            };
+            let old = word
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    apply(v as i32).map(|n| n as u32)
+                })
+                .map_err(|_| Errno::ENOSYS)? as i32;
+            // FUTEX_OP_CMP_EQ, NE, LT, LE, GT, GE
+            match cmp {
+                0 => Ok(old == cmparg),
+                1 => Ok(old != cmparg),
+                2 => Ok(old < cmparg),
+                3 => Ok(old <= cmparg),
+                4 => Ok(old > cmparg),
+                5 => Ok(old >= cmparg),
+                _ => Err(Errno::ENOSYS),
+            }
+        })?;
     Ok(woken as u64)
 }
 
-/// A futex wait (Linux's `futex_wait`): while `*uaddr` is `val`, waits until woken, `deadline`, or
-/// interrupted. When interrupted without a timeout the result is ERESTARTSYS; with a timeout it
-/// records the deadline and returns ERESTART_RESTARTBLOCK: without a handler, restart_syscall
-/// goes on waiting until the original deadline (after a stop and continue, or a cgroup freeze and
-/// thaw, the wait does not start over), and with a handler it is EINTR (even with SA_RESTART).
-fn futex_wait(
+/// Compares and registers under the bucket lock. Classic timed waits save their deadline
+/// in a restart block. Futex2 waits can restart the syscall with its absolute timeout.
+fn futex_wait_inner(
     cx: &mut Cx<'_>,
     (uaddr, private, val, bitset): (u64, bool, u32, u32),
     deadline: Option<Expiry>,
+    restart_block: bool,
 ) -> SysResult {
     let key = futex_key(cx, uaddr, private)?;
     let shared = cx.shared;
-    // No-BKL wakes (syscall::fast) also take the futex lock, so nothing is missed between
+    // No-BKL wakes (syscall::fast) also take the bucket lock, so nothing is missed between
     // checking the value and registering
-    let id = {
-        let mut futexes = shared.futexes();
-        if u32::from_le_bytes(get(cx, uaddr)?) != val {
-            return Err(Errno::EAGAIN);
-        }
-        futexes.enqueue(key, bitset, cx.task.event.clone())
+    let Some(waiter) = shared
+        .futexes()
+        .enqueue_if(key, bitset, cx.task.event.clone(), || {
+            Ok(u32::from_le_bytes(get(cx, uaddr)?) == val)
+        })?
+    else {
+        return Err(Errno::EAGAIN);
     };
-    let waiting = Enqueued::new(shared, [id]);
+    let waiting = Enqueued::new(shared, [waiter]);
     crate::bug::trap(crate::bug::Trap::FutexWait, cx.tgid());
     loop {
-        if !shared.futexes().is_queued(id) {
+        if waiting.woken_index().is_some() {
             waiting.leave();
             return Ok(0);
         }
         let err = if deadline.is_some_and(Expiry::passed) {
             Some(Errno::ETIMEDOUT)
         } else if cx.interrupted() {
-            Some(match deadline {
-                Some(_) => Errno::ERESTART_RESTARTBLOCK,
-                None => Errno::ERESTARTSYS,
+            Some(if restart_block && deadline.is_some() {
+                Errno::ERESTART_RESTARTBLOCK
+            } else {
+                Errno::ERESTARTSYS
             })
         } else {
             cx.wait_alone(deadline.map(Expiry::instant)).err()
@@ -333,8 +351,7 @@ fn futex_lock_pi(
     let key = futex_key(cx, uaddr, private)?;
     let me = cx.pid_ns().vnr(cx.tid()).unwrap_or(0) as u32;
     let shared = cx.shared;
-    let id = {
-        let mut futexes = shared.futexes();
+    let waiter = shared.futexes().with_bucket(key, |bucket| {
         let mm = cx.mm();
         let word = crate::futex::writable_word(&mm, uaddr).ok_or(Errno::EFAULT)?;
         let mut cur = word.load(Ordering::SeqCst);
@@ -345,11 +362,11 @@ fn futex_lock_pi(
             }
             if owner == 0 {
                 let mut new = (cur & FUTEX_OWNER_DIED) | me;
-                if futexes.has_pi(key, None) {
+                if bucket.has_pi(key, None) {
                     new |= FUTEX_WAITERS;
                 }
                 match word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst) {
-                    Ok(_) => return Ok(0),
+                    Ok(_) => return Ok(None),
                     Err(v) => cur = v,
                 }
                 continue;
@@ -377,13 +394,16 @@ fn futex_lock_pi(
             tid: cx.tid(),
             addr: uaddr,
         };
-        futexes.enqueue_pi(key, cx.task.event.clone(), waiter)
+        Ok(Some(bucket.enqueue_pi(key, cx.task.event.clone(), waiter)))
+    })?;
+    let Some(waiter) = waiter else {
+        return Ok(0);
     };
-    let waiting = Enqueued::new(shared, [id]);
+    let waiting = Enqueued::new(shared, [waiter]);
     crate::bug::trap(crate::bug::Trap::FutexWait, cx.tgid());
     loop {
         // Dequeued: the lock was handed over
-        if !shared.futexes().is_queued(id) {
+        if waiting.woken_index().is_some() {
             waiting.leave();
             return Ok(0);
         }
@@ -410,34 +430,104 @@ fn futex_unlock_pi(cx: &mut Cx<'_>, uaddr: u64, private: bool) -> SysResult {
     use crate::futex::{FUTEX_TID_MASK, FUTEX_WAITERS};
     let key = futex_key(cx, uaddr, private)?;
     let me = cx.pid_ns().vnr(cx.tid()).unwrap_or(0) as u32;
-    let mut futexes = cx.shared.futexes();
-    let mm = cx.mm();
-    let word = crate::futex::writable_word(&mm, uaddr).ok_or(Errno::EFAULT)?;
-    let next = futexes.first_pi(key).and_then(|(id, w)| {
-        let tgid = cx.kr().tasks.get(&w.tid)?.tgid;
-        let tid = cx.kr().pid_ns_of(tgid).vnr(w.tid)?;
-        Some((id, FUTEX_WAITERS | tid as u32))
-    });
-    let mut cur = word.load(Ordering::SeqCst);
-    loop {
-        if cur & FUTEX_TID_MASK != me {
-            return Err(Errno::EPERM);
+    cx.shared.futexes().with_bucket(key, |bucket| {
+        let mm = cx.mm();
+        let word = crate::futex::writable_word(&mm, uaddr).ok_or(Errno::EFAULT)?;
+        let next = bucket.first_pi(key).and_then(|(id, w)| {
+            let tgid = cx.kr().tasks.get(&w.tid)?.tgid;
+            let tid = cx.kr().pid_ns_of(tgid).vnr(w.tid)?;
+            Some((id, FUTEX_WAITERS | tid as u32))
+        });
+        let mut cur = word.load(Ordering::SeqCst);
+        loop {
+            if cur & FUTEX_TID_MASK != me {
+                return Err(Errno::EPERM);
+            }
+            let new = next.map_or(0, |(_, v)| v);
+            match word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
         }
-        let new = next.map_or(0, |(_, v)| v);
-        match word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => break,
-            Err(v) => cur = v,
+        if let Some((id, _)) = next {
+            bucket.hand_over(id);
         }
-    }
-    if let Some((id, _)) = next {
-        futexes.hand_over(id);
-    }
-    Ok(0)
+        Ok(0)
+    })
 }
 
-/// Flags of `struct futex_waitv`: a 32-bit futex, and valid only within this process (we do not
-/// tell them apart).
-const FUTEX_32: u32 = 2;
+/// futex_wake(2) wakes waiters whose bitsets intersect the mask.
+pub(super) fn futex_wake(cx: &Cx<'_>, uaddr: u64, mask: u64, nr: i32, flags: u32) -> SysResult {
+    let private = futex2_private(flags)?;
+    let bitset = futex2_u32(mask)?;
+    check_bitset(bitset)?;
+    let key = futex_key(cx, uaddr, private)?;
+    Ok(cx.shared.futexes().wake(key, futex2_wake_count(nr), bitset) as u64)
+}
+
+/// futex_wait(2) waits for a masked wake with an optional absolute timeout.
+pub(super) fn futex_wait(
+    cx: &mut Cx<'_>,
+    uaddr: u64,
+    val: u64,
+    mask: u64,
+    flags: u32,
+    timeout: u64,
+    clock: i32,
+) -> SysResult {
+    let private = futex2_private(flags)?;
+    let val = futex2_u32(val)?;
+    let bitset = futex2_u32(mask)?;
+    let deadline = futex2_deadline(cx, timeout, clock)?;
+    check_bitset(bitset)?;
+    futex_wait_inner(cx, (uaddr, private, val, bitset), deadline, false)
+}
+
+/// futex_requeue(2) compares the source word before waking and moving waiters.
+pub(super) fn futex_requeue(
+    cx: &Cx<'_>,
+    waiters: u64,
+    flags: u32,
+    nr_wake: i32,
+    nr_requeue: i32,
+) -> SysResult {
+    check_waitv_args(waiters, flags)?;
+    let raw: [u8; 48] = get(cx, waiters)?;
+    let src = parse_waitv(raw.first_chunk().unwrap())?;
+    let dst = parse_waitv(raw.last_chunk().unwrap())?;
+    if src.private != dst.private || nr_wake < 0 || nr_requeue < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let key = futex_key(cx, src.uaddr, src.private)?;
+    let key2 = futex_key(cx, dst.uaddr, dst.private)?;
+    let n = cx
+        .shared
+        .futexes()
+        .requeue_if(key, nr_wake as u32, key2, nr_requeue as u32, || {
+            Ok(u32::from_le_bytes(get(cx, src.uaddr)?) == src.val)
+        })?
+        .ok_or(Errno::EAGAIN)?;
+    Ok(n as u64)
+}
+
+fn check_waitv_args(waiters: u64, flags: u32) -> Result<(), Errno> {
+    if flags != 0 || waiters == 0 {
+        Err(Errno::EINVAL)
+    } else {
+        Ok(())
+    }
+}
+
+fn futex2_deadline(cx: &Cx<'_>, timeout: u64, clock: i32) -> Result<Option<Expiry>, Errno> {
+    if timeout == 0 {
+        return Ok(None);
+    }
+    if !matches!(clock, CLOCK_MONOTONIC | CLOCK_REALTIME) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Some(expiry_in_ns(cx, clock, read_timespec(cx, timeout)?)?))
+}
+
 const FUTEX_PRIVATE_FLAG: u32 = 128;
 /// The most futexes futex_waitv waits on at once.
 const FUTEX_WAITV_MAX: u32 = 128;
@@ -452,54 +542,41 @@ pub(super) fn futex_waitv(
     timeout: u64,
     clock: i32,
 ) -> SysResult {
-    if flags != 0 || waiters == 0 || nr == 0 || nr > FUTEX_WAITV_MAX {
+    check_waitv_args(waiters, flags)?;
+    if nr == 0 || nr > FUTEX_WAITV_MAX {
         return Err(Errno::EINVAL);
     }
-    let deadline = match timeout {
-        0 => None,
-        _ if clock != CLOCK_MONOTONIC && clock != CLOCK_REALTIME => return Err(Errno::EINVAL),
-        addr => Some(expiry_in_ns(cx, clock, read_timespec(cx, addr)?)?),
-    };
-    // struct futex_waitv { u64 val; u64 uaddr; u32 flags; u32 __reserved; }
-    let mut keys = Vec::with_capacity(nr as usize);
-    for i in 0..nr as u64 {
-        let w: [u8; 24] = get(cx, waiters + i * 24)?;
-        let val = u64::from_le_bytes(w[..8].try_into().unwrap());
-        let uaddr = u64::from_le_bytes(w[8..16].try_into().unwrap());
-        let wflags = u32::from_le_bytes(w[16..20].try_into().unwrap());
-        let reserved = u32::from_le_bytes(w[20..].try_into().unwrap());
-        if wflags & !(FUTEX_32 | FUTEX_PRIVATE_FLAG) != 0 || wflags & FUTEX_32 == 0 || reserved != 0
-        {
-            return Err(Errno::EINVAL);
-        }
-        keys.push((
-            futex_key(cx, uaddr, wflags & FUTEX_PRIVATE_FLAG != 0)?,
-            uaddr,
-            val,
-        ));
+    let deadline = futex2_deadline(cx, timeout, clock)?;
+    let mut entries = Vec::with_capacity(nr as usize);
+    for i in 0..u64::from(nr) {
+        let addr = waiters.checked_add(i * 24).ok_or(Errno::EFAULT)?;
+        entries.push(parse_waitv(&get(cx, addr)?)?);
     }
-    // Holding the futex lock, so nobody can wake between checking the values and registering
+    // Linux copies and validates the whole vector before resolving any futex key.
+    let keys = entries
+        .iter()
+        .map(|w| futex_key(cx, w.uaddr, w.private))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Holding every affected bucket lock in ascending order, so nobody can wake between checking
+    // the values and registering
     let shared = cx.shared;
-    let ids: Vec<u64> = {
-        let mut futexes = shared.futexes();
-        for &(_, uaddr, val) in &keys {
-            if u64::from(u32::from_le_bytes(get(cx, uaddr)?)) != val {
-                return Err(Errno::EAGAIN);
+    let Some(waiters) = shared
+        .futexes()
+        .enqueue_many_if(&keys, &cx.task.event, || {
+            for w in &entries {
+                if u32::from_le_bytes(get(cx, w.uaddr)?) != w.val {
+                    return Ok(false);
+                }
             }
-        }
-        let event = &cx.task.event;
-        keys.iter()
-            .map(|&(key, ..)| futexes.enqueue(key, u32::MAX, event.clone()))
-            .collect()
+            Ok(true)
+        })?
+    else {
+        return Err(Errno::EAGAIN);
     };
-    let waiting = Enqueued::new(shared, ids);
+    let waiting = Enqueued::new(shared, waiters);
     crate::bug::trap(crate::bug::Trap::FutexWait, cx.tgid());
     let r = loop {
-        let woken = waiting
-            .ids()
-            .iter()
-            .position(|&id| !shared.futexes().is_queued(id));
-        if let Some(i) = woken {
+        if let Some(i) = waiting.woken_index() {
             break Ok(i as u64);
         }
         let err = if deadline.is_some_and(Expiry::passed) {
@@ -650,7 +727,7 @@ pub(super) fn restart_syscall(cx: &mut Cx<'_>) -> SysResult {
             val,
             bitset,
             deadline,
-        }) => futex_wait(cx, (uaddr, private, val, bitset), Some(deadline)),
+        }) => futex_wait_inner(cx, (uaddr, private, val, bitset), Some(deadline), true),
         None => Err(Errno::EINTR),
     }
 }
@@ -1029,10 +1106,9 @@ pub(crate) fn do_syslog(
 }
 
 /// Permissions (`check_syslog_permissions`), checked before the arguments: with `dmesg_restrict`
-/// 0 anyone may read all and ask for the buffer size; other actions (and every action with
-/// `dmesg_restrict` 1) need `CAP_SYSLOG` in the boot namespace; `CAP_SYS_ADMIN` alone also works,
-/// but the first time a warning is logged. `/proc/kmsg` was checked when opened, so later reads
-/// are not checked again (`from_proc`). Opening `/dev/kmsg` for reading is checked as read-all.
+/// 0 anyone may read all and ask for the buffer size. Restricted actions require `CAP_SYSLOG`
+/// in the boot namespace. `/proc/kmsg` checks at open and `/dev/kmsg` reads use the `READ_ALL`
+/// rule.
 pub(crate) fn check_syslog_permissions(cx: &Cx<'_>, kind: i32, from_proc: bool) -> SysResult {
     use syslog_action::*;
     if from_proc && kind != OPEN {
@@ -1042,27 +1118,11 @@ pub(crate) fn check_syslog_permissions(cx: &Cx<'_>, kind: i32, from_proc: bool) 
     if !restricted {
         return Ok(0);
     }
-    let cred = cx.cred();
-    if cred.capable(cap::SYSLOG) {
-        return Ok(0);
+    if cx.cred().capable(cap::SYSLOG) {
+        Ok(0)
+    } else {
+        Err(Errno::EPERM)
     }
-    if !cred.capable(cap::SYS_ADMIN) {
-        return Err(Errno::EPERM);
-    }
-    let log = cx.kr().klog.clone();
-    if !std::mem::replace(&mut log.borrow_mut().sys_admin_warned, true) {
-        let comm = crate::pseudo::comm_str(Some(cx.task), cx.tgid());
-        klog::printk(
-            &log,
-            klog::level::WARNING,
-            format_args!(
-                "printk: {comm} ({}): Attempt to access syslog with CAP_SYS_ADMIN but no \
-                 CAP_SYSLOG (deprecated).",
-                cx.tid()
-            ),
-        );
-    }
-    Ok(0)
 }
 
 pub(super) fn gettimeofday(cx: &mut Cx<'_>, tv: u64, tz: u64) -> SysResult {
@@ -1247,6 +1307,9 @@ pub(super) fn prlimit(cx: &mut Cx<'_>, pid: i32, resource: u32, new: u64, old: u
     }
     if let Some(v) = new {
         group.borrow_mut().rlimits[resource as usize] = v;
+        if resource == RLIMIT_NOFILE {
+            cx.shared.fast_changed();
+        }
     }
     Ok(0)
 }
@@ -1279,6 +1342,7 @@ pub(super) fn prctl(cx: &mut Cx<'_>, option: i32, args: [u64; 4]) -> SysResult {
             let mut comm = [0u8; 16];
             comm[..raw.len()].copy_from_slice(&raw);
             cx.task.comm.set(comm);
+            cx.kr().console_meta_changed();
             Ok(0)
         }
         PR_GET_NAME => put(cx, arg, cx.task.comm.get()).map(|()| 0),
@@ -1404,9 +1468,58 @@ pub(super) fn prctl(cx: &mut Cx<'_>, option: i32, args: [u64; 4]) -> SysResult {
                 _ => Err(Errno::ENODEV),
             }
         }
-        // Options handled above whose arguments were refused
-        PR_SET_DUMPABLE | PR_SET_NO_NEW_PRIVS | PR_SET_KEEPCAPS | PR_CAPBSET_READ
-        | PR_SET_TIMING => Err(Errno::EINVAL),
+        PR_SET_MDWE => {
+            unused(1)?;
+            if arg & !u64::from(mdwe::REFUSE_EXEC_GAIN | mdwe::NO_INHERIT) != 0
+                || arg == u64::from(mdwe::NO_INHERIT)
+            {
+                return Err(Errno::EINVAL);
+            }
+            let mut mm = cx.mm_mut();
+            if mm.mdwe_refuse_exec_gain() && arg != u64::from(mm.mdwe) {
+                return Err(Errno::EPERM);
+            }
+            mm.mdwe = arg as u8;
+            Ok(0)
+        }
+        PR_GET_MDWE => {
+            unused(0)?;
+            Ok(u64::from(cx.mm().mdwe))
+        }
+        PR_SET_MEMORY_MERGE => {
+            unused(1)?;
+            cx.mm_mut().memory_merge = arg != 0;
+            Ok(0)
+        }
+        PR_GET_MEMORY_MERGE => {
+            unused(0)?;
+            Ok(u64::from(cx.mm().memory_merge))
+        }
+        PR_SET_VMA => set_vma_name(cx, args),
+        PR_GET_AUXV => {
+            unused(2)?;
+            let auxv = cx.mm().auxv.clone();
+            let total = std::mem::size_of_val(&*auxv);
+            let len = (args[1] as usize).min(total);
+            if len > 0 {
+                let bytes: Vec<_> = auxv
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take(len)
+                    .collect();
+                cx.write_user(UserSlice::new(arg, len), &bytes)?;
+            }
+            Ok(total as u64)
+        }
+        // Options with refused arguments, and arm64 GCS operations unavailable in Linux 6.12.
+        PR_SET_DUMPABLE
+        | PR_SET_NO_NEW_PRIVS
+        | PR_SET_KEEPCAPS
+        | PR_CAPBSET_READ
+        | PR_SET_TIMING
+        | PR_GET_SHADOW_STACK_STATUS
+        | PR_SET_SHADOW_STACK_STATUS
+        | PR_LOCK_SHADOW_STACK_STATUS => Err(Errno::EINVAL),
         _ => {
             crate::stub::hit(cx, crate::stub::Stub::Prctl(option));
             Err(Errno::EINVAL)
@@ -1422,6 +1535,44 @@ pub(super) fn personality(cx: &mut Cx<'_>, persona: u32) -> SysResult {
         g.personality = persona;
     }
     Ok(old as u64)
+}
+
+fn set_vma_name(cx: &mut Cx<'_>, args: [u64; 4]) -> SysResult {
+    use appine_engine::PAGE_SIZE;
+    let [cmd, addr, len, ptr] = args;
+    if cmd != PR_SET_VMA_ANON_NAME {
+        return Err(Errno::EINVAL);
+    }
+    let name = if ptr == 0 {
+        None
+    } else {
+        let mut buf = [0; ANON_VMA_NAME_MAX_LEN - 1];
+        let len = match cx
+            .mm()
+            .read_cstr_into(ptr, &mut buf, ANON_VMA_NAME_MAX_LEN - 1)
+        {
+            Ok(Some(len)) => len,
+            Err(Errno::ENAMETOOLONG) | Ok(None) => return Err(Errno::EINVAL),
+            Err(e) => return Err(e),
+        };
+        let bytes = &buf[..len];
+        if bytes
+            .iter()
+            .any(|&c| !(0x20..0x7f).contains(&c) || b"\\`$[]".contains(&c))
+        {
+            return Err(Errno::EINVAL);
+        }
+        Some(bytes.into())
+    };
+    if !addr.is_multiple_of(PAGE_SIZE) {
+        return Err(Errno::EINVAL);
+    }
+    let end = len
+        .checked_next_multiple_of(PAGE_SIZE)
+        .and_then(|n| addr.checked_add(n))
+        .ok_or(Errno::EINVAL)?;
+    cx.mm_mut().set_vma_anon_name(addr, end, name)?;
+    Ok(0)
 }
 
 /// getcpu(2): reports the first CPU in the affinity mask (threads are scheduled by the host, so
@@ -1515,7 +1666,9 @@ pub(super) fn membarrier(cx: &mut Cx<'_>, cmd: i32, flags: u32) -> SysResult {
     const REGISTER_PRIVATE_EXPEDITED: i32 = 16;
     const PRIVATE_EXPEDITED_SYNC_CORE: i32 = 32;
     const REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 64;
-    const SUPPORTED: i32 = GLOBAL
+    const GET_REGISTRATIONS: i32 = 1 << 9;
+    const SUPPORTED: i32 = GET_REGISTRATIONS
+        | GLOBAL
         | GLOBAL_EXPEDITED
         | REGISTER_GLOBAL_EXPEDITED
         | PRIVATE_EXPEDITED
@@ -1528,6 +1681,7 @@ pub(super) fn membarrier(cx: &mut Cx<'_>, cmd: i32, flags: u32) -> SysResult {
     let registered = cx.mm().membarrier;
     match cmd {
         QUERY => Ok(SUPPORTED as u64),
+        GET_REGISTRATIONS => Ok(registered as u64),
         REGISTER_GLOBAL_EXPEDITED
         | REGISTER_PRIVATE_EXPEDITED
         | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
@@ -1624,6 +1778,539 @@ pub(super) fn add_offset((sec, nsec): (i64, i64), offset: i64) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::super::unix::tests::with_test_cx;
+    use crate::futex::{
+        FUTEX2_PRIVATE, FUTEX2_SIZE_U8, FUTEX2_SIZE_U16, FUTEX2_SIZE_U32, FUTEX2_SIZE_U64,
+    };
+
+    const PRIVATE_U32: u32 = FUTEX2_SIZE_U32 | FUTEX2_PRIVATE;
+    const TOO_WIDE: u64 = 1 << 32;
+    const BAD_PTR: u64 = 1;
+    const BAD_CLOCK: i32 = 999;
+
+    #[test]
+    fn membarrier_registrations_and_merge_policy_are_per_mm() {
+        crate::syscall::fs::tests::with_guest(0, |cx, _, _| {
+            assert_ne!(membarrier(cx, 0, 0).unwrap() & 512, 0);
+            assert_eq!(membarrier(cx, 512, 0), Ok(0));
+            for cmd in [4, 16, 64] {
+                assert_eq!(membarrier(cx, cmd, 0), Ok(0));
+            }
+            assert_eq!(membarrier(cx, 512, 0), Ok(84));
+            assert_eq!(membarrier(cx, 512, 1), Err(Errno::EINVAL));
+            assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, [0; 4]), Ok(0));
+            for i in 0..4 {
+                let mut bad = [0; 4];
+                bad[i] = 1;
+                assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, bad), Err(Errno::EINVAL));
+                if i > 0 {
+                    assert_eq!(prctl(cx, PR_SET_MEMORY_MERGE, bad), Err(Errno::EINVAL));
+                }
+            }
+            assert_eq!(prctl(cx, PR_SET_MEMORY_MERGE, [42, 0, 0, 0]), Ok(0));
+            assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, [0; 4]), Ok(1));
+            let child = cx.mm_mut().fork().unwrap();
+            assert!(child.borrow().memory_merge);
+            prctl(cx, PR_SET_MEMORY_MERGE, [0; 4]).unwrap();
+            assert!(child.borrow().memory_merge);
+            assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, [0; 4]), Ok(0));
+        });
+    }
+
+    #[test]
+    fn prctl_anon_name_validates_range_and_nul_terminated_ascii() {
+        use appine_engine::PAGE_SIZE;
+        crate::syscall::fs::tests::with_guest(0, |cx, addr, _| {
+            let set = |cx: &mut Cx<'_>, len, ptr| prctl(cx, PR_SET_VMA, [0, addr, len, ptr]);
+            for args in [
+                [1, addr, 0, 0],
+                [0, addr + 1, 0, 0],
+                [0, addr, u64::MAX, 0],
+                [0, u64::MAX - PAGE_SIZE + 1, PAGE_SIZE, 0],
+            ] {
+                assert_eq!(prctl(cx, PR_SET_VMA, args), Err(Errno::EINVAL));
+            }
+            assert_eq!(
+                prctl(cx, PR_SET_VMA, [0, 1 << 48, 1, 0]),
+                Err(Errno::ENOMEM)
+            );
+            assert_eq!(
+                prctl(cx, PR_SET_VMA, [0, addr + 1, 0, 1]),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(set(cx, 0, 1), Err(Errno::EFAULT));
+            let ptr = addr + 2 * PAGE_SIZE - 80;
+            put(cx, ptr, [b'x'; 80]).unwrap();
+            assert_eq!(set(cx, 0, ptr), Err(Errno::EINVAL));
+            put(cx, ptr + 79, [0]).unwrap();
+            assert_eq!(set(cx, 0, ptr), Ok(0));
+            assert_eq!(set(cx, 1, ptr), Ok(0));
+            assert_eq!(cx.mm().regions()[0].name.as_ref().unwrap().len(), 86);
+            for c in [b'\\', b'`', b'$', b'[', b']', 1, 0x1f, 0x7f, 0xff] {
+                put(cx, ptr, [c, 0]).unwrap();
+                assert_eq!(set(cx, 0, ptr), Err(Errno::EINVAL));
+            }
+        });
+    }
+
+    #[test]
+    fn prctl_anon_name_distinguishes_empty_from_null() {
+        use crate::mm::flags;
+        use crate::syscall::{fs::tests::with_guest, mem};
+        use appine_engine::{PAGE_SIZE, prot};
+
+        with_guest(0, |cx, ptr, _| {
+            put(cx, ptr, *b"jit\0").unwrap();
+            for (kind, unnamed, named, empty) in [
+                (flags::MAP_PRIVATE, None, "[anon:jit]", "[anon:]"),
+                (
+                    flags::MAP_SHARED,
+                    Some("/dev/zero (deleted)"),
+                    "[anon_shmem:jit]",
+                    "[anon_shmem:]",
+                ),
+            ] {
+                let addr = mem::mmap(
+                    cx,
+                    0,
+                    PAGE_SIZE,
+                    prot::READ,
+                    kind | flags::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+                .unwrap();
+                let label = |cx: &Cx<'_>| {
+                    cx.mm()
+                        .regions()
+                        .into_iter()
+                        .find(|r| r.start <= addr && addr < r.end)
+                        .unwrap()
+                        .name
+                };
+                assert_eq!(label(cx).as_deref(), unnamed.map(str::as_bytes));
+                for (name, expected) in [(ptr, Some(named)), (ptr + 3, Some(empty)), (0, unnamed)] {
+                    assert_eq!(prctl(cx, PR_SET_VMA, [0, addr, PAGE_SIZE, name]), Ok(0));
+                    assert_eq!(label(cx).as_deref(), expected.map(str::as_bytes));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn prctl_mdwe_validates_the_full_mask_and_is_sticky() {
+        let refuse = u64::from(mdwe::REFUSE_EXEC_GAIN);
+        let no_inherit = u64::from(mdwe::NO_INHERIT);
+        for flags in [refuse, refuse | no_inherit] {
+            with_test_cx(|cx, _| {
+                assert_eq!(prctl(cx, PR_GET_MDWE, [0; 4]), Ok(0));
+                for index in 0..4 {
+                    let mut args = [0; 4];
+                    args[index] = 1;
+                    assert_eq!(prctl(cx, PR_GET_MDWE, args), Err(Errno::EINVAL));
+                    if index > 0 {
+                        args[0] = flags;
+                        assert_eq!(prctl(cx, PR_SET_MDWE, args), Err(Errno::EINVAL));
+                    }
+                }
+                let mut set = |f| prctl(cx, PR_SET_MDWE, [f, 0, 0, 0]);
+                for invalid in [no_inherit, 4, flags | (1 << 48)] {
+                    assert_eq!(set(invalid), Err(Errno::EINVAL));
+                }
+                assert_eq!(set(0), Ok(0));
+                assert_eq!(set(flags), Ok(0));
+                assert_eq!(set(flags), Ok(0));
+                assert_eq!(set(0), Err(Errno::EPERM));
+                assert_eq!(set(flags ^ no_inherit), Err(Errno::EPERM));
+                assert_eq!(set(no_inherit), Err(Errno::EINVAL));
+                assert_eq!(prctl(cx, PR_GET_MDWE, [0; 4]), Ok(flags));
+            });
+        }
+    }
+
+    #[test]
+    fn mdwe_refuses_writable_executable_shm_attachments() {
+        use crate::ipc::IPC_PRIVATE;
+        use crate::syscall::{fs::tests::with_guest, ipc};
+        use appine_engine::{PAGE_SIZE, prot};
+
+        const SHM_RDONLY: i32 = 0o10000;
+        const SHM_EXEC: i32 = 0o100000;
+        with_guest(1000, |cx, _, _| {
+            let data = ipc::shmget(cx, IPC_PRIVATE, PAGE_SIZE, 0o600).unwrap() as i32;
+            let code = ipc::shmget(cx, IPC_PRIVATE, PAGE_SIZE, 0o700).unwrap() as i32;
+            assert_eq!(
+                ipc::shmat(cx, data, 0, SHM_EXEC | SHM_RDONLY),
+                Err(Errno::EACCES)
+            );
+            let rwx = ipc::shmat(cx, code, 0, SHM_EXEC).unwrap();
+            ipc::shmdt(cx, rwx).unwrap();
+
+            let refuse = u64::from(mdwe::REFUSE_EXEC_GAIN);
+            assert_eq!(prctl(cx, PR_SET_MDWE, [refuse, 0, 0, 0]), Ok(0));
+            assert_eq!(ipc::shmat(cx, code, 0, SHM_EXEC), Err(Errno::EACCES));
+            let rx = ipc::shmat(cx, code, 0, SHM_EXEC | SHM_RDONLY).unwrap();
+            let region = cx
+                .mm()
+                .regions()
+                .into_iter()
+                .find(|r| r.start == rx)
+                .unwrap();
+            assert_eq!(region.prot, prot::READ | prot::EXEC);
+        });
+    }
+
+    #[test]
+    fn prctl_get_auxv_returns_full_size_and_copies_only_the_prefix() {
+        use crate::syscall::fs::tests::with_guest;
+        with_guest(0, |cx, addr, _| {
+            let words = [6u64, appine_engine::PAGE_SIZE, 0, 0];
+            cx.mm_mut().auxv = words.into();
+            let expected: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let total = expected.len() as u64;
+            assert_eq!(prctl(cx, PR_GET_AUXV, [BAD_PTR, 0, 0, 0]), Ok(total));
+            assert_eq!(prctl(cx, PR_GET_AUXV, [0, 1, 0, 0]), Err(Errno::EFAULT));
+            for size in [1, 11, total, u64::MAX] {
+                let sentinel = [0xa5; 40];
+                put(cx, addr, sentinel).unwrap();
+                assert_eq!(prctl(cx, PR_GET_AUXV, [addr, size, 0, 0]), Ok(total));
+                let len = size.min(total) as usize;
+                let bytes = get::<40>(cx, addr).unwrap();
+                assert_eq!(&bytes[..len], &expected[..len]);
+                assert_eq!(&bytes[len..], &sentinel[len..]);
+            }
+            for args in [[0, 1, 1, 0], [0, 1, 0, 1]] {
+                assert_eq!(prctl(cx, PR_GET_AUXV, args), Err(Errno::EINVAL));
+            }
+        });
+    }
+
+    #[test]
+    fn arm64_shadow_stack_prctls_return_einval_without_a_stub_hit() {
+        with_test_cx(|cx, _| {
+            for op in [
+                PR_GET_SHADOW_STACK_STATUS,
+                PR_SET_SHADOW_STACK_STATUS,
+                PR_LOCK_SHADOW_STACK_STATUS,
+            ] {
+                assert_eq!(prctl(cx, op, [0; 4]), Err(Errno::EINVAL));
+            }
+            assert!(crate::stub::top(cx.kr()).is_empty());
+        });
+    }
+
+    #[test]
+    fn execve_inherits_mdwe_unless_no_inherit_is_set() {
+        use crate::syscall::fs::tests::{with_guest, write_cstr};
+        use std::os::unix::fs::FileExt;
+
+        let refuse = u64::from(mdwe::REFUSE_EXEC_GAIN);
+        let no_inherit = u64::from(mdwe::NO_INHERIT);
+        for (flags, expected) in [(refuse, refuse), (refuse | no_inherit, 0)] {
+            with_guest(0, |cx, addr, cpu| {
+                // The vDSO is a self-contained AArch64 ELF image with no interpreter.
+                let (_, file) = cx
+                    .vfs()
+                    .unwrap()
+                    .store()
+                    .create_file(crate::vfs::store::ROOT, b"program", 0o755, 0, 0)
+                    .unwrap();
+                file.write_all_at(crate::vdso::image(), 0).unwrap();
+                write_cstr(cx, addr, b"/program");
+                assert_eq!(prctl(cx, PR_SET_MDWE, [flags, 0, 0, 0]), Ok(0));
+                prctl(cx, PR_SET_MEMORY_MERGE, [1, 0, 0, 0]).unwrap();
+                let mut opens = crate::syscall::inotify::ExecOpens::default();
+                assert_eq!(
+                    crate::syscall::proc::execve(cx, cpu, addr, 0, 0, &mut opens),
+                    Ok(false)
+                );
+                assert_eq!(prctl(cx, PR_GET_MDWE, [0; 4]), Ok(expected));
+                assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, [0; 4]), Ok(1));
+            });
+        }
+    }
+
+    fn futex_page(cx: &mut Cx<'_>) -> u64 {
+        use crate::mm::flags::{MAP_ANONYMOUS, MAP_PRIVATE};
+        use appine_engine::{PAGE_SIZE, prot};
+        cx.mm_mut()
+            .mmap(
+                0,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                MAP_ANONYMOUS | MAP_PRIVATE,
+                None,
+            )
+            .unwrap()
+    }
+
+    fn write_entry(cx: &Cx<'_>, ptr: u64, addr: u64, val: u64, flags: u32, reserved: u32) {
+        let mut raw = [0; 24];
+        raw[..8].copy_from_slice(&val.to_le_bytes());
+        raw[8..16].copy_from_slice(&addr.to_le_bytes());
+        raw[16..20].copy_from_slice(&flags.to_le_bytes());
+        raw[20..].copy_from_slice(&reserved.to_le_bytes());
+        put(cx, ptr, raw).unwrap();
+    }
+
+    #[test]
+    fn futex2_rejects_unsupported_flags_and_misalignment() {
+        const FUTEX2_NUMA: u32 = 0x04;
+        const FUTEX2_MPOL: u32 = 0x08;
+        with_test_cx(|cx, _| {
+            let word = futex_page(cx);
+            let vec = word + 16;
+            for (addr, flags) in [
+                (word, PRIVATE_U32 | FUTEX2_NUMA),
+                (word, PRIVATE_U32 | FUTEX2_MPOL),
+                (word, FUTEX2_SIZE_U8),
+                (word, FUTEX2_SIZE_U16),
+                (word, FUTEX2_SIZE_U64),
+                (word + 1, PRIVATE_U32),
+                (word + 2, PRIVATE_U32),
+            ] {
+                write_entry(cx, vec, addr, 1, flags, 0);
+                write_entry(cx, vec + 24, word, 0, flags, 0);
+                assert_eq!(futex_wake(cx, addr, 1, 0, flags), Err(Errno::EINVAL));
+                assert_eq!(
+                    futex_wait(cx, addr, 1, 1, flags, 0, BAD_CLOCK),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(futex_requeue(cx, vec, 0, 0, 0), Err(Errno::EINVAL));
+                assert_eq!(futex_waitv(cx, vec, 1, 0, 0, BAD_CLOCK), Err(Errno::EINVAL));
+            }
+        });
+    }
+
+    #[test]
+    fn futex2_wait_orders_validation_before_comparison_and_expiry() {
+        with_test_cx(|cx, task| {
+            let word = futex_page(cx);
+            let time = word + 8;
+            let vec = word + 32;
+            assert_eq!(
+                futex_wake(cx, word, TOO_WIDE, 1, PRIVATE_U32),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(futex_wake(cx, word, 0, 1, PRIVATE_U32), Err(Errno::EINVAL));
+            for (val, mask, flags, clock) in [
+                (0, 1, FUTEX2_SIZE_U8, CLOCK_REALTIME),
+                (TOO_WIDE, 1, PRIVATE_U32, CLOCK_REALTIME),
+                (0, TOO_WIDE, PRIVATE_U32, CLOCK_REALTIME),
+                (0, 1, PRIVATE_U32, BAD_CLOCK),
+            ] {
+                assert_eq!(
+                    futex_wait(cx, word, val, mask, flags, BAD_PTR, clock),
+                    Err(Errno::EINVAL)
+                );
+            }
+            for (addr, mask) in [(word, 0), (word + 1, 1)] {
+                assert_eq!(
+                    futex_wait(cx, addr, 0, mask, PRIVATE_U32, BAD_PTR, CLOCK_REALTIME),
+                    Err(Errno::EFAULT)
+                );
+            }
+            assert_eq!(
+                futex_wait(cx, word, 0, 0, PRIVATE_U32, 0, BAD_CLOCK),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(
+                futex_wait(cx, word, 1, 1, PRIVATE_U32, 0, BAD_CLOCK),
+                Err(Errno::EAGAIN)
+            );
+            assert_eq!(
+                futex_wait(cx, 0, 0, 1, PRIVATE_U32, 0, BAD_CLOCK),
+                Err(Errno::EFAULT)
+            );
+            write_pair(cx, time, 0, -1).unwrap();
+            assert_eq!(
+                futex_wait(cx, word, 1, 1, PRIVATE_U32, time, CLOCK_REALTIME),
+                Err(Errno::EINVAL)
+            );
+            write_pair(cx, time, 0, 0).unwrap();
+            for clock in [CLOCK_REALTIME, CLOCK_MONOTONIC] {
+                assert_eq!(
+                    futex_wait(cx, word, 1, 1, PRIVATE_U32, time, clock),
+                    Err(Errno::EAGAIN)
+                );
+                assert_eq!(
+                    futex_wait(cx, word, 0, 1, PRIVATE_U32, time, clock),
+                    Err(Errno::ETIMEDOUT)
+                );
+                for (val, err) in [
+                    (TOO_WIDE, Errno::EINVAL),
+                    (1, Errno::EAGAIN),
+                    (0, Errno::ETIMEDOUT),
+                ] {
+                    write_entry(cx, vec, word, val, PRIVATE_U32, 0);
+                    assert_eq!(futex_waitv(cx, vec, 1, 0, time, clock), Err(err));
+                }
+            }
+            task.killed.set(true);
+            write_pair(cx, time, i32::MAX.into(), 0).unwrap();
+            for timeout in [0, time] {
+                assert_eq!(
+                    futex_wait(cx, word, 0, 1, PRIVATE_U32, timeout, CLOCK_MONOTONIC),
+                    Err(Errno::ERESTARTSYS)
+                );
+                assert!(cx.t.restart.is_none());
+            }
+            assert_eq!(
+                futex(
+                    cx,
+                    word,
+                    FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG,
+                    0,
+                    time,
+                    0,
+                    1
+                ),
+                Err(Errno::ERESTART_RESTARTBLOCK)
+            );
+            assert!(matches!(cx.t.restart, Some(Restart::Futex { .. })));
+        });
+    }
+
+    #[test]
+    fn futex2_wake_counts_and_keys() {
+        with_test_cx(|cx, task| {
+            let word = futex_page(cx);
+            let key = futex_key(cx, word, true).unwrap();
+            for _ in 0..4 {
+                cx.shared.futexes().enqueue(key, 2, task.event.clone());
+            }
+            for (mask, nr, flags, expected) in [
+                (2, 2, FUTEX2_SIZE_U32, 0),
+                (1, 2, PRIVATE_U32, 0),
+                (2, 0, PRIVATE_U32, 0),
+                (2, -1, PRIVATE_U32, 1),
+                (2, 2, PRIVATE_U32, 2),
+                (2, 2, PRIVATE_U32, 1),
+            ] {
+                assert_eq!(futex_wake(cx, word, mask, nr, flags), Ok(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn futex2_requeue_checks_both_entries_and_compares_only_source() {
+        with_test_cx(|cx, task| {
+            let src = futex_page(cx);
+            let dst = src + 4;
+            let vec = src + 8;
+            assert_eq!(futex_requeue(cx, BAD_PTR, 1, 0, 0), Err(Errno::EINVAL));
+            assert_eq!(futex_requeue(cx, 0, 0, 0, 0), Err(Errno::EINVAL));
+            assert_eq!(futex_requeue(cx, BAD_PTR, 0, -1, 0), Err(Errno::EFAULT));
+            write_entry(cx, vec, src, 0, PRIVATE_U32, 0);
+            write_entry(cx, vec + 24, dst, 1, PRIVATE_U32, 0);
+            for (wake, mov) in [(-1, 0), (0, -1)] {
+                assert_eq!(futex_requeue(cx, vec, 0, wake, mov), Err(Errno::EINVAL));
+            }
+            for (ptr, addr) in [(vec, src), (vec + 24, dst)] {
+                for (val, flags, reserved) in [
+                    (TOO_WIDE, PRIVATE_U32, 0),
+                    (0, PRIVATE_U32, 1),
+                    (0, FUTEX2_SIZE_U32, 0),
+                ] {
+                    write_entry(cx, ptr, addr, val, flags, reserved);
+                    assert_eq!(futex_requeue(cx, vec, 0, 0, 0), Err(Errno::EINVAL));
+                }
+                write_entry(cx, ptr, addr, 0, PRIVATE_U32, 0);
+            }
+            write_entry(cx, vec, src, 1, PRIVATE_U32, 0);
+            assert_eq!(futex_requeue(cx, vec, 0, 0, 0), Err(Errno::EAGAIN));
+            write_entry(cx, vec, src, 0, PRIVATE_U32, 0);
+            let key = futex_key(cx, src, true).unwrap();
+            let a = cx.shared.futexes().enqueue(key, 1, task.event.clone());
+            let b = cx.shared.futexes().enqueue(key, 2, task.event.clone());
+            write_entry(cx, vec + 24, src, 1, PRIVATE_U32, 0);
+            assert_eq!(futex_requeue(cx, vec, 0, 0, 2), Ok(2));
+            write_entry(cx, vec + 24, dst, 1, PRIVATE_U32, 0);
+            assert_eq!(futex_requeue(cx, vec, 0, 1, 1), Ok(2));
+            assert!(a.is_woken() && !b.is_woken());
+            assert_eq!(futex_wake(cx, dst, 1, 1, PRIVATE_U32), Ok(0));
+            assert_eq!(
+                futex(cx, dst, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, 1, 0, 0, 2),
+                Ok(1)
+            );
+            assert!(b.is_woken());
+        });
+    }
+
+    #[test]
+    fn classic_and_futex2_waiters_share_keys() {
+        with_test_cx(|cx, _| {
+            const WAKER: Tid = 11;
+            let word = futex_page(cx);
+            let vec = word + 8;
+            let time = word + 64;
+            let (_, _, _cpu) = crate::pseudo::tests::add_task(cx.k(), WAKER, 0, true, b"");
+            cx.k().tasks[&WAKER].state.borrow_mut().mm = cx.t.mm.clone();
+            for private in [false, true] {
+                let flag = if private { FUTEX_PRIVATE_FLAG } else { 0 };
+                let flags = FUTEX2_SIZE_U32 | flag;
+                write_entry(cx, vec, word, 0, flags, 0);
+                write_entry(cx, vec + 24, word + 4, 0, flags, 0);
+                for classic_wait in [true, false] {
+                    let (sec, ns) = appine_hal::clock_gettime(CLOCK_MONOTONIC).unwrap();
+                    write_pair(cx, time, sec + 5, ns).unwrap();
+                    let shared = cx.shared.clone();
+                    let waker = std::thread::spawn(move || {
+                        // The waiter holds the BKL until its queue entry is visible.
+                        let k = shared.lock();
+                        let task = k.tasks[&WAKER].clone();
+                        let mut state = task.state.borrow_mut();
+                        let mut cx = Cx::new(&shared, k, &task, &mut state);
+                        assert_eq!(futex_wake(&cx, word, 1, 1, flags ^ FUTEX2_PRIVATE), Ok(0));
+                        if classic_wait {
+                            assert_eq!(futex_wake(&cx, word, 1, 1, flags), Ok(1));
+                        } else {
+                            assert_eq!(futex_requeue(&cx, vec, 0, 0, 1), Ok(1));
+                            assert_eq!(
+                                futex(&mut cx, word + 4, FUTEX_WAKE | flag, 1, 0, 0, 0),
+                                Ok(1)
+                            );
+                        }
+                    });
+                    let result = if classic_wait {
+                        futex(cx, word, FUTEX_WAIT_BITSET | flag, 0, time, 0, 1)
+                    } else {
+                        futex_wait(cx, word, 0, 1, flags, time, CLOCK_MONOTONIC)
+                    };
+                    cx.unlocked(|| waker.join().unwrap());
+                    assert_eq!(result, Ok(0));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn restricted_syslog_requires_syslog_capability() {
+        use syslog_action::{OPEN, READ_ALL, SIZE_BUFFER, SIZE_UNREAD};
+        super::super::unix::tests::with_test_cx(|cx, _| {
+            let mut cred = cx.cred();
+            cred.cap_effective = 1 << cap::SYS_ADMIN;
+            cx.set_cred(cred.clone());
+            for restrict in [false, true] {
+                cx.k().dmesg_restrict = restrict;
+                for action in [READ_ALL, SIZE_BUFFER] {
+                    let expected = if restrict { Err(Errno::EPERM) } else { Ok(0) };
+                    assert_eq!(check_syslog_permissions(cx, action, false), expected);
+                }
+                assert_eq!(
+                    check_syslog_permissions(cx, SIZE_UNREAD, false),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(check_syslog_permissions(cx, OPEN, true), Err(Errno::EPERM));
+                assert_eq!(check_syslog_permissions(cx, SIZE_UNREAD, true), Ok(0));
+            }
+            cred.cap_effective = 1 << cap::SYSLOG;
+            cx.set_cred(cred);
+            assert_eq!(check_syslog_permissions(cx, OPEN, true), Ok(0));
+            assert_eq!(check_syslog_permissions(cx, SIZE_UNREAD, false), Ok(0));
+        });
+    }
 
     /// Time namespace conversions: readings plus offsets (borrows, negative offsets), absolute
     /// times minus offsets, not before 0.

@@ -1,6 +1,7 @@
-//! The host browsing the store (the app's DocumentsProvider, the android/documents map): without
-//! going through the kernel, looks up guest paths, lists directories and opens files directly in
-//! the store, and creates, writes, removes, renames and moves inside the app's home directory.
+//! The host browsing the store (the kernel/store-host map; used by the app's DocumentsProvider,
+//! the android/documents map): without going through the kernel, looks up guest paths, lists
+//! directories and opens files directly in the store, and creates, writes, removes, renames and
+//! moves inside the app's home directory.
 //!
 //! What it sees is the store as it is, that is, what it looks like when the kernel is not running:
 //! mounts (procfs, `/dev`, the `/run` tmpfs, bind mounts) are all ignored, and `/proc` and the

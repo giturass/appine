@@ -24,6 +24,10 @@ pub(crate) const MAX_PID_NS_LEVEL: u32 = 32;
 /// After numbers reach `PID_MAX`, the search starts again from here (Linux's `RESERVED_PIDS`).
 pub(crate) const RESERVED_PIDS: Tid = 300;
 
+pub(crate) const MEMFD_NOEXEC_SCOPE_EXEC: u8 = 0;
+pub(crate) const MEMFD_NOEXEC_SCOPE_NOEXEC_SEAL: u8 = 1;
+pub(crate) const MEMFD_NOEXEC_SCOPE_NOEXEC_ENFORCED: u8 = 2;
+
 /// One pid namespace. The boot namespace keeps no table: global numbers are its numbers.
 #[derive(Debug)]
 pub(crate) struct PidNs {
@@ -33,6 +37,8 @@ pub(crate) struct PidNs {
     pub level: u32,
     /// Owner: the user namespace it was created in (setns needs `CAP_SYS_ADMIN` here).
     pub owner: Rc<UserNs>,
+    /// Local vm.memfd_noexec setting. Ancestors may impose a higher effective scope.
+    memfd_noexec: std::cell::Cell<u8>,
     /// Global numbers to this level's numbers, and the reverse.
     local: RefCell<HashMap<Tid, Tid>>,
     global: RefCell<HashMap<Tid, Tid>>,
@@ -52,6 +58,7 @@ impl PidNs {
             parent: None,
             level: 0,
             owner: UserNs::init(),
+            memfd_noexec: std::cell::Cell::new(MEMFD_NOEXEC_SCOPE_EXEC),
             local: Default::default(),
             global: Default::default(),
             next: std::cell::Cell::new(1),
@@ -67,12 +74,34 @@ impl PidNs {
             parent: Some(parent.clone()),
             level: parent.level + 1,
             owner,
+            memfd_noexec: std::cell::Cell::new(parent.memfd_noexec_scope()),
             local: Default::default(),
             global: Default::default(),
             next: std::cell::Cell::new(1),
             reaper: std::cell::Cell::new(None),
             dead: std::cell::Cell::new(false),
         })
+    }
+
+    /// Linux pidns_memfd_noexec_scope includes raises made after a child was created.
+    pub fn memfd_noexec_scope(&self) -> u8 {
+        std::iter::successors(Some(self), |ns| ns.parent.as_deref())
+            .fold(MEMFD_NOEXEC_SCOPE_EXEC, |scope, ns| {
+                scope.max(ns.memfd_noexec.get())
+            })
+    }
+
+    pub fn set_memfd_noexec_scope(&self, scope: u8) -> Result<(), Errno> {
+        if scope > MEMFD_NOEXEC_SCOPE_NOEXEC_ENFORCED
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|ns| scope < ns.memfd_noexec_scope())
+        {
+            return Err(Errno::EINVAL);
+        }
+        self.memfd_noexec.set(scope);
+        Ok(())
     }
 
     /// A new thread or process `g` in namespace `ns`, using [`PID_MAX`].
@@ -239,6 +268,27 @@ impl PidNs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memfd_scope_inherits_and_tracks_the_ancestor_floor() {
+        let root = PidNs::init();
+        assert_eq!(root.memfd_noexec_scope(), 0);
+        let early = PidNs::child(&root, root.owner.clone());
+        root.set_memfd_noexec_scope(1).unwrap();
+        let late = PidNs::child(&early, root.owner.clone());
+        assert_eq!(early.memfd_noexec_scope(), 1);
+        assert_eq!(late.set_memfd_noexec_scope(0), Err(Errno::EINVAL));
+        late.set_memfd_noexec_scope(2).unwrap();
+        late.set_memfd_noexec_scope(2).unwrap();
+        assert_eq!(early.memfd_noexec_scope(), 1);
+        late.set_memfd_noexec_scope(1).unwrap();
+        assert_eq!(root.set_memfd_noexec_scope(3), Err(Errno::EINVAL));
+        root.set_memfd_noexec_scope(2).unwrap();
+        assert_eq!(late.memfd_noexec_scope(), 2);
+        root.set_memfd_noexec_scope(0).unwrap();
+        assert_eq!(early.memfd_noexec_scope(), 0);
+        assert_eq!(late.memfd_noexec_scope(), 1);
+    }
 
     #[test]
     fn pid_namespaces() {

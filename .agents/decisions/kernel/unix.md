@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/unix"`
 >
-> Last distilled: 2026-11-10 (HEAD = 27609fe). D1–D3 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D3 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -16,18 +16,18 @@
 - **Source**: design review 2026-10-24 (§10), round 06 (`06-m4`)
 
 ### D2: Path names are socket nodes in the store; abstract names live in the kernel
-- **What**: Binding a path creates an `S_IFSOCK` node in the store (`EADDRINUSE` if it exists) and records its inode; abstract names and autobind names are only in the kernel's name table and disappear with the socket.
+- **What**: Binding a path creates an `S_IFSOCK` node in the store (`EADDRINUSE` if it exists) and records its inode; abstract names and autobind names are only in the kernel's name table and disappear with the socket. Pathname socket creation inherits the parent's default ACL.
 - **Why**: Pathname sockets must be visible and permission-checked like files (logging through `/dev/log` was among M4's tests); abstract names need no file.
 - **Tradeoffs**: Path names are global across network namespaces (only abstract names are scoped per namespace).
 - **Watch out**: Look path sockets up by inode, not by path string.
-- **Source**: round 06 (`06-m4`)
+- **Source**: round 06 (`06-m4`), 68b70897
 
 ### D3: Cycles through in-flight messages are collected like Linux's `unix_gc`
-- **What**: When a unix socket is closed (close, close_range, dup2 over it, execve) or a process exits, sockets referenced only by in-flight messages and unreachable from outside have their receive queues emptied.
+- **What**: When a unix socket is closed (close, close_range, dup2 over it, execve) or a process exits, sockets referenced only by in-flight messages and unreachable from outside have their receive queues emptied. Track rights through blocked send, queued packet and receive copyout, install only after header writes, and release bounded reservations and weak in-flight references on failure.
 - **Why**: Sockets passed through themselves formed `Rc` cycles (open file → socket → queue → message → open file) that were never freed.
 - **Tradeoffs**: The collector is conservative (any temporary extra reference keeps a socket) and runs synchronously on unix socket closes; Linux 6.8 runs it asynchronously, so it cannot be compared natively and is covered by unit tests.
 - **Watch out**: Only unix-socket files can be candidates.
-- **Source**: round 19 (`19-deferred`)
+- **Source**: round 19 (`19-deferred`), 4309ef58, 515ecd7f, 661d5f01
 
 ### D4: AF_UNIX is a small module of its own
 - **What**: kernel/unix covers `unix.rs` and `syscall/unix.rs`, separate from kernel/net.
@@ -58,18 +58,18 @@
 - **Source**: 2b72eeb
 
 ### D8: Accepted sockets inherit the listener's `SO_PASSCRED`
-- **What**: accept turns `SO_PASSCRED` on for the new socket when the listener has it, as `unix_sock_inherit_flags` does.
+- **What**: accept turns `SO_PASSCRED` on for the new socket when the listener has it, as `unix_sock_inherit_flags` does. Capture credentials at send when explicitly supplied or required by either endpoint or a pending accept, and apply the receiver's current option when reading queued data.
 - **Why**: Accepted sockets did not inherit the option.
 - **Tradeoffs**: None.
 - **Watch out**: None known.
-- **Source**: 5d23297
+- **Source**: 5d23297, 576501d3
 
 ### D9: Sends and datagram poll follow `unix_stream_sendmsg`, `unix_dgram_sendmsg` and `unix_dgram_poll`
-- **What**: A `SOCK_STREAM` send with an address is `EISCONN` when connected and `EOPNOTSUPP` otherwise (seqpacket ignores the address), a datagram send after `SHUT_WR` or to a receiver with `RCV_SHUTDOWN` is `EPIPE` without `SIGPIPE`, and a datagram socket shut both ways polls `POLLHUP`.
+- **What**: A `SOCK_STREAM` send with an address is `EISCONN` when connected and `EOPNOTSUPP` otherwise (seqpacket ignores the address), a datagram send after `SHUT_WR` or to a receiver with `RCV_SHUTDOWN` is `EPIPE` without `SIGPIPE`, and a datagram socket shut both ways polls `POLLHUP`. After partial progress return the byte count without raising SIGPIPE, and copy stream or packet data before committing receive-side state.
 - **Why**: A stream sendto with an address went to the peer, datagram sends ignored the receiver's read shutdown and raised `SIGPIPE` after `SHUT_WR`, and a datagram socket shut both ways never polled `POLLHUP`.
 - **Tradeoffs**: None.
 - **Watch out**: A program that relied on the address being ignored on a connected stream socket now gets `EISCONN`, as on Linux.
-- **Source**: dcacfb6
+- **Source**: dcacfb6, 849bf98a, 15347732
 
 ### D10: Dead peers, listener credentials, generic options and recvmsg faults answer as Linux does
 - **What**: A datagram socket whose connected peer died is disconnected (`ECONNREFUSED`, then `ENOTCONN`); datagram connect checks `unix_may_send`; listen records credentials each time and wakes connectors when the backlog grows; `SO_PEERCRED` answers for listeners and gives -1 without a peer; generic options go through `SockOpts`; `FIONREAD` sums stream and seqpacket queues and is `EINVAL` on listeners; recvmsg checks the iovec prefix the queued data would fill before taking it, treats a NULL control buffer as empty and closes the passed fds when the control buffer cannot be written; delivery truncates control messages as `put_cmsg` does.
@@ -105,3 +105,55 @@
 - **Tradeoffs**: Programs with `SA_RESTART` handlers now see EINTR from timed AF_UNIX calls, as on Linux.
 - **Watch out**: A future wait in this module bounded by something other than the socket timeouts must choose its own interrupt errno instead of passing its deadline to `block()`.
 - **Source**: 1a59520
+
+### D15: Unix packets retain sender identity and charge queued output exactly once
+
+- **What**: Use shared sender state to resolve the sender address at receive time and charge outstanding payload across socket types, including sendto and pending cross-namespace connections.
+- **Why**: Connections, names and descriptor ownership can change before a packet is read.
+- **Tradeoffs**: Queued packets retain accounting state and namespace listings include weak embryos.
+- **Watch out**: Uncharge exactly once on consumption or drop and avoid reference cycles.
+- **Source**: f985c1f8, 94ac4cd1, d6138dab, ab417943
+
+### D16: AF_UNIX enforces sender-side `SO_SNDBUF`, Linux-exact truesize and stream `SO_RCVLOWAT`
+
+- **What**: `SenderState` owns per-sender `outq`, `sndbuf`, `stream`, write-space `taken` generation and `wake_object`, using arm64 Linux 6.1/6.8 `packet_truesize`, `stream_truesize`, `stream_chunk_limit`, `dgram_max_len` and `unix_writable` (`(outq + 1) * 4 <= sndbuf`), while `recv_stream` alone enforces `SO_RCVLOWAT`.
+- **Why**: `SO_SNDBUF` and `SO_RCVLOWAT` were previously recorded only, stream write room and datagram/seqpacket budgeting disagreed with Linux's per-sender truesize accounting, and multi-sender datagrams shared receiver capacity.
+- **Tradeoffs**: Connected streams expose a fourth wake object (`SenderState`) in `UnixSocket::wake_objects`, and single `SOCK_STREAM` writes exceeding `stream_chunk_limit` split into multiple skb-sized `Packet`s.
+- **Watch out**: Programs assuming payload-only `SOCK_STREAM` caps or receiver-side `SO_RCVBUF` throttling now observe Linux's truesize and sender-side `SO_SNDBUF` limits.
+- **Source**: bedd532e
+
+### D17: AF_UNIX receives scatter directly from queued packet slices in one copy pass
+
+- **What**: Use `Channel::read_stream_to` and a cursor-advancing `scatter_partial` so `SOCK_STREAM`, `SOCK_DGRAM`, and `SOCK_SEQPACKET` receives copy once directly from queued packet slices into guest iovecs while preserving `SO_PASSCRED` boundaries, `SCM_RIGHTS` detachment/GC, `MSG_PEEK`/`MSG_TRUNC`/`MSG_WAITALL`, `EFAULT`/`FUSE_RETRY` rollback, and `SenderState` truesize accounting.
+- **Why**: Peeking into a freshly allocated `Vec<u8>` and then consuming via a second buffer copy slowed 64-byte `SOCK_STREAM` traffic by 33%.
+- **Tradeoffs**: Holds the `Channel` `RefCell` borrow across guest user-memory copies in `recv_stream` and `recv_packet`, relying on `FUSE_RETRY` unwinding before dropping the BKL.
+- **Watch out**: Any future callback invoked during `read_stream_to` must only copy to guest memory and never re-enter the same `Channel` `RefCell`.
+- **Source**: b38371ff
+
+### D18: Peer and message pidfds preserve AF_UNIX sender identity
+
+- **What**: Keep a weak thread-group reference in peer and message credentials, inherit `SO_PASSPIDFD` on accept, and reserve `SO_PEERPIDFD` and `SCM_PIDFD` descriptors until copyout succeeds.
+- **Why**: A numeric PID can be reused between connect or send and the receiver's request for a pidfd.
+- **Tradeoffs**: Pidfd delivery shares the credential rules for autobind and stream reads, and unknown `SOL_SOCKET` setters return `ENOPROTOOPT` after the four-byte length check.
+- **Watch out**: Emit `SCM_PIDFD` after `SCM_RIGHTS` with a close-on-exec read-write fd or a negative errno for fd exhaustion or a reaped sender.
+- **Source**: cbae4705
+
+### D19: Host-bridged `AF_UNIX` display endpoint connects Wayland clients to an off-BKL compositor
+
+- **What**: Add `core/kernel/src/display.rs` (`DisplayBackend`, `DisplayConnection`, `HostFd`, `HostMessage`) and `Link::{HostListening, HostStream}` in `unix.rs`/`syscall/unix.rs`, passing `&mut Vec<HostFd>` to `DisplayConnection::send` (draining fds only on `Ok(_)`), exposing `unread()` for `FIONREAD` and `drain_wake() -> bool` for race-free wakeups, and listing endpoints in `/proc/net/unix`.
+- **Why**: Guest Wayland clients need a kernel-native `AF_UNIX` endpoint at `/run/appine/wayland-0` bridging stream bytes and `SCM_RIGHTS` fds to an off-BKL host compositor without a guest proxy daemon.
+- **Tradeoffs**: Maintains a host-bridged stream path alongside in-process `Channel` streams and rejects `MSG_PEEK` and unsupported `SCM_RIGHTS` fd kinds (sockets, directories, read-only pipes) with `EOPNOTSUPP`.
+- **Watch out**: `DisplayBackend`/`DisplayConnection` methods run under the BKL and must never block on UI, EGL, or compositor locks, and `send()` must drain `fds` only when returning `Ok(_)`.
+- **Source**: 7ed6797e
+
+### D20: `ShmGuard` pins regular `wl_shm` backing files across `set_len` for SIGBUS-safe zero-copy display reads
+
+- **What**: Add `ShmGuard` and `HostFd::PinnedMemfd(OwnedFd, ShmGuard)` in `core/kernel/src/display.rs`, pin guest `FileKind::Regular` fds by `(st_dev, st_ino)` in `Link::HostStream`'s `translate_host_fds`, and wrap `truncate_regular`, `Store::truncate`, and `Machine::truncate_host_object` `set_len` calls in `with_shm_shrink_lock` gated by an `AtomicUsize` fast path.
+- **Why**: Zero-copy `MAP_SHARED` `wl_shm` reads across guest `memfd_create`, `/dev/shm`, and regular files must stay SIGBUS-safe without requiring host `F_SEAL_SHRINK` or abandoning store-backed `memfd_create` inodes.
+- **Tradeoffs**: Adds a third `HostFd` variant and acquires the per-inode `ShmGuard` write lock across `set_len` when shrinking an actively mapped `wl_shm` backing file.
+- **Watch out**: Any future kernel or host path shrinking a `FileKind::Regular` backing file outside `truncate_regular`, `Store::truncate`, or `Machine::truncate_host_object` must also wrap `set_len` in `with_shm_shrink_lock` to preserve `SIGBUS` safety.
+- **Source**: 5c5ec746
+
+## Superseded
+
+- ~~Preview-then-consume double-copy receive flow (D3 in part, 4309ef58; D9 receive copy flow in part)~~ → replaced by **D17** in b38371ff (2026-11-27)

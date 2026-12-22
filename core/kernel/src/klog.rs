@@ -37,13 +37,12 @@ pub(crate) const LOG_BUF_LEN: usize = 1 << 17;
 /// The number of descriptors: `log_buf_len` at an average of 32 bytes per record
 /// (`PRB_AVGBITS` = 5).
 const MAX_RECORDS: usize = LOG_BUF_LEN >> 5;
-/// Upper limit of one record's text (`LOG_LINE_MAX`; without `CONFIG_PRINTK_CALLER` the prefix is
-/// at most 32). A single `/dev/kmsg` write longer than this is EINVAL; for one that fills it, the
-/// stored text is one byte shorter still (`vsnprintf`'s terminating NUL counts too).
-pub(crate) const LOG_LINE_MAX: usize = 1024 - 32;
-/// Upper limit of one record in syslog format, including each line's prefix (`CONSOLE_LOG_MAX`);
+/// Linux 6.12 printk record limit, including the terminating NUL. A /dev/kmsg
+/// write may fill this limit, with at most 1023 bytes stored as record text.
+pub(crate) const LOG_LINE_MAX: usize = 1024;
+/// Upper limit of one record in syslog format, including each line's prefix (`PRINTK_MESSAGE_MAX`);
 /// lines that do not fit are dropped.
-const CONSOLE_LOG_MAX: usize = 1024;
+const PRINTK_MESSAGE_MAX: usize = 2048;
 /// Record flags: had a trailing newline (removed when stored), continues the previous record
 /// (`KERN_CONT`).
 const LOG_NEWLINE: u8 = 2;
@@ -140,9 +139,6 @@ pub(crate) struct Klog {
     /// `/sys/module/printk/parameters/time` (`CONFIG_PRINTK_TIME=y`).
     pub printk_time: bool,
     pub devkmsg: Devkmsg,
-    /// The warning for a process reading the log with only `CAP_SYS_ADMIN` has been logged
-    /// (`pr_warn_once`).
-    pub sys_admin_warned: bool,
 }
 
 impl Default for Klog {
@@ -157,7 +153,6 @@ impl Default for Klog {
             syslog_time: true,
             printk_time: true,
             devkmsg: Devkmsg::Ratelimit,
-            sys_admin_warned: false,
         }
     }
 }
@@ -347,9 +342,8 @@ impl Klog {
         out
     }
 
-    /// One record in syslog format (`record_print_text`, with a `CONSOLE_LOG_MAX` buffer): each
-    /// line gets the prefix and a trailing newline is added; lines that do not fit with the prefix
-    /// are dropped from the end, and a first line that does not fit is truncated.
+    /// One record in syslog format (`record_print_text`, with a `PRINTK_MESSAGE_MAX` buffer): each
+    /// line gets a prefix and a trailing newline. Lines that do not fit are dropped.
     fn syslog_text(r: &Record, time: bool) -> Vec<u8> {
         let prefix = r.prefix(true, time);
         let prefix = prefix.as_bytes();
@@ -363,11 +357,11 @@ impl Klog {
             }
             let line_len = next.unwrap_or(text.len());
             let mut text_len = text.len();
-            if out.len() + prefix.len() + text_len + 2 > CONSOLE_LOG_MAX {
-                if out.len() + prefix.len() + line_len + 2 > CONSOLE_LOG_MAX {
+            if out.len() + prefix.len() + text_len + 2 > PRINTK_MESSAGE_MAX {
+                if out.len() + prefix.len() + line_len + 2 > PRINTK_MESSAGE_MAX {
                     break;
                 }
-                text_len = CONSOLE_LOG_MAX - out.len() - prefix.len() - 2;
+                text_len = PRINTK_MESSAGE_MAX - out.len() - prefix.len() - 2;
                 truncated = true;
             }
             out.extend_from_slice(prefix);
@@ -654,20 +648,11 @@ mod tests {
         let mut l = log_with(&[b"one\ntwo"]);
         l.printk_time = false;
         assert_eq!(l.read_all(4096, false), b"<6>one\n<6>two\n");
-        // The second line with the prefix does not fit in 1024 bytes, so it is dropped
-        let mut text = vec![b'a'; 600];
-        text.push(b'\n');
-        text.extend(vec![b'b'; 600]);
-        let r = Record {
-            seq: 0,
-            ts_nsec: 0,
-            facility: 0,
-            level: 6,
-            flags: 0,
-            text: text.into(),
-        };
-        let out = Klog::syslog_text(&r, false);
-        assert_eq!(out.len(), 3 + 600 + 1);
+        // Prefixes on short lines can exhaust PRINTK_MESSAGE_MAX even in a legal record.
+        let mut lines = log_with(&[&b"x\n".repeat(500)]);
+        lines.printk_time = false;
+        let formatted = lines.read_all(4096, false);
+        assert_eq!(formatted, b"<6>x\n".repeat((PRINTK_MESSAGE_MAX - 1) / 5));
     }
 
     #[test]

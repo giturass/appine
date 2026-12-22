@@ -135,8 +135,13 @@ fn kill_thread(cx: &mut Cx<'_>, tgid: Option<i32>, tid: i32, sig: i32) -> SysRes
     Ok(0)
 }
 
-/// pidfd_send_signal: the pidfd may also be an open `/proc/<pid>` directory. With `uinfo` null it
-/// is the same as kill, otherwise the same as rt_sigqueueinfo (si_signo must equal `sig`).
+const PIDFD_SIGNAL_THREAD: u32 = 1;
+const PIDFD_SIGNAL_THREAD_GROUP: u32 = 2;
+const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 4;
+const PIDFD_SIGNAL_MASK: u32 =
+    PIDFD_SIGNAL_THREAD | PIDFD_SIGNAL_THREAD_GROUP | PIDFD_SIGNAL_PROCESS_GROUP;
+
+/// Sends to a thread, thread group or process group named by a pidfd or proc directory.
 pub(super) fn pidfd_send_signal(
     cx: &mut Cx<'_>,
     pidfd: i32,
@@ -144,13 +149,21 @@ pub(super) fn pidfd_send_signal(
     uinfo: u64,
     flags: u32,
 ) -> SysResult {
-    if flags != 0 {
+    if flags & !PIDFD_SIGNAL_MASK != 0 || flags.count_ones() > 1 {
         return Err(Errno::EINVAL);
     }
     let file = cx.fds().get(pidfd)?;
-    let tgid = match &file.borrow().kind {
-        FileKind::Pidfd(p) => p.group(cx.kr()).map(|_| p.tgid).ok_or(Errno::ESRCH)?,
-        // The process that was opened has been reaped: the pid may already belong to a new one
+    let (tid, tgid, default_scope) = match &file.borrow().kind {
+        FileKind::Pidfd(p) => (
+            p.target_pid(cx.kr()).ok_or(Errno::ESRCH)?,
+            p.tgid,
+            if p.thread {
+                PIDFD_SIGNAL_THREAD
+            } else {
+                PIDFD_SIGNAL_THREAD_GROUP
+            },
+        ),
+        // A reaped proc directory must not target a new process with the same number.
         FileKind::Directory {
             node: Node::Pseudo(_, PseudoNode::Pid(proc, None)),
             process,
@@ -162,14 +175,17 @@ pub(super) fn pidfd_send_signal(
                     .and_then(Weak::upgrade)
                     .is_some_and(|p| Rc::ptr_eq(&p, g))
             };
-            // /proc/<tid> of any thread names its process
             match crate::pseudo::group_of_id(cx.kr(), *proc) {
-                Some(g) if same(g) => g.borrow().tgid,
+                Some(g) if same(g) => (proc.pid, g.borrow().tgid, PIDFD_SIGNAL_THREAD_GROUP),
                 _ => return Err(Errno::ESRCH),
             }
         }
         _ => return Err(Errno::EBADF),
     };
+    if cx.pid_ns().vnr(tid).is_none() {
+        return Err(Errno::EINVAL);
+    }
+    let scope = if flags == 0 { default_scope } else { flags };
     let sig = signal_arg(sig)?;
     let me = cx.tgid();
     let cred = cx.cred();
@@ -179,30 +195,87 @@ pub(super) fn pidfd_send_signal(
             return Err(Errno::EINVAL);
         }
         let info = queue_info(&b).sent_by(&cred);
-        if (info.code >= 0 || info.code == code::SI_TKILL) && tgid != me {
+        if (info.code >= 0 || info.code == code::SI_TKILL)
+            && (scope == PIDFD_SIGNAL_PROCESS_GROUP || tid != cx.tid())
+        {
             return Err(Errno::EPERM);
         }
         info
     } else {
-        SigInfo::kill(code::SI_USER, cx.pid_out(me), cred.uid_out(cred.ruid)).sent_by(&cred)
+        let code = if scope == PIDFD_SIGNAL_THREAD {
+            code::SI_TKILL
+        } else {
+            code::SI_USER
+        };
+        SigInfo::kill(code, cx.pid_out(me), cred.uid_out(cred.ruid)).sent_by(&cred)
     }
     .from(me);
-    if !cx.kr().groups.contains_key(&tgid) {
-        return Err(Errno::ESRCH);
-    }
     let sid = cx.t.group.borrow().sid;
-    if !may_kill(cx, &cred, sid, tgid, sig) {
+    let may_send = |target| may_kill(cx, &cred, sid, target, sig);
+    let full = |target, s| {
+        uinfo != 0 && info.code != code::SI_USER && !signal::can_queue(cx.kr(), target, s)
+    };
+    if scope == PIDFD_SIGNAL_PROCESS_GROUP {
+        let mut targets = cx
+            .kr()
+            .groups
+            .values()
+            .filter_map(|group| {
+                let g = group.borrow();
+                (g.pgid == tid).then_some(g.tgid)
+            })
+            .peekable();
+        if targets.peek().is_none() {
+            return Err(Errno::ESRCH);
+        }
+        let mut allowed = targets.filter(|&target| may_send(target)).peekable();
+        if allowed.peek().is_none() {
+            return Err(Errno::EPERM);
+        }
+        let Some(s) = sig else {
+            return Ok(0);
+        };
+        let mut sent = false;
+        let mut eagain = false;
+        for target in allowed.filter(|&target| target != INIT) {
+            if full(target, s) {
+                eagain = true;
+            } else {
+                signal::send_to_group(cx.kr(), target, s, info);
+                sent = true;
+            }
+        }
+        return if !sent && eagain {
+            Err(Errno::EAGAIN)
+        } else {
+            Ok(0)
+        };
+    }
+
+    let thread = scope == PIDFD_SIGNAL_THREAD;
+    if !may_send(if thread { tid } else { tgid }) {
         return Err(Errno::EPERM);
     }
-    let Some(sig) = sig else {
+    let Some(s) = sig else {
         return Ok(0);
     };
-    if uinfo != 0 && info.code != code::SI_USER && !signal::can_queue(cx.kr(), tgid, sig) {
+    let task = if thread {
+        // An exited leader still has a pid, but no task to receive a thread signal.
+        let Some(task) = cx.kr().tasks.get(&tid) else {
+            return Ok(0);
+        };
+        Some(task)
+    } else {
+        None
+    };
+    if full(tgid, s) {
         return Err(Errno::EAGAIN);
     }
-    // The built-in init ignores all signals
     if tgid != INIT {
-        signal::send_to_group(cx.kr(), tgid, sig, info);
+        match task {
+            Some(task) => signal::send_to_task(cx.kr(), task, s, info),
+            None => signal::send_to_group(cx.kr(), tgid, s, info),
+        }
     }
     Ok(0)
 }
@@ -667,4 +740,78 @@ pub(super) fn sigaltstack(cx: &mut Cx<'_>, sp: u64, uss: u64, uoss: u64) -> SysR
         cx.t.altstack = alt;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fd::oflags;
+    use crate::pseudo::tests::{add_task, add_thread};
+    use crate::syscall::{fs::tests::with_guest, proc::pidfd_open};
+
+    #[test]
+    fn pidfd_signal_scope_permission_and_visibility() {
+        const CHILD: Tid = 30;
+        const WORKER: Tid = 31;
+        with_guest(0, |cx, addr, _| {
+            let me = cx.tgid();
+            cx.t.group.borrow_mut().pgid = me;
+            let (_, _, _child_cpu) = add_task(cx.k(), CHILD, 0, true, b"");
+            let child = cx.kr().groups[&CHILD].clone();
+            child.borrow_mut().pgid = me;
+            let (_, _worker_cpu) = add_thread(cx.k(), WORKER, &child, b"");
+            let group_fd = pidfd_open(cx, me, 0).unwrap() as i32;
+            let member = pidfd_open(cx, CHILD, 0).unwrap() as i32;
+            let worker = pidfd_open(cx, WORKER, oflags::O_EXCL).unwrap() as i32;
+            let sig = Signal::USR1;
+            for flags in [0, PIDFD_SIGNAL_THREAD] {
+                assert_eq!(pidfd_send_signal(cx, worker, sig.number(), 0, flags), Ok(0));
+                assert_eq!(cx.kr().tasks[&WORKER].pending.borrow().set(), sig.bit());
+                assert_eq!(child.borrow().pending.set(), 0);
+            }
+            assert_eq!(
+                pidfd_send_signal(cx, worker, sig.number(), 0, PIDFD_SIGNAL_THREAD_GROUP),
+                Ok(0)
+            );
+            assert_eq!(child.borrow().pending.set(), sig.bit());
+            for fd in [worker, member] {
+                assert_eq!(
+                    pidfd_send_signal(cx, fd, 0, 0, PIDFD_SIGNAL_PROCESS_GROUP),
+                    Err(Errno::ESRCH)
+                );
+            }
+            let sig = Signal::USR2;
+            assert_eq!(
+                pidfd_send_signal(cx, group_fd, sig.number(), 0, PIDFD_SIGNAL_PROCESS_GROUP),
+                Ok(0)
+            );
+            assert_ne!(cx.t.group.borrow().pending.set() & sig.bit(), 0);
+            assert_ne!(child.borrow().pending.set() & sig.bit(), 0);
+            for invalid in [3, 5, 6, 7, 8] {
+                assert_eq!(pidfd_send_signal(cx, -1, 0, 0, invalid), Err(Errno::EINVAL));
+            }
+            let own_group = cx.t.group.clone();
+            let sibling_tid = WORKER + 1;
+            let (_, _sibling_cpu) = add_thread(cx.k(), sibling_tid, &own_group, b"");
+            let sibling = pidfd_open(cx, sibling_tid, oflags::O_EXCL).unwrap() as i32;
+            for code in [code::SI_USER, code::SI_TKILL] {
+                let mut info = [0; 128];
+                info[8..12].copy_from_slice(&code.to_le_bytes());
+                put(cx, addr, info).unwrap();
+                assert_eq!(pidfd_send_signal(cx, group_fd, 0, addr, 0), Ok(0));
+                assert_eq!(
+                    pidfd_send_signal(cx, group_fd, 0, addr, PIDFD_SIGNAL_PROCESS_GROUP),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(pidfd_send_signal(cx, worker, 0, addr, 0), Err(Errno::EPERM));
+                assert_eq!(
+                    pidfd_send_signal(cx, sibling, 0, addr, PIDFD_SIGNAL_THREAD_GROUP),
+                    Err(Errno::EPERM)
+                );
+            }
+            let inner = crate::pidns::PidNs::child(&cx.pid_ns(), cx.cred().user_ns);
+            cx.t.group.borrow_mut().pid_ns = inner;
+            assert_eq!(pidfd_send_signal(cx, member, 0, 0, 0), Err(Errno::EINVAL));
+        });
+    }
 }

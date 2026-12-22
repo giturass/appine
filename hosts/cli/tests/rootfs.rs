@@ -69,7 +69,7 @@ fn cat_reads_files_and_follows_symlinks() {
 fn uname_reports_the_abi_contract() {
     for (tier, out) in run(&["/bin/uname", "-srm"]) {
         assert_ok(tier, &out);
-        assert_eq!(stdout(&out), "Linux 6.1.0-appine aarch64\n", "tier {tier}");
+        assert_eq!(stdout(&out), "Linux 6.12.0-appine aarch64\n", "tier {tier}");
     }
 }
 
@@ -288,9 +288,8 @@ fn every_kind_of_wait_releases_the_bkl_without_borrows() {
 }
 
 #[test]
-fn tiocsti_needs_the_controlling_terminal_or_cap_sys_admin() {
-    // TIOCSTI as Linux 6.1 checks it (tests/guest/tiocsti.c); the differential test cannot
-    // compare the unprivileged cases, which newer distribution kernels refuse outright
+fn tiocsti_obeys_the_legacy_sysctl() {
+    // Exercise both settings of dev.tty.legacy_tiocsti on the controlling slave and master.
     let (Some(store), Some(program)) = (store(), build_static("tiocsti")) else {
         return;
     };
@@ -310,15 +309,15 @@ fn tiocsti_needs_the_controlling_terminal_or_cap_sys_admin() {
 }
 
 #[test]
-fn answers_of_linux_6_1_that_newer_kernels_changed() {
+fn answers_of_linux_6_12_that_newer_kernels_changed() {
     // Timerfd and signalfd reads, epoll_wait's error order, FUSE clones and loop block sizes as
-    // Linux 6.1 answers them (tests/guest/linux61.c); the differential tests compare only what
+    // Linux 6.12 answers them (tests/guest/linux612.c); the differential tests compare only what
     // CI's newer native kernel answers the same
-    let (Some(store), Some(program)) = (store(), build_static("linux61")) else {
+    let (Some(store), Some(program)) = (store(), build_static("linux612")) else {
         return;
     };
     for tier in TIERS {
-        let script = "cat > /tmp/linux61 && chmod +x /tmp/linux61 && /tmp/linux61";
+        let script = "cat > /tmp/linux612 && chmod +x /tmp/linux612 && /tmp/linux612";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
             .output()
@@ -359,7 +358,7 @@ fn kernel_log_is_empty_and_keeps_console_levels() {
 
 #[test]
 fn recorded_sysctls_keep_what_is_written() {
-    // Sysctls Appine only records take what Linux 6.1's handlers take and read it back:
+    // Sysctls Appine only records take what Linux 6.12's handlers take and read it back:
     // swappiness 0 to 200, drop_caches write-only, overcommit_memory 0 to 2, tainted only adds
     // flags (of the 19 defined), modules_disabled only goes to 1, modprobe a string;
     // randomize_va_space starts at 0, as nothing is randomized
@@ -1650,18 +1649,21 @@ fn threads_max_limits_root_too() {
 fn rlimit_stack_at_execve_sets_the_stack_and_layout() {
     // The initial stack maps only 128 KB more below the arguments; the arguments take at most 1/4
     // of the stack size limit (at least 128 KB); with an unlimited stack size the mmap area leaves
-    // MAX_GAP free (ld-musl is mapped below 0x1555_5555_5000)
+    // MAX_GAP free (ld-musl falls back below 0x1555_5555_5000), while with the default stack size
+    // [vdso] sits near mmap_top (> 0x7f00_0000_0000) and ld-musl lands in its canonical Build-ID
+    // slot ([0x6000_0000_0000, 0x7e00_0000_0000)).
     let script = "grep stack /proc/self/maps; \
                   (ulimit -s 1024; /bin/busybox true $(seq 20000) 2>/dev/null || echo E2BIG; \
                    /bin/busybox true $(seq 10000) && echo small ok); \
                   /bin/busybox true $(seq 20000) && echo default ok; \
                   (ulimit -s unlimited; grep -m1 ld-musl /proc/self/maps); \
-                  grep -m1 ld-musl /proc/self/maps";
+                  grep -m1 ld-musl /proc/self/maps; \
+                  grep -m1 '\\[vdso\\]' /proc/self/maps";
     let start_of = |line: &str| u64::from_str_radix(line.split('-').next().unwrap(), 16).unwrap();
     for (tier, out) in run(&["/bin/sh", "-c", script]) {
         let text = shell(tier, &out);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 6, "tier {tier}: {text}");
+        assert_eq!(lines.len(), 7, "tier {tier}: {text}");
         let (lo, hi) = lines[0].split_once(' ').unwrap().0.split_once('-').unwrap();
         let (lo, hi) = (
             u64::from_str_radix(lo, 16).unwrap(),
@@ -1675,7 +1677,11 @@ fn rlimit_stack_at_execve_sets_the_stack_and_layout() {
             "tier {tier}"
         );
         assert!(start_of(lines[4]) < 0x1555_5555_5000, "tier {tier}: {text}");
-        assert!(start_of(lines[5]) > 0x7f00_0000_0000, "tier {tier}: {text}");
+        assert!(
+            (0x6000_0000_0000..0x7e00_0000_0000).contains(&start_of(lines[5])),
+            "tier {tier}: {text}"
+        );
+        assert!(start_of(lines[6]) > 0x7f00_0000_0000, "tier {tier}: {text}");
     }
 }
 
@@ -1923,7 +1929,7 @@ fn code_cache_pages_are_counted_once() {
                     let (lo, hi) = range.split_once('-').unwrap();
                     let size =
                         u64::from_str_radix(hi, 16).unwrap() - u64::from_str_radix(lo, 16).unwrap();
-                    view = (size == 128 << 20 && perms.ends_with('s')).then(|| perms.to_owned());
+                    view = (size == 256 << 20 && perms.ends_with('s')).then(|| perms.to_owned());
                 }
                 (Some("Rss:"), Some(kb)) => {
                     if let Some(perms) = view.take() {
@@ -1990,7 +1996,7 @@ fn processes_of_one_program_share_translations() {
             let (range, perms) = (f.next()?, f.next()?);
             let (lo, hi) = range.split_once('-')?;
             let size = u64::from_str_radix(hi, 16).ok()? - u64::from_str_radix(lo, 16).ok()?;
-            (size == 128 << 20 && perms == "r-xs").then_some(())
+            (size == 256 << 20 && perms == "r-xs").then_some(())
         })
         .count();
     // The shared one, plus the one kept in the pool (the shell before exec)
@@ -2061,6 +2067,9 @@ fn low_ports_bind_the_real_port_or_elsewhere() {
             comm: "nc".into(),
             port,
             host_port,
+            address: std::net::Ipv6Addr::UNSPECIFIED.into(),
+            dual_stack: true,
+            interface: 0,
         };
         assert_eq!(event, want, "{tier:?}");
         // nc does not close the connection after reading stdin; this side closes it once it has
@@ -2366,7 +2375,7 @@ fn files_app_changes_reach_inotify_watchers() {
     let events = out.split_once("ready\n").map(|(_, e)| e).unwrap_or(&out);
     assert_eq!(
         events,
-        "n\t/root/fw\ta.txt\nc\t/root/fw\ta.txt\nr\t/root/fw\ta.txt\n\
+        "n\t/root/fw\ta.txt\nr\t/root/fw\ta.txt\nc\t/root/fw\ta.txt\n\
          c\t/root/fw\ta.txt\nw\t/root/fw\ta.txt\nm\t/root/fw\ta.txt\ny\t/root/fw\tb.txt\n\
          d\t/root/fw\tb.txt\n",
         "{out}"
@@ -2564,6 +2573,90 @@ fn tarballs_are_chosen_by_version() {
     ];
     names.sort_by_key(|n| version_key(n));
     assert_eq!(names[2], "alpine-minirootfs-3.24.3-aarch64.tar.gz");
+}
+
+#[test]
+fn export_and_import_round_trip_runs_guest() {
+    let Some(tarball) = find_tarball() else {
+        assert!(
+            std::env::var_os("APPINE_REQUIRE_ROOTFS").is_none_or(|v| v != "1"),
+            "no alpine-minirootfs tarball in target/rootfs/"
+        );
+        eprintln!("skipping export_and_import_round_trip_runs_guest: no rootfs tarball");
+        return;
+    };
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("backup-roundtrip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let archive = base.join("backup.tar.gz");
+    std::fs::create_dir_all(&base).unwrap();
+
+    // 1. Import Alpine tarball into src store.
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&src)
+        .args(["--import"])
+        .arg(&tarball)
+        .output()
+        .unwrap();
+    assert_ok("import-src", &out);
+
+    // 2. Write a marker file, a /tmp file (should be excluded), and /etc/appine/browser (excluded).
+    let out = command(
+        &src,
+        "1",
+        &[
+            "/bin/sh",
+            "-c",
+            "echo backup-ok > /root/marker.txt && echo transient > /tmp/skip.txt && mkdir -p /etc/appine && echo 12345 > /etc/appine/browser",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_ok("populate", &out);
+
+    // 3. Export src store via --export.
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&src)
+        .args(["--export"])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert_ok("export", &out);
+    assert!(archive.metadata().unwrap().len() > 0);
+
+    // 4. Re-import exported archive into dst store and validate it.
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&dst)
+        .args(["--import"])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert_ok("import-dst", &out);
+    assert_eq!(
+        appine_kernel::validate_backup_store(&dst),
+        Ok(appine_kernel::BackupDistro::Alpine)
+    );
+
+    // 5. Boot dst store and verify marker survived while excluded files were omitted.
+    let out = command(
+        &dst,
+        "1",
+        &[
+            "/bin/sh",
+            "-c",
+            "cat /root/marker.txt && test ! -e /tmp/skip.txt && test ! -e /etc/appine/browser && stat -c %a /tmp",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(shell("verify", &out), "backup-ok\n1777\n");
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// The numbers in a file name, compared in order (`alpine-minirootfs-3.24.3-aarch64.tar.gz` gives

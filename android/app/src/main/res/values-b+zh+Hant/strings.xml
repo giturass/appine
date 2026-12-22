@@ -53,6 +53,15 @@
     <string name="tab_ended">%1$s（已結束）</string>
     <string name="close_tab_description">關閉分頁 %1$d：%2$s</string>
 
+    <!-- Port mappings -->
+    <string name="port_mappings">連接埠對應</string>
+    <string name="port_mappings_loading">正在讀取連接埠對應…</string>
+    <string name="port_mappings_empty">目前沒有連接埠對應</string>
+    <string name="port_mappings_unavailable">暫時無法讀取連接埠對應</string>
+    <string name="port_mapping_row">%1$s · Linux 連接埠 %3$d → 手機連接埠 %2$d</string>
+    <string name="phone_lan_ip">手機區域網路 IP：%1$s</string>
+    <string name="copy_ip">複製 IP</string>
+
     <!-- Search -->
     <string name="find">尋找</string>
     <string name="find_previous">上一個符合項目</string>
@@ -115,6 +124,18 @@
     <string name="download_failed">無法下載 %1$s：%2$s</string>
     <string name="switch_failed">無法準備 %1$s：%2$s\n\n改用 %3$s。</string>
 
+    <string name="settings_package_source">軟體來源</string>
+    <string name="mirror_official">官方來源</string>
+    <string name="mirror_tuna">清華 TUNA</string>
+    <string name="mirror_ustc">中國科大</string>
+    <string name="mirror_aliyun">阿里雲</string>
+    <string name="mirror_custom">自訂設定</string>
+    <string name="mirror_read_failed">無法讀取軟體來源，輕觸以重試</string>
+    <string name="mirror_replace">取代自訂設定？</string>
+    <string name="mirror_replace_message">要以「%2$s」的預設設定取代 %1$s 嗎？</string>
+    <string name="mirror_changed">設定已變更，請重新選擇軟體來源</string>
+    <string name="mirror_write_failed">無法寫入軟體來源設定</string>
+
     <string name="settings_reset">重設 rootfs</string>
     <string name="reset_summary">刪除所有檔案並重新初始化 rootfs</string>
     <string name="reset_title">重設 rootfs？</string>
@@ -125,11 +146,43 @@
     <string name="login_missing">%1$s（找不到此帳號，新分頁將以 root 登入）</string>
     <string name="login_changed">新分頁將以 %1$s 登入</string>
 
+    <string name="settings_export_backup">匯出備份</string>
+    <string name="export_backup_summary">將 Linux 系統儲存為 .tar.gz 封存檔</string>
+    <string name="export_backup_title">匯出備份？</string>
+    <string name="export_backup_message">匯出期間所有工作階段都會結束，完成後系統會自動重新啟動。備份檔案未加密，包含 SSH 金鑰、密碼等敏感資料。</string>
+    <string name="export_backup_confirm">匯出</string>
+    <string name="settings_import_backup">匯入備份</string>
+    <string name="import_backup_summary">從 .tar.gz 封存檔取代目前的 Linux 系統</string>
+    <string name="import_backup_title">匯入備份？</string>
+    <string name="import_backup_message">所有工作階段都會結束，目前的系統與所有檔案都會被取代。若匯入失敗或取消，目前的系統不會改變。</string>
+    <string name="import_backup_confirm">匯入</string>
+    <string name="backup_exporting">正在匯出備份…</string>
+    <string name="backup_exporting_progress">正在匯出備份… %1$d%%（%2$s）</string>
+    <string name="backup_importing">正在匯入備份…</string>
+    <string name="backup_importing_progress">正在匯入備份… %1$d%%</string>
+    <string name="backup_importing_bytes">正在匯入備份… %1$s</string>
+    <string name="backup_finalizing">正在完成備份…</string>
+    <string name="backup_cancelling">正在取消備份…</string>
+    <string name="backup_cancel">取消</string>
+    <string name="backup_export_done">備份已匯出</string>
+    <string name="backup_export_cancelled">已取消匯出備份</string>
+    <string name="backup_export_failed">無法匯出備份：%1$s</string>
+    <string name="backup_import_done">已匯入備份（%1$s）</string>
+    <string name="backup_import_cancelled">已取消匯入備份，原有系統已保留</string>
+    <string name="backup_import_failed">無法匯入備份：%1$s</string>
+    <string name="backup_picker_missing">沒有可用的檔案選擇器</string>
+    <string name="backup_error_no_space">可用儲存空間不足</string>
+    <string name="backup_error_unsupported_distro">僅支援 Alpine Linux 與 Debian 備份</string>
+    <string name="backup_error_wrong_arch">此備份不適用於 64 位元 ARM（aarch64）架構</string>
+    <string name="backup_error_invalid_archive">此檔案不是有效的 Linux rootfs 備份封存檔</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">開啟通知</string>
     <string name="settings_notifications_summary">查看背景活動</string>
     <string name="settings_battery_usage">電池用量</string>
+    <string name="settings_local_network">區域網路存取</string>
+    <string name="settings_local_network_summary">允許程式連線至區網裝置</string>
 
     <string name="settings_run_policy">螢幕關閉時的執行方式</string>
     <string name="allow_sleep">允許休眠</string>
@@ -171,6 +224,11 @@
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">終端機</string>
 
+    <string name="settings_theme">主題</string>
+    <string name="theme_system">跟隨系統</string>
+    <string name="theme_dark">深色</string>
+    <string name="theme_light">淺色</string>
+
     <string name="settings_fill_wide">放大中日韓文字</string>
     <string name="fill_wide_on">等比例放大至兩格寬</string>
     <string name="fill_wide_off">原始大小，置中於兩格內</string>
@@ -192,6 +250,10 @@
     <string name="tab_list_on">顯示於分頁列左側</string>
     <string name="tab_list_off">不顯示於分頁列</string>
 
+    <string name="settings_english_keyboard">預設英文鍵盤</string>
+    <string name="english_keyboard_on">彈出鍵盤時請求英文配置，實際效果取決於輸入法</string>
+    <string name="english_keyboard_off">維持輸入法目前語言</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">偵錯</string>
 
@@ -208,6 +270,24 @@
     <string name="gpu_unavailable">目前裝置不支援</string>
     <string name="gpu_enable_message">所有工作階段都會結束，系統將開啟實驗性 Vulkan GPU 並重新啟動。支援情況因裝置而異，可能發生異常。</string>
     <string name="gpu_disable_message">所有工作階段都會結束，系統將關閉 Vulkan GPU 並重新啟動。</string>
+
+    <string name="settings_gui">圖形顯示</string>
+    <string name="gui_summary">實驗性功能，執行 Wayland 應用程式</string>
+    <string name="gui_enable_message">所有工作階段都會結束，系統將開啟實驗性 Wayland 圖形顯示並重新啟動。</string>
+    <string name="gui_disable_message">所有工作階段都會結束，系統將關閉圖形顯示並重新啟動。</string>
+
+    <string name="open_display">開啟圖形顯示</string>
+    <string name="display_title">圖形顯示</string>
+    <string name="display_switch_terminal">切換至終端機</string>
+    <string name="display_close_window">關閉視窗</string>
+    <string name="display_toolbar_toggle">顯示或隱藏圖形工具列</string>
+    <string name="display_mode_touchpad">觸控板模式</string>
+    <string name="display_mode_direct_touch">直接觸控模式</string>
+    <string name="display_toggle_keyboard">顯示或隱藏鍵盤</string>
+    <string name="display_windows">視窗列表</string>
+    <string name="display_window_untitled">視窗 %1$d</string>
+    <string name="display_scale">顯示縮放</string>
+    <string name="display_scale_auto">自動</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">匯出診斷記錄</string>
@@ -241,6 +321,8 @@
     <string name="notification_prompt_dismiss">關閉通知提示</string>
     <string name="battery_prompt">允許背景工作不受電池最佳化限制</string>
     <string name="battery_prompt_dismiss">關閉電池用量提示</string>
+    <string name="local_network_prompt">允許存取區域網路以連線至區網裝置</string>
+    <string name="local_network_prompt_dismiss">關閉區域網路提示</string>
 
     <string name="channel_sessions">終端機工作階段</string>
     <plurals name="sessions_running">
@@ -254,8 +336,11 @@
 
     <string name="channel_network">網路服務</string>
     <string name="listening_title">%1$s 正在監聽連接埠 %2$d</string>
-    <string name="listening_mapped">其他裝置請連線至連接埠 %1$d：此手機上的應用程式無法使用連接埠 %2$d，因此 Appine 已改用前者。</string>
-    <string name="listening_direct">同一網路上的其他裝置可以連線</string>
+    <string name="listening_endpoint">請連線至 %1$s</string>
+    <string name="listening_port">請連線至這支手機的區域網路 IP，連接埠為 %1$d</string>
+    <string name="listening_mapped">%1$s（連接埠 %2$d 已對應至手機的連接埠 %3$d）</string>
+    <string name="copy_address">複製位址</string>
+    <string name="address_copied">已複製位址</string>
 
     <string name="channel_problems">處理程序與服務</string>
 

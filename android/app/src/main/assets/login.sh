@@ -91,14 +91,25 @@ has_stock_wheel_rule() {
         [ "$(cat "$wheel_conf" 2>/dev/null)" = "$stock_wheel_rule" ]
 }
 
-# Runs "$@" holding the lock that every login's installs of bundled packages share, so they run one
-# after another: whatever the command installs, it checks first whether a login that held the lock
-# before has installed it already. Uses a braced group rather than a subshell so interrupted=1 set
-# during a cancelled lock or apk wait propagates back to the caller, while closing fd 9 on exit.
+# Atomically writes the Appine wheel rule (caller holds /run/appine-rules.lock).
+write_wheel_rule() {
+    wt=$rules.wheel.$$
+    printf '%s\n' "$wheel_rule" >"$wt" && chmod 0644 "$wt" && mv -f "$wt" "$wheel_conf" || rm -f "$wt"
+}
+
+# Serializes bundled package installs across logins; each command rechecks completion state under
+# the lock. Creates the lockfile root-only under umask 077, then restores the caller's umask. Uses
+# a braced group rather than a subshell so interrupted=1 propagates while fd 9 closes on exit.
 locked() {
+    locked_umask=$(umask)
+    umask 077
     {
+        umask "$locked_umask"
         cancellable flock 9 && "$@"
     } 9>/run/appine-install.lock
+    locked_rc=$?
+    umask "$locked_umask"
+    return "$locked_rc"
 }
 
 # apk add, offline (without reading the repository index). When another apk holds apk's lock (the
@@ -119,15 +130,30 @@ apk_add() {
 }
 
 # Installs the bundled doas; then adds it once more by name, so world records doas rather than the
-# file and apk upgrade upgrades it as usual
+# file and apk upgrade upgrades it as usual. Recheck and write the marker under the same lock so a
+# partial install retries recording doas by name and concurrent logins do not reinstall it.
 install_doas() {
-    command -v doas >/dev/null || { apk_add /var/cache/appine/doas.apk && apk_add doas; }
+    [ -e "$installed" ] && return 0
+    if ! command -v doas >/dev/null 2>&1; then
+        apk_add /var/cache/appine/doas.apk || return 1
+        apk_add doas || return 1
+    elif apk info -e doas >/dev/null 2>&1; then
+        apk_add doas || return 1
+    fi
+    mkdir -p "${installed%/*}" && : >"$installed"
 }
 
-# Installs bash from the bundled packages; then adds it once more by name, as for doas
+# Installs bash from the bundled packages; then adds it once more by name, as for doas. Recheck and
+# remove the cache under the same lock so a partial install retries recording bash by name and
+# concurrent logins do not reinstall a completed bundle.
 bundle=/var/cache/appine/bash
 install_bash() {
-    [ -x /bin/bash ] || { apk_add "$bundle"/*.apk && apk_add bash; }
+    [ -d "$bundle" ] || return 0
+    if ! apk info -e bash >/dev/null 2>&1 || [ ! -x /bin/bash ]; then
+        apk_add "$bundle"/*.apk || return 1
+    fi
+    apk_add bash || return 1
+    rm -rf "$bundle"
 }
 
 # A separate bundle so procps-ng also installs when the login shell is not bash. Check the package
@@ -180,16 +206,45 @@ apt_update() {
     return "$status"
 }
 
-# Installs bash when $1, an account's login shell, is /bin/bash and bash is missing, and deletes its
-# packages once it is there
+# Installs bash when $1, an account's login shell, is /bin/bash and the staged bundle is still
+# present, removing the bundle under the install lock only after bash is recorded by name.
 ensure_shell() {
-    [ "$1" = /bin/bash ] && [ ! -x /bin/bash ] && [ -d "$bundle" ] || return 0
-    locked install_bash
-    if [ -x /bin/bash ]; then
-        rm -rf "$bundle"
-    else
-        echo "appine: cannot install bash now, using /bin/sh; Appine tries again at the next login" >&2
+    [ "$1" = /bin/bash ] && [ -d "$bundle" ] || return 0
+    if ! locked install_bash; then
+        if [ -x /bin/bash ]; then
+            echo "appine: cannot finish registering bash now; Appine tries again at the next login" >&2
+        else
+            echo "appine: cannot install bash now, using /bin/sh; Appine tries again at the next login" >&2
+        fi
     fi
+}
+
+# Adds $user to the admin group on first login and records it in $admins under /run/appine-rules.lock
+# so simultaneous first logins and refresh_rules never race on $admins or $wheel_conf.
+ensure_admin() {
+    old_umask=$(umask)
+    umask 077
+    {
+        umask "$old_umask"
+        flock 9 || return 1
+        grep -Fqsx -- "$user" "$admins" && return 0
+        if [ "$group" = wheel ]; then
+            addgroup "$user" wheel
+            mkdir -p /etc/doas.d
+            if has_stock_wheel_rule || { [ ! -e "$wheel_conf" ] && [ ! -L "$wheel_conf" ]; }; then
+                write_wheel_rule
+            elif ! grep -Fqsx -- "$wheel_rule" "$wheel_conf" &&
+                ! grep -Fqsx -- "$stock_wheel_rule" "$wheel_conf"; then
+                printf '%s\n' "$wheel_rule" >>"$wheel_conf"
+            fi
+        else
+            usermod -aG sudo "$user"
+        fi
+        ingroup "$user" && mkdir -p "${admins%/*}" && printf '%s\n' "$user" >>"$admins" && fresh=1
+    } 9>/run/appine-rules.lock
+    rc=$?
+    umask "$old_umask"
+    return "$rc"
 }
 
 # Admins without a password (still in the group) are not asked for a password when escalating. The
@@ -206,12 +261,15 @@ refresh_rules() (
     flock 9 || exit 1
     # Upgrade an unmodified stock wheel rule so `doas -s` preserves busybox ash's ENV hook.
     if [ "$group" = wheel ] && has_stock_wheel_rule; then
-        wt=$rules.wheel.$$
-        printf '%s\n' "$wheel_rule" >"$wt" && chmod 0644 "$wt" && mv -f "$wt" "$wheel_conf" || rm -f "$wt"
+        write_wheel_rule
     fi
     nopass=
+    seen=
     if [ -f "$admins" ]; then
-        while read -r u; do
+        while read -r u || [ -n "$u" ]; do
+            [ -n "$u" ] || continue
+            case " $seen " in *" $u "*) continue ;; esac
+            seen="$seen $u"
             ingroup "$u" || continue
             pw=$(awk -F: -v u="$u" '$1 == u { sub(/^!+/, "", $2); print "=" $2; exit }' /etc/shadow 2>/dev/null)
             case $pw in '=' | '=*') nopass="$nopass $u" ;; esac
@@ -269,6 +327,10 @@ root) ;;
     ;;
 esac
 
+if [ -S /run/appine/wayland-0 ] && [ ! -d /tmp/.X11-unix ]; then
+    (umask 0; mkdir -m 1777 -p /tmp/.X11-unix) 2>/dev/null || :
+fi
+
 if [ "$user" = root ]; then
     refresh_rules
     # Start in the restored directory, otherwise the home directory
@@ -290,52 +352,39 @@ fi
 # the next login
 fresh=
 if ! grep -Fqsx -- "$user" "$admins"; then
-    if [ "$group" = wheel ]; then
-        addgroup "$user" wheel
-        mkdir -p /etc/doas.d
-        if has_stock_wheel_rule; then
-            printf '%s\n' "$wheel_rule" >"$wheel_conf"
-        elif ! grep -Fqsx "$wheel_rule" "$wheel_conf" &&
-            ! grep -Fqsx "$stock_wheel_rule" "$wheel_conf"; then
-            printf '%s\n' "$wheel_rule" >>"$wheel_conf"
-        fi
-    else
-        usermod -aG sudo "$user"
-    fi
-    if ingroup "$user"; then
-        mkdir -p "${admins%/*}"
-        echo "$user" >>"$admins"
-        fresh=1
-    else
+    ensure_admin ||
         echo "appine: cannot add $user to the $group group; Appine tries again at the next login" >&2
-    fi
 fi
 
 # Privilege tool: once installed (or already present) it is recorded, and if the user uninstalls it
-# later it is not installed again; if it could not be installed (Debian had no network then), it is
-# retried at every later login
+# later it is not installed again; if it could not be installed (Debian had no network then, or
+# Alpine failed before recording doas by name), it is retried at every later login
 installed=/var/lib/appine/$tool-installed
 tried=
 interrupted=
-if [ ! -e "$installed" ] && ! command -v "$tool" >/dev/null; then
-    tried=1
+if [ ! -e "$installed" ]; then
+    command -v "$tool" >/dev/null 2>&1 || tried=1
     if [ "$group" = wheel ]; then
         locked install_doas
     else
-        # Downloading the index and the package from the network takes a few minutes, so apt's
-        # output (the progress) is shown as usual. Ctrl-C during the download interrupts apt-get and
-        # skips installing this time; for the dpkg step apt starts a new session in a
-        # pseudo-terminal of its own, so Ctrl-C cannot reach it, and apt stops only after it has
-        # finished installing. While another apt runs, apt-get install waits for dpkg's lock itself
-        # (an hour at most), saying so
-        echo "appine: installing sudo so that $user can become root (Ctrl-C skips it until the next login)"
-        if apt_update && [ -z "$interrupted" ]; then
-            cancellable env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=3600 install -y sudo </dev/null
+        if [ -n "$tried" ]; then
+            # Downloading the index and the package from the network takes a few minutes, so apt's
+            # output (the progress) is shown as usual. Ctrl-C during the download interrupts apt-get and
+            # skips installing this time; for the dpkg step apt starts a new session in a
+            # pseudo-terminal of its own, so Ctrl-C cannot reach it, and apt stops only after it has
+            # finished installing. While another apt runs, apt-get install waits for dpkg's lock itself
+            # (an hour at most), saying so
+            echo "appine: installing sudo so that $user can become root (Ctrl-C skips it until the next login)"
+            if apt_update && [ -z "$interrupted" ]; then
+                cancellable env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=3600 install -y sudo </dev/null
+            fi
+        fi
+        if command -v sudo >/dev/null 2>&1; then
+            mkdir -p "${installed%/*}" && : >"$installed"
         fi
     fi
 fi
-if command -v "$tool" >/dev/null; then
-    : >"$installed"
+if [ -e "$installed" ] && command -v "$tool" >/dev/null 2>&1; then
     # Say so when the user was first added to the group, or when the tool was installed only this
     # time (no network before, skipped)
     if [ -n "$fresh" ] || [ -n "$tried" ]; then
@@ -345,7 +394,11 @@ elif [ -n "$interrupted" ]; then
     # The progress line of the interrupted apt stopped halfway
     printf '\nappine: skipped installing %s; Appine tries again at the next login\n' "$tool" >&2
 elif [ ! -e "$installed" ]; then
-    echo "appine: $user is in the $group group, but $tool is not installed yet; Appine tries again at the next login" >&2
+    if command -v "$tool" >/dev/null 2>&1; then
+        echo "appine: cannot finish registering $tool now; Appine tries again at the next login" >&2
+    else
+        echo "appine: $user is in the $group group, but $tool is not installed yet; Appine tries again at the next login" >&2
+    fi
 fi
 
 refresh_rules
@@ -362,6 +415,15 @@ if [ -x "$shell" ]; then
     esac
 else
     set -- -s /bin/sh
+fi
+
+# Prepare a per-user XDG runtime directory owned by the target user when Wayland display is enabled.
+if [ -S /run/appine/wayland-0 ]; then
+    uid=$(field "$user" 3 /etc/passwd)
+    gid=$(field "$user" 4 /etc/passwd)
+    if [ -n "$uid" ] && [ -n "$gid" ] && [ ! -e "/run/user/$uid" ]; then
+        mkdir -p /run/user && mkdir -m 0700 "/run/user/$uid" && chown "$uid:$gid" "/run/user/$uid"
+    fi 2>/dev/null || :
 fi
 
 # Run as a login shell (reads /etc/profile); su sets HOME, SHELL, USER and LOGNAME. su -l is not

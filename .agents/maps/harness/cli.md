@@ -3,150 +3,67 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/harness/cli.md` for the paired decision history (pre-split decisions D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41 stay in `.agents/decisions/harness.md`).
 >
-> Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
+> Verified: 2026-12-16 (full mapping, 10 claims independently verified; 9 confirmed, 1 partial patched)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: upstream's regression coverage for Unix reply addresses, queued signals and overlay executable reopens alongside the retained root-owned shared-storage fixtures)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored two-tier shared-storage integration coverage including STATX fallback)
 
 ## Responsibilities
 
-`harness/cli` owns `hosts/cli/` and `tests/guest/`: appine-run argument handling, host-terminal
-setup, result reporting and the cargo integration/guest-test drivers. Kernel run/boot lifecycle
-remains `kernel/boot`, console semantics `kernel/tty`, host terminal helpers `hal`;
-benchmarks are `harness`, differential testing `harness/diff`.
+Owns `hosts/cli/` and `tests/guest/`: `appine-run` CLI frontend (flag parsing, `--import`/`--export`, raw terminal/`SIGWINCH`/stop signaling, optional Android interactive-shell DNS preload, exit/Tier-1 `--stats`), 57 guest test sources (`tests/guest/*.{S,c,h}`), and 8 aarch64-Linux cargo integration suites (`audio`, `bench`, `display`, `guest`, `rootfs`, `shared_storage`, `wayland`, `wayland_apps`).
 
 ## Key types
 
-- `RunOptions` (tier, rootfs, terminal, memory limit, low-port offset, always-map-low-ports, init,
-  stop pipe) and `Terminal` (input and output fds, the fd whose size is followed, the resize pipe)
-  — what `appine-run` passes to the kernel's `run`; `RunReport` (status, Tier 1 statistics),
-  `RunError` (I/O, rootfs, exec, load, console, Tier 1 unavailable, internal), `ExitStatus`
-  (exited, or signalled with signal, pc, fault address and core dump).
-- `Interactive` (in `rootfs_programs.rs`) — a child `appine-run --pty /bin/sh -i` with a fixed
-  prompt and `expect`/`send`/`exit` under 30 s deadlines, killed on drop, for PTY tests.
+- `RunOptions`, `Terminal`, `RunReport`, `RunError`, `ExitStatus`, `DbtStats`, `Tier` — kernel launch/exit/stats types from `appine_kernel`.
+- `Interactive` (`hosts/cli/tests/rootfs.rs`) — PTY-backed `appine-run --pty /bin/sh -i` test driver (`appine$ `, 30 s deadlines, kill-on-drop).
+- `PacedNullAudioBackend` / `PacedNullStream` (`audio.rs`) — wall-clock-paced test `AudioBackend` verifying stream lifecycle, frame count, and peak amplitude.
+- `TestDisplayBackend` / `TestDisplayConn` (`display.rs`) — mock `DisplayBackend` testing `HostFd` (`PinnedMemfd`, `Memfd`, `Pipe`) and `eventfd` wakes.
+- `TestSink`, `ConsoleCapture`, `GuestProc`, `WaylandSession` (`wayland.rs`, `wayland_apps.rs`) — headless `appine_wayland::Compositor` E2E harnesses.
 
 ## Public entry points
 
-- `appine-run [options] [--] <program> [args…]`: `--tier 0|1` (default 0), `--rootfs <dir>`,
-  `--env N=V` (repeatable), `--pty`/`--no-pty`, `--memory-limit <n[KMG]|none>`,
-  `--low-port-offset <n>`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`,
-  `--version`; `appine-run --rootfs <dir> --import <tar.gz>` makes a store.
-- `cargo test --workspace` (three existing integration files build on aarch64 Linux;
-  `shared_storage` also builds on aarch64 Android).
+- Binary `appine-run [options] [--] <program> [args...]`, `--rootfs <dir> --import <tar.gz>`, `--rootfs <dir> --export <tar.gz>` (`--tier 0|1`, `--env`, `--pty`/`--no-pty`, `--memory-limit`, `--low-port-offset`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`, `--version` printing AGPLv3+ notice).
+- Tests (`cargo test -p appine-run`): 1 unit test in `hosts/cli/src/main.rs` plus 8 `linux`/`aarch64`-gated suites (`audio` 4, `bench` 1, `display` 2, `guest` 51, `rootfs` 75, `shared_storage` 6, `wayland` 1, `wayland_apps` 4).
 
 ## Data flow / lifecycle
 
-### `appine-run`
+### CLI execution (`hosts/cli/src/main.rs`)
 
-- Options stop at the first argument that is not UTF-8, does not start with `-`, or is `--`; an
-  option with a value takes it as the next argument or after `=`, and a flag given a value
-  (`--pty=0`) is a usage error. argv is the program and its arguments as given; the environment is
-  only the `--env` values. Usage errors (unknown options, bad values, no program) exit 2.
-- `--import` (only with `--rootfs`) imports and syncs the store, prints its counts and exits (1 on
-  failure, "the inode store already exists" for an existing one); anything after it is ignored.
-- Without `--rootfs` the program is a host file and the guest has no filesystem (dynamically linked
-  programs fail to load); with `--rootfs` the path is resolved in the store.
-- A PTY is used by default when stdin and stdout are both terminals. `--pty` forces one and
-  `--no-pty` gives the guest the host's stdio. With a PTY, terminal input goes raw and is
-  restored on exit. A raw-mode error is reported and execution continues. `SIGWINCH` updates
-  the guest's window size from the output terminal, falling back to the input terminal. With
-  neither, it defaults to 24×80. Guest stdout and stderr both reach fd 1.
-- On Android, a recognized interactive shell with a PTY starts the system DNS loader in a
-  background thread (joined before exit). Command and script invocations load it on demand. Set
-  `APPINE_PRELOAD_ANDROID_DNS=0` to disable preloading.
-- The kernel's `run` starts a machine, opens the console, boots by inittab with `--init`, spawns
-  the program and bridges the terminal; afterwards it shuts down by inittab (`--init`; a reboot
-  request is only a shutdown) or kills everything, then joins the bridge.
-- Exit status (after the host terminal is restored): the guest's code; 128 + signal (with a line
-  naming the signal, and the pc and address when known); 127 when the program is not found; 1 when
-  the store cannot be opened; 126 for every other error (cannot load or execute, the console, no
-  Tier 1 on this host, internal errors). `--stats` prints Tier 1's statistics.
-- `SIGINT`, `SIGTERM` and `SIGHUP` to `appine-run` (`timeout`, ^C with `--no-pty`, a closed
-  terminal) are caught once a run starts (`appine_hal::stop_notifier`) and handed to the kernel's
-  `run` (`RunOptions::stop`): the first is sent on to the program, one at least a second later
-  ends every guest process (duplicates sent to the whole process group by `timeout` or a terminal
-  arrive together); the run then ends as usual, so the inittab shutdown, the final store sync and
-  the host terminal's restore still happen.
-- `borrow-check` is a default feature, so every build, the release binaries used by difftest,
-  LTP and the survey included, checks that no borrow is held across a BKL release.
-- Environment knobs read by the kernel and engine: `APPINE_LOG` and `APPINE_STRACE` (on when set,
-  not empty and not `0`; tracing also routes fast syscalls through the BKL), `APPINE_PERF_MAP`
-  (any value; Tier 1 writes `/tmp/perf-<pid>.map`), `APPINE_ON_BUG` (`kill`/`abort`; by default release
-  builds kill only the guest process), `APPINE_TEST_HOOKS` (exactly `1`, only in debug or
-  `test-hooks` builds), `APPINE_DBT_REGS` (`go` or `default`), `APPINE_BKL_WATCHDOG` (the
-  watchdog's threshold in whole seconds, 10 by default, 0 off; the tests set 1 with a test hook
-  that holds the BKL).
+- Option parsing stops at `--`, non-UTF-8, or non-`-` arg (`--opt=val` allowed; flags reject `=value` with exit 2). `--import`/`--export` are mutually exclusive and require `--rootfs` (`import_rootfs` + `sync_store`; `export_rootfs` unlinking target on error).
+- Enables PTY via `pty.unwrap_or(isatty(0) && isatty(1))`, entering `RawMode::enter(0)` if stdin tty, setting window fd (`1` else `0`), installing `sigwinch_notifier` + `stop_notifier`, and on Android launching `"dns-preload"` (`preload_android_resolver`) for interactive shells (`sh|ash|bash|dash|zsh|ksh|fish` unless `APPINE_PRELOAD_ANDROID_DNS=0`).
+- Runs `appine_kernel::run`, drops `RawMode`, joins `"dns-preload"`, prints `--stats` (`DbtStats` incl. `fast_loops`/`traces`) to stderr, and exits (`NotFound`/`ENOENT` -> 127, `Rootfs` -> 1, other `RunError` -> 126, `Signaled` -> `128 + sig`).
 
-### Integration tests and benchmarks
+### Cargo integration suites (`hosts/cli/tests/*.rs`)
 
-- Guest programs (`tests/guest`): assembly built with `$CC` or the host `cc` (`-nostdlib -static
-  -no-pie`), C with `musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`, both natively on the
-  aarch64 host; most run as host paths, a few are copied into the store.
-- `rootfs_programs` imports the newest Alpine tarball by version under `target/rootfs/` (or
-  `APPINE_ROOTFS_TARBALL`) into one shared store per test process, which tests running at the same
-  time share; groups cover busybox and files, core dumps and the kernel log, shell semantics and
-  job control, procfs/sysfs/net, the PTY (interactive shell, ^C/^Z, vi, end of input without a
-  store), limits, OOM and cgroups, the Tier 1 code cache, the `Machine` API (low ports, several
-  consoles, inittab with `appine-run --init`, the Files app's inotify and writes), importing into
-  an existing store, user namespaces, answers of Linux 6.1 that kernels after 6.8 changed
-  (`tiocsti.c`, and `linux61.c`: timerfd and signalfd reads, epoll_wait's error order, FUSE clones,
-  loop block sizes), and one network test (`apk add`, `git clone`, Python imports
-  at Tier 1 in a store of its own, gated by `APPINE_NETWORK_TESTS=1`, run only by `full.yml`).
-  Most cases run under both tiers.
-- In debug builds the host-refused TCP filter check runs `sockfilter` and the filtered DNAT
-  variant of `net_regressions` on both tiers, using hook 14 to force the restricted-host path.
-- Without a store or `musl-gcc` the tests skip with a message (each rootfs test that skips says
-  so), unless `APPINE_REQUIRE_ROOTFS=1` / `APPINE_REQUIRE_MUSL=1` (set in CI); bug-injection and
-  BKL-watchdog tests run only in debug builds and return silently otherwise. No cargo test sends
-  `appine-run` a stop signal. The rootfs tests, difftest, LTP and the survey choose the newest
-  Alpine tarball by version (`version_key`, `sort -V`).
-- `shared_storage` imports Alpine into a fresh temporary store per tier/test and mounts a live host
-  directory through `Machine::mount_shared_storage`. Its six cases run with Interpreter and Dbt:
-  both aliases and uid 65534; Unicode/spaces, empty and 128 KiB binary files; raw getdents64/stat
-  inode agreement; append/truncate and namespace changes; fresh host edits; open inodes after host
-  replacement/unlink; guest-resolved symlinks; a missing host root becoming usable; preservation of
-  covered store `/sdcard` data; and four concurrent workers walking eight levels 128 times each.
-  Guest waits have 30 s deadlines, with 60 s for the concurrency stress. The inode probe is a
-  freestanding aarch64 C executable with direct syscalls, built with the host C driver.
-  Missing Alpine skips unless `APPINE_REQUIRE_ROOTFS=1`; this suite
-  does not exercise Android's settings UI or all-files grant.
-  Store-side fixture writes explicitly use uid/gid 0, retaining root ownership through the
-  kernel's ownership-aware `write_file` API.
+- `guest.rs` (51): compiles `tests/guest/*.S` (`cc -nostdlib -static -no-pie`) and `*.c` (`musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`), testing Tier 0/1 flags, ELF/faults, `churn`/`posix`/`threads`/`net*`/`jit` (`DC CVAP`/`DC CVADP` faults), stdio, `store_relatime`, `overlay_*`, `ptrace_fuse`, `fuse_mm_fixes`, and debug-assertion hooks (`bugs`, `clockjump`, `sockfilter`, `bkl_watchdog_*`, `bkl_stall_reaches_the_host`).
+- `rootfs.rs` (75): shares an imported Alpine store covering busybox, `uname` (`6.12.0-appine`), coredumps, `waits`/`tiocsti`/`linux612`/sysctls/`dmesg`/`ioprio`/`traffic`/`reflink`/`crashlog`, `Machine` multi-console/password/`--init`/low-ports/OOM/`browse_changing` + `hostclone`, backup `--export`/`--import`, Tier 1 code-cache sharing, PTY `Interactive`, and `APPINE_NETWORK_TESTS=1`.
+- `audio.rs` (4), `display.rs` (2), `wayland.rs` (1), `wayland_apps.rs` (4, `APPINE_REQUIRE_WAYLAND_APPS=1` for `weston-simple-shm`, `wl-copy`/`wl-paste`, `foot`, and rootful `Xwayland` with embedded `appine-x11.sh`), and `bench.rs` (1, comparing `appine_bench::PROGRAMS` across native/Tier 0/1).
+
+- `shared_storage.rs` has six cases on both tiers: both aliases and nonroot read/write, host
+  refresh, concurrent deep walks, open handles across rename/unlink, guest symlink resolution,
+  and late host access with existing aliases preserved. Its freestanding inode checker sends
+  real `statx` birth-time requests to exercise host ENOSYS/GETATTR fallback. Run with
+  `APPINE_REQUIRE_ROOTFS=1` to reject missing-rootfs skips.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- Developers, `harness` CI/benchmarks/LTP/survey/crash runners and `harness/diff` invoke appine-run.
-- Cargo test runs the four integration files, with the shared-storage suite available on Android too.
+- `.github/workflows/{ci,full,release}.yml`, `scripts/{difftest,ltp,survey}`.
 
 ### Outbound
 
-- `appine_kernel` provides run/options/reports, Machine, store import and sync.
-- `hal` provides RawMode, isatty, SIGWINCH and stop notifiers, and `net::preload_android_resolver`
-  on Android.
-- `harness` supplies `appine-bench` as a dev-dependency and development container/CI.
-- `android/setup` fetches rootfs artifacts; guest builds use cc/musl-gcc.
+- `appine-kernel`, `appine-hal`, `appine-bench` (dev), `appine-wayland` (dev), `android/app/src/main/assets/appine-x11.sh`, `android/setup` (minirootfs), host `cc`/`musl-gcc`/`tar`/`script`.
 
 ## Invariants and gotchas
 
-- Each receive, signal-wait or child-wait output in `fs_mm_regressions` that needs a FUSE fault maps a distinct fixture
-  inode. Private mappings of the same file page share the initial read, which can leave later
-  calls without a daemon callback. `fs_io_regressions` checks FIFO close events across dup and unlink/reopen on store and overlay paths.
-- Default builds enable borrow-check; runners detect kernel bugs on stderr via
-  `appine: internal error`, even when guest exit status otherwise looks successful.
-- Required-rootfs/musl switches make missing prerequisites fail rather than silently skip;
-  bug-injection and BKL-watchdog cases only run in debug builds.
-- RunOptions/Terminal/RunReport/RunError are kernel API types consumed here, not owned here.
-- On Termux, CLI integration linking needs the real system libandroid for the existing DNS bridge:
-  use `RUSTFLAGS='-L native=/system/lib64'` and
-  `LD_LIBRARY_PATH='/system/lib64:/data/data/com.termux/files/usr/lib'`; its linker stub omits
-  `android_res_*` symbols.
+- `default = ["borrow-check"]` enables borrow checking in release `appine-run` builds used by difftest/LTP/surveys.
+- Missing `musl-gcc` / rootfs skips tests unless `APPINE_REQUIRE_MUSL=1` / `APPINE_REQUIRE_ROOTFS=1`; `wayland_apps` requires `APPINE_REQUIRE_WAYLAND_APPS=1`; networked tests require `APPINE_NETWORK_TESTS=1`; debug hook tests return silently without `debug_assertions`.
+- Parallel guest/audio/display/wayland compiles write to PID+counter temp paths and atomically rename before execution; `ConsoleCapture::drop` closes console before joining reader thread to avoid unwind deadlocks.
 
 ## Open questions
 
-- Should `--import` install the stop handlers (SIGINT now ends it by default)?
+- Should `--import` install `stop_notifier` handlers?
 
 ## To verify
 
-- IPv6 availability in `harness`'s development containers: without it the two always-map
-  low-port cases skip with a captured message.
+- `always_map = true` IPv6 low-port checks inside `scripts/dev` containers lacking IPv6, and Android-only `"dns-preload"` / `APPINE_PRELOAD_ANDROID_DNS=0` behavior.

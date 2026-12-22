@@ -2,21 +2,21 @@
 # and seqpacket sockets one call is one message whatever the iovecs, and a plain write or read of
 # over 64 KiB is still one message; a readv on a pipe returns what was there instead of waiting
 # again once the first iovec is full; an eventfd value read may span iovecs, while its write (a
-# plain write operation) goes iovec by iovec; zero-length reads and writes on sockets. A timerfd
-# read split across iovecs is not compared: 6.1 and 6.8 read timerfds iovec by iovec (EINVAL),
-# while 6.10 gave them read_iter, so CI's newer kernel reads the count across them
-# (tests/guest/linux61.c checks 6.1's answer).
+# plain write operation) goes iovec by iovec; zero-length reads and writes on sockets. Timerfd counts and
+# signalfd records can span iovecs.
 cd /tmp
 cat > /tmp/vio.c <<'C'
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
@@ -138,15 +138,29 @@ int main(void)
     rc("eventfd readv 4+4", readv(e, ev_in, 2));
     printf("  value %#llx\n", w);
 
-    /* timerfd: the count in one iovec */
     int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
-    struct itimerspec its = {.it_value = {0, 1000000}};
+    struct itimerspec its = {.it_value = {0, 1}};
     timerfd_settime(t, 0, &its, NULL);
-    usleep(20000);
+    poll(&(struct pollfd){.fd = t, .events = POLLIN}, 1, 1000);
     unsigned long long count = 0;
-    struct iovec tf_whole[1] = {{&count, 8}};
-    rc("timerfd readv 8", readv(t, tf_whole, 1));
+    struct iovec ticks[] = {{&count, 4}, {(char *)&count + 4, 3}};
+    rc("timerfd readv 4+3", readv(t, ticks, 2));
+    ticks[1].iov_len++;
+    rc("timerfd readv 4+4", readv(t, ticks, 2));
     printf("  count %llu\n", count);
+
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &mask, NULL);
+    int s = signalfd(-1, &mask, SFD_NONBLOCK);
+    raise(SIGUSR1);
+    struct signalfd_siginfo info = {0};
+    struct iovec record[] = {{&info, 64}, {(char *)&info + 64, 63}};
+    rc("signalfd readv 64+63", readv(s, record, 2));
+    record[1].iov_len++;
+    rc("signalfd readv 64+64", readv(s, record, 2));
+    printf("  signo %u\n", info.ssi_signo);
     return 0;
 }
 C

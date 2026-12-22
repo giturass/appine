@@ -20,12 +20,11 @@ const PROT_MASK: u32 = prot::READ | prot::WRITE | prot::EXEC;
 ///
 /// [`Mm::protect`]: crate::mm::Mm::protect
 const PROT_GROWS: u32 = 0x0100_0000 | 0x0200_0000;
-/// Mapping type bits: `MAP_SHARED`, `MAP_PRIVATE`, `MAP_SHARED_VALIDATE`.
-const MAP_TYPE: u32 = 0x0f;
+
 const MAP_SHARED_VALIDATE: u32 = 0x03;
 /// Flags MAP_SHARED_VALIDATE recognises (Linux's `LEGACY_MAP_MASK` plus `MAP_FIXED_NOREPLACE`,
 /// `MAP_UNINITIALIZED`, and the page-size bits of MAP_HUGETLB).
-const MAP_VALIDATE_KNOWN: u32 = MAP_TYPE
+const MAP_VALIDATE_KNOWN: u32 = flags::MAP_TYPE
     | flags::MAP_FIXED
     | flags::MAP_ANONYMOUS
     | 0x0100 // MAP_GROWSDOWN
@@ -36,7 +35,7 @@ const MAP_VALIDATE_KNOWN: u32 = MAP_TYPE
     | 0x8000 // MAP_POPULATE
     | 0x1_0000 // MAP_NONBLOCK
     | 0x2_0000 // MAP_STACK
-    | 0x4_0000 // MAP_HUGETLB
+    | flags::MAP_HUGETLB
     | flags::MAP_FIXED_NOREPLACE
     | 0x400_0000 // MAP_UNINITIALIZED
     | 0xfc00_0000; // page-size bits above MAP_HUGE_SHIFT
@@ -80,21 +79,24 @@ pub(super) fn mmap(
     let mut prot = prot & PROT_MASK;
     // READ_IMPLIES_EXEC: a readable mapping is executable too, unless it is a file on a noexec
     // mount (do_mmap)
-    let implies_exec = prot & prot::READ != 0 && read_implies_exec(cx);
+    let implies_exec = prot & prot::READ != 0
+        && read_implies_exec(cx)
+        && !(prot & prot::WRITE != 0 && cx.mm().mdwe_refuse_exec_gain());
     if !offset.is_multiple_of(PAGE_SIZE) {
         return Err(Errno::EINVAL);
     }
-    let kind = match flags & MAP_TYPE {
+    let kind = match flags & flags::MAP_TYPE {
         // MAP_SHARED_VALIDATE requires every flag to be recognised (MAP_SYNC works only on DAX
         // files)
         MAP_SHARED_VALIDATE if flags & !MAP_VALIDATE_KNOWN != 0 => {
             return Err(Errno::EOPNOTSUPP);
         }
         MAP_SHARED_VALIDATE => flags::MAP_SHARED,
+        flags::MAP_DROPPABLE if flags::valid_droppable(flags) => flags::MAP_DROPPABLE,
         k @ (flags::MAP_SHARED | flags::MAP_PRIVATE) => k,
         _ => return Err(Errno::EINVAL),
     };
-    let mut flags = (flags & !MAP_TYPE) | kind;
+    let mut flags = (flags & !flags::MAP_TYPE) | kind;
     // Shared anonymous memory cannot grow down
     let growsdown = flags & flags::MAP_GROWSDOWN != 0;
     if growsdown && flags & flags::MAP_ANONYMOUS != 0 && kind == flags::MAP_SHARED {
@@ -205,8 +207,10 @@ pub(super) fn mmap(
                         }
                     };
                     if let Some(object) = &mapping_object {
-                        super::fs::reconcile_mapping(cx.kr(), ino, object)?;
-                        fd = object.as_raw_fd();
+                        if object.reconcile {
+                            super::fs::reconcile_mapping(cx.kr(), ino, &object.file)?;
+                        }
+                        fd = object.file.as_raw_fd();
                         file_source = Some(FileSource::PinnedStore);
                     } else {
                         f = file.borrow();
@@ -223,7 +227,49 @@ pub(super) fn mmap(
                 accessed = Some(file.clone());
                 Some((fd, offset, may_write))
             }
+            FileKind::FuseSnapshot(s) => {
+                if !f.readable() || shared_write {
+                    return Err(Errno::EACCES);
+                }
+                if on_noexec(cx, &f) {
+                    if prot & prot::EXEC != 0 {
+                        return Err(Errno::EPERM);
+                    }
+                    deny_exec = true;
+                }
+                label = Some((f.path.clone(), crate::vfs::fuse::key(s.id)));
+                file_mnt = Some(f.mnt);
+                Some((s.file.as_raw_fd(), offset, false))
+            }
+            FileKind::HostOwned(owned) => {
+                let raw = owned.as_raw_fd();
+                let st = appine_hal::fstat(raw).map_err(Errno)?;
+                if st.st_mode & crate::vfs::store::mode::S_IFMT != crate::vfs::store::mode::S_IFREG
+                {
+                    return Err(Errno::ENODEV);
+                }
+                if !f.readable() || shared_write && !f.writable() {
+                    return Err(Errno::EACCES);
+                }
+                label = Some((f.path.clone(), st.st_ino));
+                Some((raw, offset, f.writable()))
+            }
             FileKind::Render { ino, file } => {
+                if !f.readable() || (shared_write && !f.writable()) {
+                    return Err(Errno::EACCES);
+                }
+                if !shared || prot & prot::EXEC != 0 || growsdown {
+                    return Err(Errno::EINVAL);
+                }
+                gpu_mapping = Some(file.mapping(offset, len)?);
+                label = Some((f.path.clone(), *ino));
+                if !f.pseudo {
+                    file_mnt = Some(f.mnt);
+                }
+                deny_write = !f.writable();
+                None
+            }
+            FileKind::AlsaPcm { ino, file } => {
                 if !f.readable() || (shared_write && !f.writable()) {
                     return Err(Errno::EACCES);
                 }
@@ -278,12 +324,13 @@ pub(super) fn mmap(
         }
     };
     if let Some(aligned) = len.checked_next_multiple_of(PAGE_SIZE).filter(|&l| l != 0) {
+        cx.mm().check_mmap_prot(prot)?;
         let map_locked = flags & flags::MAP_LOCKED != 0;
         if map_locked && cx.memlock_limit() == 0 {
             // Linux 6.1 `do_mmap`: MAP_LOCKED checks `can_do_mlock` before `mlock_future_check`.
             return Err(Errno::EPERM);
         }
-        if map_locked || cx.mm().lock_future {
+        if map_locked || cx.mm().lock_future && kind != flags::MAP_DROPPABLE {
             check_memlock_future(cx, aligned)?;
         }
     }
@@ -324,7 +371,7 @@ pub(super) fn mmap(
     const MAP_NONBLOCK: u32 = 0x10000;
     let populate = flags & (MAP_POPULATE | MAP_NONBLOCK) == MAP_POPULATE
         || flags & flags::MAP_LOCKED != 0
-        || cx.mm().lock_future && !cx.mm().lock_onfault;
+        || kind != flags::MAP_DROPPABLE && cx.mm().lock_future && !cx.mm().lock_onfault;
     if populate {
         let _ = populate_range(cx, start, len, false);
     }
@@ -359,21 +406,19 @@ pub(super) fn mremap(
         // MREMAP_FIXED may have unmapped a destroyed SysV segment's last attachment
         crate::ipc::reap_shm(cx.k());
         // Refill from the moved mapping's retained description, even after unlink.
-        for r in refill {
+        for mut r in refill {
             let mut mm = cx.mm_mut();
             match &r.file {
                 Some(f) => {
                     let flags = flags::MAP_PRIVATE | flags::MAP_FIXED;
                     let src = Some((f.as_raw_fd(), r.offset, false));
-                    mm.map(
-                        r.start,
-                        r.len,
-                        r.prot,
-                        flags,
-                        src,
-                        r.tmpfs.clone().map(FileSource::Tmpfs),
-                    )?;
-                    mm.label(r.start, r.len, r.name.clone(), r.ino);
+                    let file_source = r
+                        .tmpfs
+                        .take()
+                        .map(FileSource::Tmpfs)
+                        .or(r.ephemeral.then_some(FileSource::Ephemeral));
+                    mm.map(r.start, r.len, r.prot, flags, src, file_source)?;
+                    mm.label(r.start, r.len, r.name.take(), r.ino);
                     if let Some(mnt) = r.mnt {
                         mm.set_mnt(r.start, r.len, mnt);
                     }
@@ -871,6 +916,23 @@ pub(super) fn msync(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32) -> SysResu
     Ok(0)
 }
 
+pub(super) fn mseal(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32) -> SysResult {
+    if flags != 0 || !addr.is_multiple_of(PAGE_SIZE) {
+        return Err(Errno::EINVAL);
+    }
+    let len = len
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(Errno::EINVAL)?;
+    let end = addr.checked_add(len).ok_or(Errno::EINVAL)?;
+    if len == 0 {
+        return Ok(0);
+    }
+    if end > 1 << VA_BITS {
+        return Err(Errno::ENOMEM);
+    }
+    cx.mm_mut().mseal(addr, len).map(|()| 0)
+}
+
 pub(super) fn munmap(cx: &mut Cx<'_>, addr: u64, len: u64) -> SysResult {
     cx.mm_mut().munmap(addr, len)?;
     // A segment marked for removal goes with its last attachment, whatever detaches it
@@ -911,7 +973,7 @@ pub(super) fn mincore(cx: &mut Cx<'_>, addr: u64, len: u64, vec: u64) -> SysResu
 /// process_mrelease (Linux 6.1's `mm/oom_kill.c`): frees the private memory of a process that is
 /// exiting before its threads have all gone (lmkd and earlyoom call it right after SIGKILL). Flags
 /// are `EINVAL`; anything but a pidfd is `EBADF` (a `/proc/<pid>` directory too, unlike
-/// pidfd_send_signal); a process with no thread left holding its address space (a zombie, or
+/// pidfd_send_signal); a non-leader thread pidfd or a process with no thread holding its address space (zombie or
 /// reaped) is `ESRCH` (`find_lock_task_mm`); unless it is exiting as a whole (exit_group, a fatal
 /// signal, or its last thread's exit) and writing no core file, and so is every other process
 /// sharing its address space (`task_will_free_mem`), `EINVAL`.
@@ -922,7 +984,7 @@ pub(super) fn process_mrelease(cx: &mut Cx<'_>, pidfd: i32, flags: u32) -> SysRe
     }
     let file = cx.fds().get(pidfd)?;
     let group = match &file.borrow().kind {
-        FileKind::Pidfd(p) => p.group(cx.kr()).ok_or(Errno::ESRCH)?,
+        FileKind::Pidfd(p) => p.leader_group(cx.kr()).ok_or(Errno::ESRCH)?,
         _ => return Err(Errno::EBADF),
     };
     let k = cx.kr();
@@ -934,23 +996,30 @@ pub(super) fn process_mrelease(cx: &mut Cx<'_>, pidfd: i32, flags: u32) -> SysRe
     };
     let mm = mm_of(&group.borrow()).ok_or(Errno::ESRCH)?;
     let dying = |g: &crate::process::ThreadGroup| will_free_mem(k, g);
-    let sharers_dying = k
-        .groups
-        .values()
-        .filter(|g| !Rc::ptr_eq(g, &group))
-        .all(|g| {
-            let g = g.borrow();
-            mm_of(&g).is_none_or(|m| !Rc::ptr_eq(&m, &mm)) || dying(&g)
-        });
-    if !dying(&group.borrow()) || !sharers_dying {
+    if !dying(&group.borrow()) {
         return Err(Errno::EINVAL);
     }
-    // The peak resident memory (ru_maxrss of the process's wait) is taken before the memory goes
-    group.borrow_mut().sample_rss(&mm.borrow());
+    let mut sharers = Vec::new();
+    for g in k.groups.values() {
+        if Rc::ptr_eq(g, &group) {
+            continue;
+        }
+        let other = g.borrow();
+        if mm_of(&other).is_some_and(|m| Rc::ptr_eq(&m, &mm)) {
+            if !dying(&other) {
+                return Err(Errno::EINVAL);
+            }
+            sharers.push(g.clone());
+        }
+    }
     // No thread holds an address space borrowed across a BKL release, and the caller's own (the
     // target when another of its threads called exit_group) is not borrowed here: checked rather
-    // than assumed
+    // than assumed. Sample peak resident memory (ru_maxrss of each exiting process's wait) before
+    // the memory goes.
     if let Ok(mut m) = mm.try_borrow_mut() {
+        for g in std::iter::once(&group).chain(&sharers) {
+            g.borrow_mut().sample_rss(&m);
+        }
         m.release();
     }
     Ok(0)
@@ -1005,4 +1074,152 @@ fn has_fatal_pending(k: &crate::kernel::Kernel, g: &crate::process::ThreadGroup)
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syscall::unix::tests::with_test_cx;
+
+    const ANON: u32 = flags::MAP_ANONYMOUS | flags::MAP_PRIVATE;
+    const RW: u32 = prot::READ | prot::WRITE;
+    const RX: u32 = prot::READ | prot::EXEC;
+
+    #[test]
+    fn mseal_validates_alignment_size_and_task_bounds() {
+        with_test_cx(|cx, _| {
+            let limit = 1 << VA_BITS;
+            assert_eq!(mseal(cx, 0, 0, 1), Err(Errno::EINVAL));
+            assert_eq!(mseal(cx, 1, 0, 0), Err(Errno::EINVAL));
+            assert_eq!(mseal(cx, limit, 0, 0), Ok(0));
+            assert_eq!(mseal(cx, limit, 1, 0), Err(Errno::ENOMEM));
+            assert_eq!(mseal(cx, 0, u64::MAX, 0), Err(Errno::EINVAL));
+            assert_eq!(
+                mseal(cx, u64::MAX - PAGE_SIZE + 1, 1, 0),
+                Err(Errno::EINVAL)
+            );
+            let a = mmap(cx, 0, 2 * PAGE_SIZE, RW, ANON, -1, 0).unwrap();
+            assert_eq!(mseal(cx, a, 1, 0), Ok(0));
+            assert_eq!(cx.mm_mut().munmap(a, PAGE_SIZE), Err(Errno::EPERM));
+            assert_eq!(cx.mm_mut().munmap(a + PAGE_SIZE, PAGE_SIZE), Ok(()));
+        });
+    }
+
+    #[test]
+    fn linux_612_rejects_guard_advice() {
+        const MADV_GUARD_INSTALL: i32 = 102;
+        const MADV_GUARD_REMOVE: i32 = 103;
+        with_test_cx(|cx, _| {
+            let a = mmap(cx, 0, PAGE_SIZE, RW, ANON, -1, 0).unwrap();
+            for advice in [MADV_GUARD_INSTALL, MADV_GUARD_REMOVE] {
+                assert_eq!(madvise(cx, a, PAGE_SIZE, advice), Err(Errno::EINVAL));
+            }
+        });
+    }
+
+    #[test]
+    fn mdwe_checks_mmap_and_each_mprotect_transition() {
+        with_test_cx(|cx, _| {
+            cx.mm_mut().mdwe = crate::mm::mdwe::REFUSE_EXEC_GAIN;
+            assert_eq!(
+                mmap(cx, 0, PAGE_SIZE, RW | prot::EXEC, ANON, -1, 0),
+                Err(Errno::EACCES)
+            );
+            for (initial, next, result) in [
+                (RX, RX, Ok(0)),
+                (RX, prot::EXEC, Ok(0)),
+                (prot::EXEC, prot::READ, Ok(0)),
+                (prot::EXEC, RW | prot::EXEC, Err(Errno::EACCES)),
+                (prot::READ, RX, Err(Errno::EACCES)),
+                (RW, RX, Err(Errno::EACCES)),
+                (0, prot::EXEC, Err(Errno::EACCES)),
+            ] {
+                let a = mmap(cx, 0, PAGE_SIZE, initial, ANON, -1, 0).unwrap();
+                assert_eq!(mprotect(cx, a, PAGE_SIZE, next), result);
+            }
+            cx.t.group.borrow_mut().personality |= crate::process::READ_IMPLIES_EXEC;
+            let a = mmap(cx, 0, PAGE_SIZE, RW, ANON, -1, 0).unwrap();
+            let r = cx
+                .mm()
+                .regions()
+                .into_iter()
+                .find(|r| (r.start..r.end).contains(&a))
+                .unwrap();
+            assert_eq!(r.prot, RW);
+        });
+    }
+
+    #[test]
+    fn droppable_mmap_validates_flags_and_skips_future_locking() {
+        crate::syscall::fs::tests::with_guest(1000, |cx, _, _| {
+            let drop = flags::MAP_DROPPABLE;
+            let anon = drop | flags::MAP_ANONYMOUS;
+            for invalid in [
+                drop,
+                anon | flags::MAP_PRIVATE,
+                anon | flags::MAP_SHARED,
+                anon | MAP_SHARED_VALIDATE,
+                anon | flags::MAP_LOCKED,
+                anon | flags::MAP_GROWSDOWN,
+                anon | flags::MAP_HUGETLB,
+            ] {
+                assert_eq!(
+                    mmap(cx, 0, PAGE_SIZE, RW, invalid, -1, 0),
+                    Err(Errno::EINVAL)
+                );
+            }
+            cx.t.group.borrow_mut().rlimits[crate::process::RLIMIT_MEMLOCK as usize].0 = PAGE_SIZE;
+            mlockall(cx, MCL_FUTURE).unwrap();
+            assert_eq!(
+                mmap(cx, 0, 2 * PAGE_SIZE, RW, ANON, -1, 0),
+                Err(Errno::EAGAIN)
+            );
+            let a = mmap(cx, 0, 2 * PAGE_SIZE, RW, anon, -1, 0).unwrap();
+            assert!(!cx.mm().is_locked_at(a));
+            assert_eq!(cx.mm().locked_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn process_mrelease_samples_rss_for_all_mm_sharers() {
+        use crate::fd::{FileKind, OpenFile, Pidfd, oflags};
+        use crate::process::ExitStatus;
+        use std::rc::Rc;
+
+        crate::syscall::fs::tests::with_guest(0, |cx, _, _| {
+            let (p1, _, _cpu1) = crate::pseudo::tests::add_task(cx.k(), 30, 0, true, b"");
+            let (p2, _, _cpu2) = crate::pseudo::tests::add_task(cx.k(), 31, 0, true, b"");
+
+            let g1 = cx.kr().groups[&p1.pid].clone();
+            let g2 = cx.kr().groups[&p2.pid].clone();
+            let shared_mm = cx.kr().tasks[&p1.pid].res.borrow().mm.clone();
+            // Share one Mm across both thread groups (as with CLONE_VM).
+            cx.kr().tasks[&p2.pid].res.borrow_mut().mm = shared_mm.clone();
+
+            let base = shared_mm
+                .borrow_mut()
+                .mmap(0, 16 * PAGE_SIZE, RW, ANON, None)
+                .unwrap();
+            shared_mm
+                .borrow_mut()
+                .write_kernel(base, &vec![0x5au8; 16 * PAGE_SIZE as usize])
+                .unwrap();
+
+            g1.borrow_mut().maxrss_kb = 0;
+            g2.borrow_mut().maxrss_kb = 0;
+            g1.borrow_mut().exiting = Some(ExitStatus::Exited(0));
+            g2.borrow_mut().exiting = Some(ExitStatus::Exited(0));
+
+            let pidfd = OpenFile::new(
+                FileKind::Pidfd(Pidfd::process(p1.pid, Rc::downgrade(&g1), None)),
+                oflags::O_RDWR,
+            );
+            let fd = cx.fds_mut().install(pidfd, false, 0..64).unwrap();
+
+            assert_eq!(process_mrelease(cx, fd, 0), Ok(0));
+            assert!(g1.borrow().maxrss_kb >= 64);
+            assert!(g2.borrow().maxrss_kb >= 64);
+            assert_eq!(g1.borrow().maxrss_kb, g2.borrow().maxrss_kb);
+        });
+    }
 }

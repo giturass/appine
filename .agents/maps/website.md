@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (three source-research concerns and nine independently checked claims; static checks passed, external release and visual checks remain below)
 >
-> Maintained: 2026-11-22 (targeted verification only since the full mapping; latest change: settings/report ownership while retaining optional shared-storage privacy-policy facts)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored optional shared-storage policy facts and retired terminal file-import references)
 
 ## Responsibilities
 
@@ -57,11 +57,9 @@ destinations, Android permissions, security, retention/deletion, choices, change
 and contact. The policy distinguishes automatic mirror probes, local diagnostics,
 user-directed sharing and network traffic from guest programs.
 The permissions section describes optional all-files access for guest `/sdcard` and
-`/storage/emulated/0` paths, preserves Android's remaining storage restrictions and
-separately explains the default-off DocumentsProvider consent. Appine's own picker flow saves
-diagnostic exports; the policy separately describes Linux files exposed through Android's
-file picker and ordinary clipboard copy, paste and program-read actions. The choices section
-includes saving or sharing logs.
+`/storage/emulated/0` paths while preserving Android's remaining storage restrictions
+and the separate, default-off DocumentsProvider setting. The terminal's former file
+import flow is retired; diagnostic exports still use Android's file picker.
 
 ## Dependencies (inbound / outbound)
 
@@ -121,13 +119,13 @@ None currently recorded.
 
 ## To verify
 
-- Android authorization/revocation and installed-app shared-storage access remain unverified
-  for the new permission; the updated policy requires a separate deployment.
-
+- Android authorization/revocation and installed-app shared-storage access need device
+  verification; the restored policy also requires a separate website deployment.
 - Production HTTP access without sign-in was checked from the deployment environment;
   accessibility from other regions, the Play Console policy URL and final Data safety
   declarations have not been verified.
-- Android runtime behavior against the policy remains unverified before submission.
+- The existing merged release manifest was inspected, not rebuilt. Verify the final
+  release artifact and its SDK behavior against the policy before submission.
 - HTML structure, permission coverage and local HTTP delivery passed checks. Favicon
   source geometry checks passed; the transparent icon and black
   facial details were inspected at 16, 32 and 128px on light, dark and checkerboard

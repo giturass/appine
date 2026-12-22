@@ -1,144 +1,175 @@
 # kernel/boot Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/boot.md` for the paired decision history (decisions from before the split are D9, D35, D53, the host-stop part of D30 and the host-spawn part of D43 in `.agents/decisions/kernel/process.md`; the process reaping contract remains D16 there).
+> See `.agents/decisions/kernel/boot.md` for the paired decision history.
 >
-> Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
+> Verified: 2026-12-17 (full refresh: 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-11-22 (targeted verification only since the full mapping; latest change: optional renderer startup alongside pre-boot host shared-storage attachment)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored optional host shared-storage attachment before guest startup)
 
 ## Responsibilities
 
 `kernel/boot` owns the host-driven kernel lifecycle: starting a machine and its built-in PID 1,
 spawning host-started programs, running inittab's boot and shutdown plans, handling power
-requests and tearing the machine down.
+requests, and tearing the machine down.
 
 Root: `core/kernel/src/inittab.rs`; in `machine.rs`, `MachineOptions`, `Stdio`, the
-`Machine` owner and `SHUTDOWN_TIMEOUT`, `Machine::start`/`start_kernel`, `mount_shared_storage`, `boot`,
-`spawn`/`spawn_process`, `shutdown`, `inittab`, `run_init_process`, `kill_all`, `take_power`,
-`Drop for Machine` and `run`; and `reboot` in `syscall/misc.rs`.
-The `INIT` constant in `kernel.rs` belongs here. The boot/power fields (`init_handlers`,
-`power`, `stopping`, `shutting_down`) are shared state on `kernel/process`'s `Kernel`,
-whose process tables also remain there.
+`Machine` owner and `SHUTDOWN_TIMEOUT`, `Machine::start`/`start_with_renderer`/
+`start_with_devices`/`start_kernel`, `mount_shared_storage`, `boot`, `spawn`/`spawn_process`, `shutdown`, `inittab`,
+`run_init_process`, `kill_all`, `take_power`, `Drop for Machine`, and `run`; `reboot` in
+`syscall/misc.rs`; and the `INIT` constant in `kernel.rs`. Boot/power fields (`init_handlers`,
+`power`, `stopping`, `shutting_down`) sit on `kernel/process`'s `Kernel`, whose process tables also
+remain there.
 
 Outside the module: task creation and execution, general exit/reaping (including orphan
-adoption), the BKL, host wait helpers, process statistics and the remaining `Machine` methods
-(`kernel/process`); bug containment, kill reports and the BKL watchdog (`kernel/bug`); the timer
+adoption), the BKL, host wait helpers, process statistics, and the remaining `Machine` methods
+(`kernel/process`); bug containment, kill reports, and the BKL watchdog (`kernel/bug`); the timer
 thread's work (`kernel/time`); the ELF loader (`kernel/exec`); signal syscall dispatch and
 permission checks (`kernel/signal`); guest pid namespace creation (`kernel/ns`); console and
 terminal bridge behaviour (`kernel/tty`).
 
 ## Key types
 
-- `Machine` owns one `Shared` kernel and the timer-thread and watchdog handles; dropping it
-  ends the guest processes and joins/stops those workers.
-- `MachineOptions` supplies the tier, store, memory limit, low-port policy and initial exception
-  tracing; `Stdio` chooses host stdio or a console for a spawned process.
-- `inittab::Entry` describes an action and its runlevels; `Power` is reboot, halt or poweroff.
-- The virtual init is the `INIT` thread group, with no guest thread. `Kernel::init_handlers`
-  enables its power requests; `power` holds the first pending request; `stopping` interrupts
-  boot and `shutting_down` ends the timer loop.
-- `SHUTDOWN_TIMEOUT` is the host run wrapper's 30 s budget for inittab shutdown commands.
+- `Machine` owns one `Shared` kernel, the `timers` thread handle, and the `Watchdog`; dropping it
+  ends all guest processes, flushes caches/store, closes consoles, and joins/stops those workers.
+- `MachineOptions` supplies `tier`, `rootfs`, `memory_limit`, `low_port_offset`,
+  `always_map_low_ports`, and `exception_trace`; `Stdio` chooses `Host` stdio or `Console(id)`.
+- `inittab::Entry` (`runlevels`, `action`, `process`); `inittab::Power` (`Reboot`, `Halt`,
+  `PowerOff`); `inittab::LOG` (`/var/log/boot.log`) and `inittab::ENV`.
+- Virtual init is the `INIT` (`1`) thread group with no guest thread; `Kernel::init_handlers`
+  enables its power requests, `power` holds the first pending request, `stopping` interrupts
+  boot, and `shutting_down` stops the timer loop.
+- `SHUTDOWN_TIMEOUT` is the host `run` wrapper's 30 s budget for inittab shutdown commands.
 
 ## Public entry points
 
-- `Machine::start`, `mount_shared_storage`, `spawn`, `boot`, `shutdown`, `kill_all`, `take_power`, `Drop for Machine`.
-- `run` is the CLI's kernel entry point; it uses `RunOptions`, returns `RunReport`/`RunError`
-  and calls the console and wait APIs owned by `kernel/tty` and `kernel/process`.
-- `inittab::parse`, `boot_plan`, `shutdown_plan`, `program`, `script`.
-- `reboot(2)` validates its command; the usable power requests arrive through signals to PID 1.
+- `Machine::start`, `Machine::start_with_renderer`, `Machine::start_with_devices`, `Machine::boot`,
+  `Machine::spawn`, `Machine::shutdown`, `Machine::kill_all`, `Machine::take_power`, `Drop for
+  Machine`.
+- `machine::run` — CLI kernel runner using `RunOptions`, returning `RunReport`/`RunError` and
+  invoking `kernel/tty` and `kernel/process` APIs.
+- `inittab::{parse, boot_plan, shutdown_plan, program, script}`, `Power::from_signal`.
+- `syscall::misc::reboot` — validates arguments and capabilities (`CAP_SYS_BOOT`, magics, CAD
+  toggles only).
+
+- `Machine::mount_shared_storage(path)` attaches host storage before any guest process starts.
 
 ## Data flow / lifecycle
 
+### Host shared-storage attachment
+
+`Machine::mount_shared_storage` runs under `bug::host_call` and the BKL, requires a nonstopping machine whose group table contains only its initial group
+(`EBUSY` otherwise), delegates to `Vfs::mount_shared_storage`, and calls
+`fast_changed` to invalidate fast-path snapshots. Host directory and Android permission errors
+surface on subsequent file operations, so granting access requires no machine restart.
+
 ### Machine start and host spawn
 
-- `Machine::start_with_renderer` passes the optional renderer to the kernel and its presence to
-  `Vfs::open_with_gpu` during store setup. Existing `Machine::start` callers pass no renderer.
-
-- `Machine::start` creates PID 1, the timer thread and the BKL watchdog; a contained panic is
-  an internal error. Options configure the store, memory and low-port policy, with
-  `debug.exception-trace` set before PID 1 is created when the host requests it.
-- The Android host enables exception tracing; the CLI wrapper keeps the arm64 default off.
-- `Machine::mount_shared_storage(&Path)` optionally attaches host storage through `kernel/mount`
-  at `/storage/emulated/0` and `/sdcard`, then invalidates the fast resolver. It needs a store
-  (ENODEV otherwise), no stopping state or groups besides virtual init (EBUSY), and a not-yet-mounted
-  shared-storage instance. It runs in `host_call` and returns EIO on a contained panic. Android
-  calls it between start and handle registration, before guest boot/spawn; host path access errors
-  are deferred to file operations, allowing later permission grants without restarting the machine.
-  `MachineOptions` remains unchanged for exhaustive host callers.
-- Host-launched processes bypass `RLIMIT_NPROC` and `threads-max` by design; guest clone checks
-  remain in `kernel/process`. Loading uses `kernel/exec`'s `loader::load`, and actual task and
-  host-thread creation uses `kernel/process`'s `task::start`.
+- `Machine::start_with_devices` forwards optional GPU renderer, `AudioBackend`, and
+  `DisplayBackend`; `start_with_renderer` passes GPU only and `start` passes none.
+- `start_kernel` runs under `bug::host_call`: installs the panic hook (`bug::install_panic_hook`),
+  rejects `Tier::Dbt` with `RunError::TierUnavailable` when `!Dbt::is_supported()` before opening
+  the store, opens `Vfs::open_with_devices(dir, gpu, audio, display)`, raises the host fd limit,
+  and installs the engine fault guard when `bug::contain()` is enabled.
+- Under the BKL, startup installs the store's deferred-commit waker (`shared.timers.signal()`),
+  `guard_with_bkl(shared.id())`, `Kernel::dbt_cache` (`DbtDiskCache::new(dbt_cache_dir)` when
+  `Tier::Dbt` and `vfs` is present), `AudioCard::new`, `oom.limit`, `portmap` options,
+  `debug.exception-trace = 1` if `options.exception_trace` (Android sets it on; CLI `run` leaves it
+  off), and the `INIT` group (`tgid = 1, ppid = 0`).
+- When a `DisplayBackend` is attached with a store having `display_socket_ino()`, startup registers
+  a `Link::HostListening` AF_UNIX socket at `/run/appine/wayland-0` (`Ucred` of `INIT`) in
+  `Kernel::unix` and retains it in `Kernel::display_listener` alongside `Kernel::display`.
+- When `rootfs` is set, startup registers `(canonical_dir, Weak<Shared>)` in `RUNNING` (pruning
+  dead entries), then spawns the `"timers"` thread and starts `Watchdog::start(&shared)`.
+- `Machine::spawn` (`spawn_process`) reads the executable via `Offline::Boot` (`Cred::root()`) from
+  VFS or host FS, loads it (`loader::load`), rejects `image.doomed`, labels VMAs and `mm.exe`,
+  creates the `ThreadGroup` in `k.pid_ns_of(INIT)` with `ExeFile`, attaches `Stdio::Host` or
+  `Stdio::Console(id)` (installing slave fds `0..3` under `group.nofile()`), creates `Cpu` and
+  `TaskState`, and calls `task::start`. On `Task::new` or `task::start` failure, it detaches any
+  newly attached console and leaves nothing registered; otherwise it appends `tid` to `INIT`'s
+  `children`, increments `k.forks`, and inserts `(tid, None)` into `k.watched`. Host launches
+  bypass `RLIMIT_NPROC` and `threads-max`.
 
 ### PID 1, boot and shutdown
 
-- The virtual init is a thread group with no threads and no guest program. Host-started processes
-  (each terminal tab's login shell) are its children; it adopts orphans and its children are never
-  zombies. `Machine::spawn` registers such a process (in the group table, init's children and the
-  watched table) only once its host thread has started; when its task or thread cannot be
-  created, it gives the console it attached back (`kernel/tty`) and leaves nothing registered.
-- On request (the app always; `appine-run --init`) it boots from a subset of `/etc/inittab` (a
-  store file; anything else is an empty table): `sysinit` (waited), then `boot` and `bootwait`
-  together in file order (only `bootwait` waited), then `wait` (waited) and `once` (not waited) for
-  the default runlevel (`initdefault`, else 2). Commands run through `/bin/sh -c` with stdin from
-  `/dev/null` and output appended to `/var/log/boot.log` (the first command that runs truncates
-  it, and the log is emptied when none ran; `/dev/null` if `/var/log` is missing); entries whose
-  absolute program path does not exist are skipped; `respawn` and `askfirst` never run; a shutdown
-  stops a boot in progress.
-- Shutdown: after a boot, run `shutdown` entries and `wait`/`once` entries that list the requested
-  runlevel (0 for halt and poweroff, 6 for reboot) in order, all within one caller-supplied
-  deadline (30 s from the hosts; entries not started by then are skipped); then, always, SIGTERM
-  everything, wait up to 1 s, and kill the rest. The Android host always requests poweroff.
-- From the start of boot, `kill(1, SIGTERM|SIGUSR1|SIGUSR2)` by a sender allowed to signal root is
-  a reboot, halt or poweroff request handed to the host (`Machine::take_power`; only the first is
-  kept until taken); senders not allowed get `EPERM`; other signals to pid 1 are ignored.
-  `pidfd_send_signal` to it checks permission and delivers nothing, broadcasts skip it and
-  `rt_sigqueueinfo` to it is `ESRCH`.
-- `reboot(2)` never reboots the host: after the capability and magic checks, only the
-  Ctrl-Alt-Del switch commands succeed; other recognized commands return `EPERM`.
+- Virtual PID 1 has no guest thread; host-spawned processes are its children, it adopts orphans,
+  and its direct children are never zombies.
+- `Machine::boot` sets `init_handlers = true`, reads `/etc/inittab` from the store under BKL
+  (`Empty` if missing/non-store), and executes `inittab::boot_plan`: `sysinit` (waited), `boot` and
+  `bootwait` in file order (only `bootwait` waited), then `wait` (waited) and `once` (unwaited) for
+  the `initdefault` runlevel (default `2`). Commands run as `/bin/sh -c` with `/dev/null` stdin and
+  output redirected to `/var/log/boot.log` (truncated on the first command that runs, or emptied if
+  none ran; `/dev/null` if `/var/log` is absent). Entries whose leading absolute program path does
+  not resolve in VFS are skipped; `respawn` and `askfirst` never run; `k.stopping` stops a boot
+  in progress.
+- `Machine::shutdown` sets `k.stopping = true`; if `init_handlers` is true, it runs `shutdown`
+  entries plus `wait`/`once` entries matching runlevel `0` (halt/poweroff) or `6` (reboot) within a
+  single caller deadline (`SHUTDOWN_TIMEOUT = 30 s`, breaking once expired). It then sends
+  `SIGTERM` (`SI_USER` from `INIT`) to all live groups, waits up to 1 s on `wake::ALL` for
+  `k.tasks.is_empty()`, and calls `kill_all`. Android always requests `PowerOff`.
+- Once `init_handlers` is true, `kill(1, SIGTERM|SIGUSR1|SIGUSR2)` by a sender permitted to signal
+  root records the first `Power::{Reboot, Halt, PowerOff}` in `k.power` and wakes `wake::WATCHED`;
+  unauthorized senders get `EPERM`; other signals to PID 1 are ignored, broadcasts skip it, and
+  `rt_sigqueueinfo(1, ...)` returns `ESRCH`.
+- `reboot(2)` requires `CAP_SYS_BOOT` and valid Linux reboot magics; only `CMD_CAD_ON`/`CMD_CAD_OFF`
+  succeed (`0`), other recognized reboot commands return `EPERM`, and unknown commands return
+  `EINVAL`.
 
 ### CLI run and teardown
 
-- `run` starts a machine, optionally opens a console and boots inittab, spawns the requested
-  program and starts the terminal bridge. With `RunOptions::stop`, it forwards the first host
-  stop signal to the program and ends every process at one arriving at least a second later,
-  then finishes as usual.
-- With init enabled, the program exiting or a power request starts shutdown; a reboot request
-  ends the run rather than starting another kernel. Without init, the program's exit is followed
-  by `kill_all`. The terminal bridge is joined before the report is returned.
-- Machine drop kills all remaining tasks, syncs the store, sets `shutting_down` and wakes
-  waiters, joins the timer thread, then stops the watchdog last.
+- `machine::run` starts `Machine` (`exception_trace: false`), optionally opens a console, runs
+  `boot` if `options.init`, spawns the target program, and starts `terminal::bridge` if consoled.
+  With `RunOptions::stop`, a scoped thread polls the stop pipe: the first host signal forwards to
+  `machine.signal(pid, sig)`, and another arriving `>= 1 s` later calls `machine.kill_all()`.
+- With `options.init`, program exit or a guest power request (`wait_or_power`) runs `shutdown`
+  (reboot requests also end the run) and `wait(pid)`; without `init`, `wait(pid)` is followed by
+  `kill_all`. The terminal bridge thread is joined before returning `RunReport`.
+- `kill_all` sets `k.stopping = true`, invokes `signal::group_exit` with `SIGKILL` on every live
+  group, waits for `k.tasks.is_empty()`, and calls `AudioCard::shutdown()` and
+  `DisplayBackend::shutdown()` outside the BKL.
+- `Drop for Machine` runs `kill_all()`, calls `DbtDiskCache::wait_background_loads()` and
+  `DbtDiskCache::flush_pending()` if `k.dbt_cache` is set, calls `sync()`, sets `k.shutting_down =
+  true`, calls `k.close_all_consoles()` and `request_wake()`, joins `timers`, and stops `watchdog`
+  last.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `android/native` and `android/service`: machine start, per-tab spawn, boot, shutdown and
-  power requests; `harness/cli`: `run` and direct Machine integration tests.
-- `kernel/signal`: signals to virtual PID 1 request power through the shared boot state.
-- `kernel/process`: reparenting falls back to the virtual init and reaps its children at once.
+- `android/native`, `android/service`, and `harness/cli`: `Machine::start*`, `boot`, `spawn`,
+  `shutdown`, `kill_all`, `take_power`, and `machine::run`.
+- `kernel/signal`: signals to virtual PID 1 record `Power` requests on `Kernel`.
+- `kernel/process`: reparenting falls back to `INIT` and reaps its children directly.
 
 ### Outbound
 
-- `kernel/process`: `Kernel`/`Shared`, BKL, task creation and group tables, waited statuses,
-  wake channels and statistics; `kernel/bug`: `bug::host_call` and the BKL watchdog.
-- `kernel/time`: timer worker lifetime; `kernel/exec`: program loading; `kernel/tty`: console
-  attachment/detachment and the CLI bridge; `kernel/signal`: shutdown and host-stop signals.
-- `kernel/vfs`, `kernel/store`: opening the store, reading inittab, boot log and final sync;
-  `kernel/oom` and `kernel/net`: initial limit and port-map options; `engine` (fault guard) and
-  `engine/dbt` (tier availability); `hal`: host fd limit, events and stop-pipe polling.
-- `kernel/mount`, `kernel/fuse`: optional host shared-storage attachment and its lazy server.
+- `kernel/process`: `Kernel`/`Shared`, BKL, `pid_ns_of`, `Task`/`ThreadGroup`/`ExeFile`,
+  `task::start`, wait channels, and `close_all_consoles`.
+- `kernel/bug`: `bug::{host_call, install_panic_hook, contain}` and `Watchdog`.
+- `kernel/time`: `machine::timers` worker lifetime; `kernel/exec`: `loader::load`,
+  `read_executable`, `interp_label`, `label_image`; `kernel/tty`: `terminal::{attach, detach}`,
+  `Winsize`, `terminal::bridge`.
+- `kernel/signal`: `SigHandlers`, `SigInfo`, `signal::{send_to_group, group_exit}`.
+- `kernel/vfs` / `kernel/store`: `Vfs::open_with_devices`, `Offline::Boot`, store waker,
+  inittab/boot.log reads and writes, final `sync`.
+- `kernel/dbt-cache`: `DbtDiskCache::{new, wait_background_loads, flush_pending}`.
+- `kernel/oom`, `kernel/net`, `kernel/unix`, `kernel/files`: `oom::default_limit`, `PortMap`
+  options, `UnixSocket::host_listener`, `AudioCard`, `FdTable::with_host_stdio`.
+- `engine`, `engine/dbt`, `hal`: `install_fault_guard`, `Dbt::is_supported`, `Cpu`,
+  `appine_hal::{raise_fd_limit, Event, poll, read}`.
 
 ## Invariants and gotchas
 
-- PID 1 has no guest program. General reparenting and wait semantics remain in `kernel/process`;
-  a guest pid namespace's init is a separate process, not this virtual init.
-- Host spawn registers its group, init child and watched slot only after `task::start`
-  succeeds. The guest thread cannot run until the BKL is released; returned creation errors
-  detach the console and leave no registrations.
-- The timer thread and watchdog use `kernel/process`'s BKL and `kernel/bug`'s containment
-  contracts; boot does not duplicate their policies. Watchdog stop remains last in machine drop.
-- Inittab reads hold the BKL, including during shutdown when guest processes may still run.
+- `INIT` (PID 1) has no guest program or threads; a child pid namespace's init is a separate guest
+  process.
+- `Machine::spawn_process` assigns `k.pid_ns_of(INIT)` so host-launched sessions share PID 1's PID
+  namespace (including `vm.memfd_noexec`), and registers the child on `INIT` and `k.watched` only
+  after `task::start` succeeds, detaching the console on error.
+- `kill_all` shuts down `AudioCard` and `DisplayBackend` outside the BKL after all guest threads
+  have exited; `Drop for Machine` finishes `DbtDiskCache` background loads and pending writes before
+  `sync()`, closes consoles before joining `timers`, and stops `Watchdog` last.
+- `inittab` and `run_init_process` path checks hold the BKL because guest processes may still be
+  running during boot or shutdown.
 
 ## Open questions
 

@@ -1,0 +1,107 @@
+#!/bin/sh
+# Builds Canonical's WLCS (Wayland Conformance Test Suite, canonical/wlcs, GPL-2.0/GPL-3.0)
+# runner binary, headers, and non-base shared libraries into target/wlcs/wlcs-<commit12>/ for
+# arm64 Linux.
+#
+# Built inside a debian:trixie-slim arm64 container (matching scripts/dev's rust:1.90.0-slim-trixie
+# base image). Non-base shared libraries (such as libwayland-client and libffi) are bundled
+# into lib/ with $ORIGIN/../lib RPATH so no extra host packages are required at runtime.
+#
+# The WLCS commit is pinned here; git verifies the commit hash on fetch. Cached by the
+# commit prefix: if target/wlcs/wlcs-<commit12>/bin/wlcs already exists, this script prints
+# the prefix directory and exits immediately.
+set -eu
+
+# canonical/wlcs v1.8.1
+commit=2b385328366de5db19521b9b3eef81861430d984
+short=$(echo "$commit" | cut -c1-12)
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=$root/target/wlcs
+prefix=$out/wlcs-$short
+
+if [ -x "$prefix/bin/wlcs" ] && [ -f "$prefix/VERSION" ] &&
+    [ "$(cat "$prefix/VERSION")" = "$commit" ]; then
+    echo "$prefix"
+    exit 0
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "scripts/build-wlcs: docker is required to build WLCS on cache miss" >&2
+    exit 1
+fi
+
+mkdir -p "$out"
+
+# When the Docker daemon has a proxy configured, downloads in the container use the same proxy.
+proxy=""
+for kv in "http_proxy=$(docker info --format '{{.HTTPProxy}}' 2>/dev/null || true)" \
+    "https_proxy=$(docker info --format '{{.HTTPSProxy}}' 2>/dev/null || true)"; do
+    if [ -n "${kv#*=}" ]; then
+        proxy="$proxy -e $kv"
+    fi
+done
+
+# shellcheck disable=SC2086 # proxy must vanish when empty
+docker run --rm --platform linux/arm64 $proxy -v "$out:/out" \
+    -e "commit=$commit" -e "short=$short" debian:trixie-slim sh -euc '
+    work="/out/.wlcs-work-$$"
+    trap "rm -rf \"$work\"" EXIT
+    mkdir -p "$work/apt/partial" "$work/src" "$work/build" "$work/stage/bin" "$work/stage/lib" "$work/stage/include"
+
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get -o "Dir::Cache::Archives=$work/apt" install -y -qq --no-install-recommends \
+        build-essential ca-certificates cmake git pkg-config \
+        libboost-dev libgmock-dev libgtest-dev libwayland-dev libwayland-bin >/dev/null
+
+    cd "$work/src"
+    git init -q
+    git remote add origin https://github.com/canonical/wlcs.git
+    git fetch -q --depth 1 origin "$commit"
+    git checkout -q FETCH_HEAD
+
+    # Build with -O2 and without -DNDEBUG: WLCS tests (e.g. test_bad_buffer.cpp) rely on
+    # side-effecting assert(...) statements that CMake Release mode would strip out.
+    cmake -S "$work/src" -B "$work/build" \
+        -DCMAKE_BUILD_TYPE=None \
+        -DCMAKE_C_FLAGS="-O2" \
+        -DCMAKE_CXX_FLAGS="-O2" \
+        -DWLCS_FATAL_COMPILE_WARNINGS=OFF \
+        -DWLCS_BUILD_ASAN=OFF \
+        -DWLCS_BUILD_TSAN=OFF \
+        -DWLCS_BUILD_UBSAN=OFF \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_INSTALL_RPATH="\$ORIGIN/../lib" \
+        -DCMAKE_EXE_LINKER_FLAGS="-Wl,--disable-new-dtags" >/dev/null
+    cmake --build "$work/build" --target wlcs -j "$(nproc)" >/dev/null
+
+    cp "$work/build/wlcs" "$work/stage/bin/wlcs"
+    strip --strip-unneeded "$work/stage/bin/wlcs" || true
+    cp -r "$work/src/include/wlcs" "$work/stage/include/wlcs"
+    cp "$work/src/COPYING.GPL2" "$work/src/COPYING.GPL3" "$work/stage/"
+    echo "$commit" >"$work/stage/VERSION"
+
+    # Bundle non-base shared libraries (e.g. libwayland-client, libffi) while keeping
+    # glibc, libstdc++, and libgcc_s from the runtime environment so the Rust cdylib
+    # adapter loaded via dlopen shares the host/container C and C++ runtimes cleanly.
+    ldd "$work/stage/bin/wlcs" | awk "/=> \// {print \$3}" | sort -u | while read -r lib; do
+        base=$(basename "$lib")
+        case "$base" in
+            libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*.so.*|libstdc++.so.*|libgcc_s.so.*)
+                continue
+                ;;
+        esac
+        cp -L "$lib" "$work/stage/lib/$base"
+    done
+
+    rm -rf "/out/wlcs-$short"
+    mv "$work/stage" "/out/wlcs-$short"
+'
+
+# Remove stale builds from older pinned commits.
+for d in "$out"/wlcs-*; do
+    [ "$d" = "$prefix" ] || rm -rf "$d"
+done
+
+echo "$prefix"

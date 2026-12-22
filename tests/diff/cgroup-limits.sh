@@ -19,11 +19,19 @@ mkdir t
 echo "t controllers: $(cat t/cgroup.controllers)"
 echo "+pids +memory" > t/cgroup.subtree_control
 mkdir t/p t/p/q
-# pids.events: newer kernels (CI's) changed it to accumulate upwards, and the meaning it had on
-# 6.1 and 6.8 moved to pids.events.local
-pev() { cat "$1/pids.events.local" 2>/dev/null || cat "$1/pids.events"; }
-echo "p: max $(cat t/p/pids.max) current $(cat t/p/pids.current) $(pev t/p)"
-[ -e t/p/q/pids.max ] || echo "q has no pids.max"
+pids_state() {
+    for dir in "$@"; do
+        printf '%s: current %s peak %s events %s local %s\n' "$dir" \
+            "$(cat "$dir/pids.current")" "$(cat "$dir/pids.peak")" \
+            "$(cat "$dir/pids.events")" "$(cat "$dir/pids.events.local")"
+    done
+}
+echo "p: max $(cat t/p/pids.max)"
+pids_state t/p t
+for f in pids.max pids.peak pids.events.local; do
+    [ -e t/p/q/$f ] || echo "q has no $f"
+done
+stat -c '%A %n' t/p/pids.peak
 for v in -1 4194305 abc 4194304 max 3; do
     echo $v > t/p/pids.max && echo "pids.max $v ok"
 done
@@ -73,30 +81,32 @@ int main(void)
 }
 C
 gcc -pthread -o /tmp/pids /tmp/pids.c
-sh -c 'echo $$ > /sys/fs/cgroup/t/p/q/cgroup.procs; /tmp/pids'
-echo "events p: $(pev t/p), t: $(pev t)"
-echo "p current after: $(cat t/p/pids.current)"
+sh -c 'echo $$ > /sys/fs/cgroup/t/p/q/cgroup.procs; exec /tmp/pids'
+pids_state t/p t
 # Migrating in ignores the limit
 sleep 100 & s1=$!
 sleep 100 & s2=$!
 sleep 100 & s3=$!
 sleep 100 & s4=$!
 for s in $s1 $s2 $s3 $s4; do echo $s > t/p/cgroup.procs; done
-echo "after migration: $(cat t/p/pids.current) max $(cat t/p/pids.max)"
+pids_state t/p t
 kill $s1 $s2 $s3 $s4
 wait 2>/dev/null
+pids_state t/p t
+# Re-enable after reaping the sleeps. The child starts fresh and the parent keeps its history.
+echo "-pids" > t/cgroup.subtree_control && echo "+pids" > t/cgroup.subtree_control
+echo "p after re-enable: max $(cat t/p/pids.max)"
+pids_state t/p t
+echo 3 > t/p/pids.max
 # fork fails in the shell: ash reports an error and exits, leaving two sleeps behind
 sh -c 'echo $$ > /sys/fs/cgroup/t/p/cgroup.procs; for i in 1 2 3; do sleep 100 & done; echo unreachable'
 echo "shell status $?"
-echo "events p: $(pev t/p)"
+pids_state t/p t
 kill $(cat t/p/cgroup.procs)
-# Disable and re-enable pids: the limit and events return to the defaults
-echo "-pids" > t/cgroup.subtree_control && echo "+pids" > t/cgroup.subtree_control
-echo "p after re-enable: max $(cat t/p/pids.max) $(pev t/p)"
 
-# Keep one watch on the child across controller enable, disable and re-enable.
-# O_PATH pins the new pids.events dentry without opening it for poll.
-mkdir watch watch/child
+# Keep directory watches across controller enable, disable and re-enable. O_PATH pins
+# the notifying dentries without registering an event-file reader on either directory.
+mkdir t/nest t/nest/child
 python3 - <<'PY' || exit 1
 import ctypes, errno, os, select, struct, time
 from pathlib import Path
@@ -116,38 +126,80 @@ def hit_pids_max():
     os.waitpid(pid, 0)
     raise AssertionError('pids.max allowed the fork')
 
-def wait_for_modify(fd, name):
+def wait_for_modify(fd, expected):
+    missing = expected.copy()
     deadline = time.monotonic() + 2
     while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
         events = os.read(fd, 4096)
         offset = 0
         while offset < len(events):
-            _, mask, _, size = event_header.unpack_from(events, offset)
+            wd, mask, _, size = event_header.unpack_from(events, offset)
             offset += event_header.size
-            if mask & IN_MODIFY and events[offset:offset + size].rstrip(b'\0') == name:
-                return
+            name = events[offset:offset + size].rstrip(b'\0')
+            if mask & IN_MODIFY and name in (b'pids.events', b'pids.events.local'):
+                assert (wd, name) in expected, (wd, name)
+                missing.discard((wd, name))
             offset += size
-    raise TimeoutError(f'no IN_MODIFY for {name!r}')
+        if not missing:
+            return
+    raise TimeoutError(f'missing IN_MODIFY for {missing!r}')
+
+def watch(fd, directory):
+    wd = libc.inotify_add_watch(fd, os.fsencode(directory), IN_MODIFY)
+    if wd < 0:
+        raise OSError(ctypes.get_errno(), f'cannot watch {directory}')
+    return wd
+
+def pids_counts(directory):
+    return tuple(int((directory / name).read_text().split()[-1])
+                 for name in ('pids.events', 'pids.events.local', 'pids.peak'))
+
+with open('t/p/pids.peak', 'r+b', buffering=0) as peak:
+    try:
+        peak.write(b'1')
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            raise
+        print('child pids.peak write: EINVAL')
+    else:
+        raise AssertionError('child pids.peak accepted a write')
 
 libc = ctypes.CDLL(None, use_errno=True)
-child = Path('watch/child')
-control = child.parent / 'cgroup.subtree_control'
+parent = Path('t/nest')
+child = parent / 'child'
+control = parent / 'cgroup.subtree_control'
 fd = libc.inotify_init1(os.O_NONBLOCK)
-if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(child), IN_MODIFY) < 0:
-    raise OSError(ctypes.get_errno(), 'cannot watch the child cgroup')
-for phase in ('enable', 're-enable'):
+if fd < 0:
+    raise OSError(ctypes.get_errno(), 'inotify_init1')
+parent_wd, child_wd = watch(fd, parent), watch(fd, child)
+for cycle in range(2):
     control.write_text('+pids')
-    pin = os.open(child / 'pids.events', os.O_PATH)
+    pins = [os.open(directory / name, os.O_PATH) for directory in (parent, child)
+            for name in ('pids.events', 'pids.events.local')]
+    stats = dict(line.split() for line in (parent / 'cgroup.stat').read_text().splitlines())
+    assert (stats['nr_subsys_pids'], stats['nr_subsys_memory']) == ('2', '1')
     (child / 'pids.max').write_text('1')
     (child / 'cgroup.procs').write_text('0')
     hit_pids_max()
-    wait_for_modify(fd, b'pids.events')
-    print(phase, 'pids.events directory notification received')
-    os.close(pin)
+    wait_for_modify(fd, {(child_wd, b'pids.events'), (child_wd, b'pids.events.local'),
+                         (parent_wd, b'pids.events')})
+    assert pids_counts(child) == (1, 1, 1)
+    assert pids_counts(parent) == (2 * cycle + 1, cycle, 1)
+
+    (parent / 'pids.max').write_text('1')
+    (child / 'pids.max').write_text('max')
+    hit_pids_max()
+    wait_for_modify(fd, {(parent_wd, b'pids.events'), (parent_wd, b'pids.events.local')})
+    assert pids_counts(child) == (1, 1, 2)
+    assert pids_counts(parent) == (2 * cycle + 2, cycle + 1, 1)
+    print('cycle', cycle + 1, 'child and parent limits, peaks and notifications verified')
+    for pin in pins:
+        os.close(pin)
     Path('init/cgroup.procs').write_text('0')
+    (parent / 'pids.max').write_text('max')
     control.write_text('-pids')
 PY
-rmdir watch/child watch
+rmdir t/nest/child t/nest
 
 # memory.max: exceeding it kills the process (swap.max is set to 0, so nothing is swapped out even
 # on hosts with swap)
@@ -195,6 +247,28 @@ echo "t events: $(events t/memory.events)"
 echo "t local: $(events t/memory.events.local)"
 peak=$(cat t/m/memory.peak)
 echo "m peak over 16M: $((peak > 16 * 1024 * 1024))"
+stat -c '%A %n' t/m/memory.peak
+python3 - <<'PYTHON' || exit 1
+import errno
+import os
+
+with open('/sys/fs/cgroup/memory.peak', 'r+b', buffering=0) as root:
+    try:
+        root.write(b'1')
+    except OSError as e:
+        if e.errno != errno.EPERM:
+            raise
+        print('root memory.peak write: EPERM')
+    else:
+        raise AssertionError('namespace root allowed a memory.peak reset')
+
+# Linux keeps the reset watermark on the open file description.
+with open('t/m/memory.peak', 'r+b', buffering=0) as peak:
+    for data in (b'1\n', b'abc', b'\xff\xfe'):
+        assert peak.write(data) == len(data)
+        assert int(os.pread(peak.fileno(), 64, 0)) < 16 * 1024 * 1024
+        print('m peak below 16M after', repr(data))
+PYTHON
 # Lowering memory.max: a process already over it is killed
 mkdir t/w
 echo 0 > t/w/memory.swap.max

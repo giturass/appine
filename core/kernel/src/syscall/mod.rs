@@ -6,8 +6,12 @@
 //! those that need to wait release it temporarily through [`Cx::wait`].
 
 mod aio;
+mod audio;
+pub(crate) use audio::{AlsaControlFile, AlsaPcmFile, AlsaTimerFile};
 mod bpf;
 mod cred;
+#[cfg(test)]
+mod display_tests;
 pub(crate) mod fast;
 mod fs;
 mod gpu;
@@ -38,11 +42,12 @@ mod xattr;
 pub(crate) use aio::{AioContext, check_polls as check_aio_polls, released as aio_released};
 pub(crate) use fs::ENTROPY;
 pub(crate) use fs::{close_replaced, create_exclusive, dev_ino, unlink_path, write_at};
-pub(crate) use inotify::{Inotify, Opened, Registry, host_change, kernfs_modified};
+pub(crate) use inotify::unlinked as dentry_unlinked;
+pub(crate) use inotify::{Inotify, NsPin, Opened, Registry, host_change, kernfs_modified, pin_ns};
 pub(crate) use lease::Lease;
 pub(crate) use loopdev::{LoopOpen, Loops};
 pub(crate) use misc::Restart;
-pub(crate) use mount::collect_unused;
+pub(crate) use mount::{FsContextFile, collect_unused};
 pub(crate) use mqueue::{
     Limits as MqLimits, MessageQueue, MqDir, MqUsage, closed as mqueue_closed, find as mqueue_find,
 };
@@ -535,6 +540,10 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             280 => bpf::bpf(cx, a[0] as i32, a[1], a[2] as u32),
             428 => mount::open_tree(cx, a[0] as i32, a[1], a[2] as u32),
             429 => mount::sys_move_mount(cx, (a[0] as i32, a[1]), (a[2] as i32, a[3]), a[4] as u32),
+            430 => mount::fsopen(cx, a[0], a[1] as u32),
+            431 => mount::fsconfig(cx, a[0] as i32, a[1] as u32, a[2], a[3], a[4] as i32),
+            432 => mount::fsmount(cx, a[0] as i32, a[1] as u32, a[2] as u32),
+            433 => mount::fspick(cx, a[0] as i32, a[1], a[2] as u32),
             442 => mount::mount_setattr(cx, (a[0] as i32, a[1]), a[2] as u32, a[3], a[4] as usize),
             284 => mem::mlock(cx, a[0], a[1], a[2] as u32, true),
             285 => fs::copy_file_range(
@@ -577,6 +586,17 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             448 => mem::process_mrelease(cx, a[0] as i32, a[1] as u32),
             449 => misc::futex_waitv(cx, a[0], a[1] as u32, a[2] as u32, a[3], a[4] as i32),
             451 => fs::cachestat(cx, a[0] as i32, a[1], a[2], a[3] as u32),
+            452 => fs::fchmodat2(cx, a[0] as i32, a[1], a[2] as u32, a[3] as u32),
+            453 => Err(Errno::ENOSYS), // map_shadow_stack is x86-only on Linux 6.12.
+            454 => misc::futex_wake(cx, a[0], a[1], a[2] as i32, a[3] as u32),
+            455 => misc::futex_wait(cx, a[0], a[1], a[2], a[3] as u32, a[4], a[5] as i32),
+            456 => misc::futex_requeue(cx, a[0], a[1] as u32, a[2] as i32, a[3] as i32),
+            457 => mount::statmount(cx, a[0], a[1], a[2] as usize, a[3] as u32),
+            458 => mount::listmount(cx, a[0], a[1], a[2] as usize, a[3] as u32),
+            459 => cred::lsm_get_self_attr(cx, a[0] as u32, a[1], a[2], a[3] as u32),
+            460 => cred::lsm_set_self_attr(cx, a[0] as u32, a[1], a[2] as u32, a[3] as u32),
+            461 => cred::lsm_list_modules(cx, a[0], a[1], a[2] as u32),
+            462 => mem::mseal(cx, a[0], a[1], a[2] as u32),
             _ => {
                 // -1 from the program itself is ENOSYS on Linux too
                 if nr != NO_SYSCALL {
@@ -666,8 +686,10 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
     };
     // Mappings were removed or permissions changed: other threads sharing the address space must
     // flush their TLBs first before the host memory can be freed
-    let sync = cx.task.sync.clone();
-    cx.mm_mut().sync(&sync);
+    if cx.mm().needs_sync() {
+        let sync = cx.task.sync.clone();
+        cx.mm_mut().sync(&sync);
+    }
     // PTRACE_SYSCALL: stop at exit, where the tracer sees the return value; a single-stepped svc is
     // reported here
     if exit_stop && !crate::ptrace::syscall_exit(cx, cpu) {
@@ -678,25 +700,247 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
     signal::deliver(cx, cpu, true)
 }
 
+/// Thread-local dirty bits for [`post_syscall_sweeps`] producers that run inside `Drop` without
+/// `&Kernel` or `&Vfs`.
+pub(crate) mod tl_sweep {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub const FUSE_RELEASED: u32 = 1 << 0;
+    pub const UNIX_DEFERRED: u32 = 1 << 1;
+    pub const VFS_RELEASED: u32 = 1 << 2;
+    pub const EPHEMERAL_CLOSED: u32 = 1 << 3;
+    pub const INODE_RELEASED: u32 = 1 << 4;
+
+    const RELEASED_INO_CAP: usize = 16;
+
+    /// Inodes whose descriptor, mapping, or `unsharing` hold dropped during the current syscall.
+    pub(crate) enum ReleasedInos {
+        None,
+        Some {
+            inos: [u64; RELEASED_INO_CAP],
+            len: usize,
+        },
+        Any,
+    }
+
+    impl ReleasedInos {
+        #[inline]
+        pub(crate) fn is_empty(&self) -> bool {
+            matches!(self, Self::None)
+        }
+    }
+
+    struct ReleasedInoBuf {
+        inos: [u64; RELEASED_INO_CAP],
+        len: usize,
+        any: bool,
+    }
+
+    /// Number of active `Vfs`/`Store` evictable-inode presence bits across live instances. When
+    /// zero, `OpenFile::drop`, `Opened::drop`, `Mm::munmap`, and `Mm::drop` skip recording
+    /// released inodes so ordinary closes/unmaps never enter `run_post_syscall_sweeps`.
+    static EVICTABLE_INODES: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
+        static BITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static RELEASED_INOS: RefCell<ReleasedInoBuf> = const {
+            RefCell::new(ReleasedInoBuf { inos: [0; RELEASED_INO_CAP], len: 0, any: false })
+        };
+    }
+
+    /// Marks `bit` as pending for the next [`super::post_syscall_sweeps`].
+    #[inline]
+    pub fn note(bit: u32) {
+        BITS.set(BITS.get() | bit);
+    }
+
+    /// Records that `n` `Vfs`/`Store` presence bits became non-empty.
+    #[inline]
+    pub fn inc_evictable(n: usize) {
+        if n > 0 {
+            EVICTABLE_INODES.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Records that `n` `Vfs`/`Store` presence bits became empty or were dropped.
+    #[inline]
+    pub fn dec_evictable(n: usize) {
+        if n > 0 {
+            EVICTABLE_INODES.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Notes that a store-inode reference (open file, mapping, or `unsharing` guard) for `ino`
+    /// was released when at least one unlinked tmpfs, pending shared hold, linkable tmpfile, or
+    /// sparse memfd entry exists.
+    #[inline]
+    pub fn note_inode_released(ino: u64) {
+        if EVICTABLE_INODES.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        RELEASED_INOS.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.any {
+                return;
+            }
+            if ino == 0 {
+                buf.any = true;
+                buf.len = 0;
+            } else if !buf.inos[..buf.len].contains(&ino) {
+                if buf.len < RELEASED_INO_CAP {
+                    let i = buf.len;
+                    buf.inos[i] = ino;
+                    buf.len = i + 1;
+                } else {
+                    buf.any = true;
+                    buf.len = 0;
+                }
+            }
+        });
+        note(INODE_RELEASED);
+    }
+
+    /// Notes that an open reference whose underlying store inode is not directly known (e.g. an
+    /// overlay `O_PATH` handle) dropped, requiring a full candidate check on the next sweep.
+    #[inline]
+    pub fn note_any_inode_released() {
+        note_inode_released(0);
+    }
+
+    /// Drains the thread-local released-inode set and clears [`INODE_RELEASED`].
+    pub(crate) fn take_released_inos() -> ReleasedInos {
+        if !take(INODE_RELEASED) {
+            return ReleasedInos::None;
+        }
+        RELEASED_INOS.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.any {
+                buf.any = false;
+                buf.len = 0;
+                ReleasedInos::Any
+            } else if buf.len == 0 {
+                ReleasedInos::None
+            } else {
+                let len = buf.len;
+                buf.len = 0;
+                ReleasedInos::Some {
+                    inos: buf.inos,
+                    len,
+                }
+            }
+        })
+    }
+
+    /// Clears `bit`.
+    #[inline]
+    pub fn clear(bit: u32) {
+        BITS.set(BITS.get() & !bit);
+    }
+
+    /// Clears `bit` and returns whether it was set.
+    #[inline]
+    pub fn take(bit: u32) -> bool {
+        let cur = BITS.get();
+        if cur & bit != 0 {
+            BITS.set(cur & !bit);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether any thread-local sweep bit is set.
+    #[inline]
+    pub fn any() -> bool {
+        BITS.get() != 0
+    }
+
+    /// Whether `bit` is currently set.
+    #[inline]
+    pub fn has(bit: u32) -> bool {
+        BITS.get() & bit != 0
+    }
+}
+
+/// Whether any per-thread, per-`Vfs`/`Store`, or per-`Kernel` sweep flag is set.
+#[inline]
+fn has_local_sweeps(cx: &Cx<'_>) -> bool {
+    let k = cx.kr();
+    tl_sweep::any()
+        || cx
+            .t
+            .vfs
+            .as_deref()
+            .is_some_and(crate::vfs::Vfs::has_sweep_work)
+        || k.ipc_dead()
+        || k.cgroups.has_pending()
+}
+
 /// Runs the end-of-syscall cleanup sweeps after a handler completes (including successful
 /// `execve`/`execveat`), before `InSyscall` is dropped and before any ptrace or signal stops.
+///
+/// Ordinary syscalls with no pending sweep work skip all seven subsystems in one branch without
+/// cloning `Rc<Vfs>` or borrowing any `RefCell`.
+#[inline]
 fn post_syscall_sweeps(cx: &mut Cx<'_>) {
-    // Releases of FUSE files dropped while their connection was borrowed
-    crate::vfs::fuse::flush_released();
-    // AF_UNIX cycles left by drops that had no &mut Kernel (UnixSocket::drop, AIO polls, accept4)
-    crate::unix::collect_deferred(cx.k());
+    if !has_local_sweeps(cx)
+        && !crate::vfs::fuse::SWEEP.load(Ordering::Relaxed)
+        && !crate::mm::has_unmapped_fills()
+    {
+        return;
+    }
+    run_post_syscall_sweeps(cx);
+}
+
+#[cold]
+#[inline(never)]
+fn run_post_syscall_sweeps(cx: &mut Cx<'_>) {
+    // Releases of FUSE files dropped while their connection was borrowed (may set fuse::SWEEP)
+    if tl_sweep::has(tl_sweep::FUSE_RELEASED) {
+        crate::vfs::fuse::flush_released();
+    }
+    // AF_UNIX cycles left by drops that had no &mut Kernel (UnixSocket::drop, AIO polls, accept4;
+    // dropping closed files may trigger VFS_RELEASED or ipc_dead below)
+    if tl_sweep::has(tl_sweep::UNIX_DEFERRED) {
+        crate::unix::collect_deferred(cx.k());
+    }
     // Between syscalls nothing holds a FUSE node but what in_use finds
-    fuse::sweep(cx);
-    // A detached mount whose last open file or directory this syscall let go of
-    if let Ok(vfs) = cx.vfs() {
-        mount::collect_released(cx.kr(), &vfs);
+    if crate::mm::has_unmapped_fills() || crate::vfs::fuse::SWEEP.load(Ordering::Relaxed) {
+        fuse::sweep(cx);
+    }
+    // A detached mount whose last open file or directory this syscall let go of, or unlinked
+    // tmpfs / pending store releases / ephemeral memfds / linkable O_TMPFILE / closed memfd sizes
+    let check_ephemeral = tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED);
+    let released_inos = tl_sweep::take_released_inos();
+    let sweep_vfs = cx.t.vfs.as_ref().and_then(|vfs| {
+        (check_ephemeral
+            || !released_inos.is_empty()
+            || tl_sweep::has(tl_sweep::VFS_RELEASED)
+            || vfs.has_mount_or_tmpfs_sweep())
+        .then(|| vfs.clone())
+    });
+    if let Some(vfs) = sweep_vfs {
+        mount::collect_released(cx.k(), &vfs, check_ephemeral, released_inos);
     }
     // IPC namespaces whose last nsfs file, pinned sysctl or mount went away
-    cx.k().collect_ipc();
+    if cx.kr().ipc_dead() {
+        cx.k().collect_ipc();
+    }
     // Removed overlay nodes nothing uses any more
-    mount::sweep_overlays(cx);
+    if cx
+        .t
+        .vfs
+        .as_deref()
+        .is_some_and(crate::vfs::Vfs::has_overlay_sweep)
+    {
+        mount::sweep_overlays(cx);
+    }
     // Changes to watched cgroup files (crate::cgroup::notify_changes)
-    crate::cgroup::notify_changes(cx.k());
+    if cx.kr().cgroups.has_pending() {
+        crate::cgroup::notify_changes(cx.k());
+    }
 }
 
 /// The thread is inside BKL system call `nr` while this lives ([`crate::task::Task::syscall`]),
@@ -797,6 +1041,49 @@ fn exec_done(cx: &mut Cx<'_>, cpu: &mut Cpu, old_tid: crate::kernel::Tid, doomed
     }
 }
 
+/// Guest path bytes stored inline on the stack for typical paths (up to 256 bytes) and spilled
+/// to the heap only for longer paths up to `PATH_MAX - 1`.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum PathBytes {
+    Inline { buf: [u8; 256], len: u16 },
+    Heap(Vec<u8>),
+}
+
+impl PathBytes {
+    #[inline]
+    pub(super) fn empty() -> Self {
+        Self::Inline {
+            buf: [0; 256],
+            len: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for PathBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+/// Reads a guest path argument without heap allocation when it fits in 256 bytes.
+pub(super) fn read_path_buf(cx: &Cx<'_>, addr: u64) -> Result<PathBytes, Errno> {
+    let mut buf = [0u8; 256];
+    let mm = cx.mm();
+    if let Some(len) = mm.read_cstr_into(addr, &mut buf, PATH_MAX - 1)? {
+        return Ok(PathBytes::Inline {
+            buf,
+            len: len as u16,
+        });
+    }
+    mm.read_cstr(addr, PATH_MAX - 1).map(PathBytes::Heap)
+}
+
 /// Reads a guest path argument.
 fn read_path(cx: &Cx<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
     cx.mm().read_cstr(addr, PATH_MAX - 1)
@@ -874,5 +1161,217 @@ pub(crate) fn retry_user_pages<T>(
 
 /// Writes an integer type to guest memory.
 fn put<const N: usize>(cx: &Cx<'_>, addr: u64, bytes: [u8; N]) -> Result<(), Errno> {
-    cx.write_user(UserSlice::new(addr, N), &bytes)
+    cx.write_user(UserSlice::new(addr, bytes.len()), &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::cred::UserNs;
+    use crate::kernel::{Kernel, Shared};
+    use crate::process::Tier;
+    use crate::vfs::Vfs;
+
+    fn dispatch_nr(cx: &mut Cx<'_>, cpu: &mut appine_engine::Cpu, nr: u64) -> u64 {
+        let s = cpu.state_mut();
+        s.x[..6].fill(0);
+        s.x[8] = nr;
+        let _ = dispatch(cx, cpu);
+        cpu.state().x[0]
+    }
+
+    #[test]
+    fn post_syscall_sweeps_stays_clean_and_fires_for_each_producer() {
+        let dir = std::env::temp_dir().join(format!(
+            "appine-sweep-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let s = crate::vfs::store::Store::create(&dir).unwrap();
+            let dev = s
+                .mkdir(crate::vfs::store::ROOT, b"dev", 0o755, 0, 0)
+                .unwrap();
+            s.mkdir(dev, b"shm", 0o1777, 0, 0).unwrap();
+        }
+        let vfs = Rc::new(Vfs::open(&dir).unwrap());
+
+        let mut kernel = Kernel::new(Tier::Interpreter);
+        kernel.vfs = Some(vfs.clone());
+        let (proc, _, mut cpu) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        kernel.tasks[&proc.pid].state.borrow_mut().vfs = Some(vfs.clone());
+        let shared = Arc::new(Shared::new(kernel));
+        {
+            let k = shared.lock();
+            let task = k.tasks[&proc.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+
+            // Clear any thread-local state left by earlier tests on this worker thread.
+            post_syscall_sweeps(&mut cx);
+            assert!(!has_local_sweeps(&cx));
+
+            // Ordinary BKL syscalls (getppid) leave all per-kernel/TLS sweep flags clean.
+            let expected_ppid = cx.t.group.borrow().ppid as u64;
+            assert_eq!(dispatch_nr(&mut cx, &mut cpu, 173), expected_ppid);
+            assert!(!has_local_sweeps(&cx));
+
+            // 1. FUSE deferred handle release bit.
+            tl_sweep::note(tl_sweep::FUSE_RELEASED);
+            assert!(tl_sweep::has(tl_sweep::FUSE_RELEASED));
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!tl_sweep::has(tl_sweep::FUSE_RELEASED));
+
+            // 2. AF_UNIX deferred GC flag.
+            crate::unix::defer_collect();
+            assert!(tl_sweep::has(tl_sweep::UNIX_DEFERRED));
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!tl_sweep::has(tl_sweep::UNIX_DEFERRED));
+
+            // 3. FUSE node sweep flag (serialized with FUSE unit tests sharing fuse::SWEEP).
+            {
+                let _sweep_guard = crate::vfs::fuse::tests::SWEEP_TEST
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::vfs::fuse::SWEEP.store(true, Ordering::Relaxed);
+                dispatch_nr(&mut cx, &mut cpu, 173);
+                assert!(!crate::vfs::fuse::SWEEP.load(Ordering::Relaxed));
+            }
+
+            // 4. Dead mount namespace (MntNs::drop sets VFS_DEAD_MNT_NS).
+            let ns = vfs.anon_ns(UserNs::init());
+            assert!(!vfs.has_dead_ns());
+            drop(ns);
+            assert!(vfs.has_dead_ns());
+            assert!(vfs.has_sweep_work());
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!vfs.has_dead_ns());
+            assert!(!vfs.has_sweep_work());
+
+            // 5. Deferred detached-mount collection (Vfs::defer_collect).
+            vfs.defer_collect();
+            assert!(vfs.has_sweep_work());
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!vfs.has_sweep_work());
+
+            // 6. Closed sparse memfd size eviction.
+            vfs.set_memfd_size(0xdead_beef, 1 << 40);
+            assert!(vfs.has_sweep_work());
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert_eq!(vfs.memfd_size(0xdead_beef), None);
+            assert!(!vfs.has_sweep_work());
+
+            // 7. Unlinked tmpfs file eviction clears VFS_UNLINKED_TMPFS.
+            let tmp_dev = vfs.mount(crate::vfs::SHM_MOUNT).unwrap().dev;
+            let dummy = appine_hal::memfd(c"sweep-tmpfs").unwrap();
+            vfs.tmpfs_unlinked(tmp_dev, 0xfeed_face, 1, dummy);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(vfs.has_sweep_work());
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+
+            // 7b. A still-open unlinked tmpfs file clears the edge sweep bit after one check so
+            // subsequent unrelated syscalls skip `run_post_syscall_sweeps`, and closing its last
+            // descriptor sets `INODE_RELEASED` and evicts it.
+            let tmp_root = vfs
+                .mount(crate::vfs::SHM_MOUNT)
+                .unwrap()
+                .root
+                .ino()
+                .unwrap();
+            let (tmp_ino, opened) = vfs
+                .store()
+                .create_file(tmp_root, b"live-unlinked", 0o600, 0, 0)
+                .unwrap();
+            let tracked = vfs.store().open_object(tmp_ino, true).unwrap();
+            let fd_file = crate::fd::OpenFile::new(
+                crate::fd::FileKind::Regular {
+                    file: opened,
+                    ino: tmp_ino,
+                    cow: false,
+                },
+                crate::fd::oflags::O_RDWR,
+            );
+            let fd_num = cx.install_fd(fd_file, false).unwrap();
+            vfs.tmpfs_unlinked(tmp_dev, tmp_ino, 1, tracked);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(vfs.has_sweep_work());
+            // First syscall sweeps once, finds the file still open, and clears the edge bit.
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+            assert!(!has_local_sweeps(&cx));
+            // Unrelated syscalls stay off `run_post_syscall_sweeps` while the file remains open.
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(!has_local_sweeps(&cx));
+            // Closing the last descriptor notes `INODE_RELEASED` and evicts on the next sweep.
+            cx.fds_mut().close(fd_num).unwrap();
+            assert!(tl_sweep::has(tl_sweep::INODE_RELEASED));
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+            assert!(!has_local_sweeps(&cx));
+
+            // 7c. A mapped-only unlinked tmpfs file stays pinned until `Mm::munmap`, stays off
+            // `run_post_syscall_sweeps` for unrelated syscalls, and evicts on unmap.
+            use std::os::fd::AsRawFd;
+            let (map_ino, map_file) = vfs
+                .store()
+                .create_file(tmp_root, b"mapped-unlinked", 0o600, 0, 0)
+                .unwrap();
+            let map_tracked = vfs.store().open_object(map_ino, true).unwrap();
+            let map_addr = 0x5000_0000u64;
+            cx.mm_mut()
+                .mmap(
+                    map_addr,
+                    4096,
+                    appine_engine::prot::READ,
+                    crate::mm::flags::MAP_PRIVATE | crate::mm::flags::MAP_FIXED,
+                    Some((map_file.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            cx.mm_mut().label(map_addr, 4096, None, map_ino);
+            drop(map_file);
+            vfs.tmpfs_unlinked(tmp_dev, map_ino, 1, map_tracked);
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+            assert!(!has_local_sweeps(&cx));
+            cx.mm_mut().munmap(map_addr, 4096).unwrap();
+            assert!(tl_sweep::has(tl_sweep::INODE_RELEASED));
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+            assert!(!has_local_sweeps(&cx));
+
+            // 8. Dead IPC namespace collection.
+            let ipc = cx.k().new_ipc_ns(UserNs::init(), (0, 0));
+            let ipc_id = ipc.id;
+            assert!(cx.kr().ipcs.contains_key(&ipc_id));
+            assert!(!cx.kr().ipc_dead());
+            drop(ipc);
+            assert!(cx.kr().ipc_dead());
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!cx.kr().ipc_dead());
+            assert!(!cx.kr().ipcs.contains_key(&ipc_id));
+
+            // 9. Pending cgroup notification.
+            cx.kr().cgroups.mark_pending();
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!cx.kr().cgroups.has_pending());
+
+            assert!(!has_local_sweeps(&cx));
+        }
+        drop(cpu);
+        drop(shared);
+        drop(vfs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

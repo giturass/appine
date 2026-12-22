@@ -2,7 +2,7 @@ package io.github.mthli.appine
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Color
+import android.os.LocaleList
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -18,6 +18,7 @@ import android.widget.TextView
 import androidx.core.view.children
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
+import java.util.Locale
 
 /**
  * The search bar, in the tab bar's place and of its height while a search is open, so the terminal
@@ -85,7 +86,7 @@ internal class SearchBarView(context: Context, private val target: Target) : Lin
 
     init {
         orientation = HORIZONTAL
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
         addView(field, LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         addView(count, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
         addView(context.terminalIconButton(R.drawable.ic_arrow_up, R.string.find_previous) { target.step(older = true) }, item())
@@ -125,6 +126,14 @@ internal class SearchBarView(context: Context, private val target: Target) : Lin
     /** The count of [total] matches, [selected] the selected one's place (0 for none). */
     fun setCount(total: Int, selected: Int) {
         count.text = if (field.text.isEmpty()) "" else "%d/%d".format(selected, total)
+    }
+
+    /** Requests an English keyboard layout by default via [EditText.setImeHintLocales] (the setting). */
+    fun setEnglishKeyboard(on: Boolean) {
+        val locales = if (on) LocaleList(Locale.ENGLISH) else null
+        if (field.imeHintLocales == locales) return
+        field.imeHintLocales = locales
+        context.getSystemService(InputMethodManager::class.java).restartInput(field)
     }
 
     /** Applies a special key from [ExtraKeysView] while the search bar has input focus. */
@@ -267,10 +276,10 @@ internal object SearchExtraKeys {
             KeyEvent.KEYCODE_DPAD_UP -> SearchExtraKeyResult.Step(older = true)
             KeyEvent.KEYCODE_DPAD_DOWN -> SearchExtraKeyResult.Step(older = false)
             KeyEvent.KEYCODE_DPAD_LEFT -> moveCursor(state, shift) { anchor, cursor, _ ->
-                if (!shift && anchor != cursor) minOf(anchor, cursor) else (cursor - 1).coerceAtLeast(0)
+                if (!shift && anchor != cursor) minOf(anchor, cursor) else prevCodePoint(state.text, cursor)
             }
-            KeyEvent.KEYCODE_DPAD_RIGHT -> moveCursor(state, shift) { anchor, cursor, length ->
-                if (!shift && anchor != cursor) maxOf(anchor, cursor) else (cursor + 1).coerceAtMost(length)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> moveCursor(state, shift) { anchor, cursor, _ ->
+                if (!shift && anchor != cursor) maxOf(anchor, cursor) else nextCodePoint(state.text, cursor)
             }
             KeyEvent.KEYCODE_MOVE_HOME -> moveCursor(state, shift) { _, _, _ -> 0 }
             KeyEvent.KEYCODE_MOVE_END -> moveCursor(state, shift) { _, _, length -> length }
@@ -339,10 +348,19 @@ internal object SearchExtraKeys {
         val hi = maxOf(anchor, cursor)
         return when {
             lo != hi -> SearchExtraKeyResult.Edit(lo, hi, "", lo, lo)
-            lo > 0 -> SearchExtraKeyResult.Edit(lo - 1, lo, "", lo - 1, lo - 1)
+            lo > 0 -> {
+                val start = prevCodePoint(state.text, lo)
+                SearchExtraKeyResult.Edit(start, lo, "", start, start)
+            }
             else -> SearchExtraKeyResult.Consume
         }
     }
+
+    private fun prevCodePoint(text: String, index: Int): Int =
+        if (index <= 0) 0 else Character.offsetByCodePoints(text, index, -1)
+
+    private fun nextCodePoint(text: String, index: Int): Int =
+        if (index >= text.length) text.length else Character.offsetByCodePoints(text, index, 1)
 
     private fun normalizedSelection(state: SearchEditState): Pair<Int, Int> {
         val length = state.text.length

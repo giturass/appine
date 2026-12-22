@@ -53,6 +53,15 @@
     <string name="tab_ended">%1$s(종료됨)</string>
     <string name="close_tab_description">탭 %1$d 닫기: %2$s</string>
 
+    <!-- Port mappings -->
+    <string name="port_mappings">포트 매핑</string>
+    <string name="port_mappings_loading">포트 매핑을 불러오는 중…</string>
+    <string name="port_mappings_empty">현재 포트 매핑이 없습니다.</string>
+    <string name="port_mappings_unavailable">포트 매핑을 불러올 수 없습니다.</string>
+    <string name="port_mapping_row">%1$s · Linux %3$d → 휴대전화 %2$d</string>
+    <string name="phone_lan_ip">휴대전화 LAN IP: %1$s</string>
+    <string name="copy_ip">IP 복사</string>
+
     <!-- Search -->
     <string name="find">찾기</string>
     <string name="find_previous">이전 일치 항목</string>
@@ -115,6 +124,18 @@
     <string name="download_failed">%1$s 다운로드 실패: %2$s</string>
     <string name="switch_failed">%1$s 준비 실패: %2$s\n\n대신 %3$s 배포판을 사용합니다.</string>
 
+    <string name="settings_package_source">패키지 저장소</string>
+    <string name="mirror_official">공식 미러</string>
+    <string name="mirror_tuna">칭화대 TUNA</string>
+    <string name="mirror_ustc">중국과학기술대</string>
+    <string name="mirror_aliyun">알리바바 클라우드</string>
+    <string name="mirror_custom">사용자 지정 설정</string>
+    <string name="mirror_read_failed">저장소를 읽을 수 없습니다. 탭하여 다시 시도하세요.</string>
+    <string name="mirror_replace">사용자 지정 설정을 교체할까요?</string>
+    <string name="mirror_replace_message">%1$s 파일을 %2$s 설정으로 교체할까요?</string>
+    <string name="mirror_changed">설정이 변경되었습니다. 저장소를 다시 선택하세요.</string>
+    <string name="mirror_write_failed">저장소 설정을 쓸 수 없습니다</string>
+
     <string name="settings_reset">rootfs 초기화</string>
     <string name="reset_summary">모든 파일을 삭제하고 rootfs를 다시 초기화</string>
     <string name="reset_title">rootfs를 초기화할까요?</string>
@@ -125,11 +146,43 @@
     <string name="login_missing">%1$s(계정을 찾을 수 없어 새 탭에서 root로 로그인)</string>
     <string name="login_changed">새 탭에서 %1$s 계정으로 로그인합니다</string>
 
+    <string name="settings_export_backup">백업 내보내기</string>
+    <string name="export_backup_summary">Linux 시스템을 .tar.gz 아카이브로 저장</string>
+    <string name="export_backup_title">백업을 내보낼까요?</string>
+    <string name="export_backup_message">내보내는 동안 모든 세션이 종료되며, 완료 후 시스템이 다시 시작됩니다. 백업은 암호화되지 않으며 SSH 키, 비밀번호 등 민감한 데이터가 포함됩니다.</string>
+    <string name="export_backup_confirm">내보내기</string>
+    <string name="settings_import_backup">백업 가져오기</string>
+    <string name="import_backup_summary">.tar.gz 아카이브로 Linux 시스템 교체</string>
+    <string name="import_backup_title">백업을 가져올까요?</string>
+    <string name="import_backup_message">모든 세션이 종료되고 현재 시스템과 모든 파일이 교체됩니다. 가져오기에 실패하거나 취소되면 현재 시스템은 변경되지 않습니다.</string>
+    <string name="import_backup_confirm">가져오기</string>
+    <string name="backup_exporting">백업 내보내는 중…</string>
+    <string name="backup_exporting_progress">백업 내보내는 중… %1$d%% (%2$s)</string>
+    <string name="backup_importing">백업 가져오는 중…</string>
+    <string name="backup_importing_progress">백업 가져오는 중… %1$d%%</string>
+    <string name="backup_importing_bytes">백업 가져오는 중… %1$s</string>
+    <string name="backup_finalizing">백업 마무리 중…</string>
+    <string name="backup_cancelling">백업 취소 중…</string>
+    <string name="backup_cancel">취소</string>
+    <string name="backup_export_done">백업을 내보냈습니다</string>
+    <string name="backup_export_cancelled">백업 내보내기가 취소되었습니다</string>
+    <string name="backup_export_failed">백업을 내보낼 수 없습니다: %1$s</string>
+    <string name="backup_import_done">백업을 가져왔습니다(%1$s)</string>
+    <string name="backup_import_cancelled">백업 가져오기가 취소되었습니다. 기존 시스템이 유지됩니다.</string>
+    <string name="backup_import_failed">백업을 가져올 수 없습니다: %1$s</string>
+    <string name="backup_picker_missing">사용 가능한 파일 선택기가 없습니다</string>
+    <string name="backup_error_no_space">사용 가능한 저장 공간이 부족합니다</string>
+    <string name="backup_error_unsupported_distro">Alpine Linux 및 Debian 백업만 지원됩니다</string>
+    <string name="backup_error_wrong_arch">이 백업은 64비트 ARM(aarch64)용이 아닙니다</string>
+    <string name="backup_error_invalid_archive">올바른 Linux rootfs 백업 아카이브가 아닙니다</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">알림 켜기</string>
     <string name="settings_notifications_summary">백그라운드 활동 확인</string>
     <string name="settings_battery_usage">앱 배터리 사용량</string>
+    <string name="settings_local_network">로컬 네트워크 접근</string>
+    <string name="settings_local_network_summary">LAN 기기에 연결</string>
 
     <string name="settings_run_policy">화면이 꺼졌을 때 실행 방식</string>
     <string name="allow_sleep">절전 허용</string>
@@ -171,6 +224,11 @@
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">터미널</string>
 
+    <string name="settings_theme">테마</string>
+    <string name="theme_system">시스템 설정 따르기</string>
+    <string name="theme_dark">어둡게</string>
+    <string name="theme_light">밝게</string>
+
     <string name="settings_fill_wide">한중일 문자 확대</string>
     <string name="fill_wide_on">비율을 유지하며 두 칸 너비로 확대</string>
     <string name="fill_wide_off">원래 크기로 두 칸 가운데에 표시</string>
@@ -192,6 +250,10 @@
     <string name="tab_list_on">탭 표시줄 왼쪽에 표시</string>
     <string name="tab_list_off">탭 표시줄에 표시하지 않음</string>
 
+    <string name="settings_english_keyboard">기본 영어 키보드</string>
+    <string name="english_keyboard_on">키보드가 열릴 때 영어 배열 요청(키보드에 따라 다름)</string>
+    <string name="english_keyboard_off">키보드의 현재 언어 유지</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">디버깅</string>
 
@@ -208,6 +270,24 @@
     <string name="gpu_unavailable">이 기기에서는 지원되지 않습니다</string>
     <string name="gpu_enable_message">모든 세션이 종료되고 실험적 Vulkan GPU를 켜고 시스템이 다시 시작됩니다. 기기에 따라 지원 여부가 다르며 오류가 발생할 수 있습니다.</string>
     <string name="gpu_disable_message">모든 세션이 종료되고 Vulkan GPU를 끄고 시스템이 다시 시작됩니다.</string>
+
+    <string name="settings_gui">그래픽 디스플레이</string>
+    <string name="gui_summary">실험적 기능이며 Wayland 앱을 실행합니다</string>
+    <string name="gui_enable_message">모든 세션이 종료되고 실험적 Wayland 그래픽 디스플레이를 켜고 시스템이 다시 시작됩니다.</string>
+    <string name="gui_disable_message">모든 세션이 종료되고 그래픽 디스플레이를 끄고 시스템이 다시 시작됩니다.</string>
+
+    <string name="open_display">그래픽 디스플레이 열기</string>
+    <string name="display_title">그래픽 디스플레이</string>
+    <string name="display_switch_terminal">터미널로 전환</string>
+    <string name="display_close_window">창 닫기</string>
+    <string name="display_toolbar_toggle">디스플레이 도구 모음 표시 또는 숨기기</string>
+    <string name="display_mode_touchpad">터치패드 모드</string>
+    <string name="display_mode_direct_touch">직접 터치 모드</string>
+    <string name="display_toggle_keyboard">키보드 표시 또는 숨기기</string>
+    <string name="display_windows">창 목록</string>
+    <string name="display_window_untitled">창 %1$d</string>
+    <string name="display_scale">디스플레이 배율</string>
+    <string name="display_scale_auto">자동</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">진단 로그 내보내기</string>
@@ -241,6 +321,8 @@
     <string name="notification_prompt_dismiss">알림 안내 닫기</string>
     <string name="battery_prompt">백그라운드 작업에 배터리 사용 제한 해제</string>
     <string name="battery_prompt_dismiss">배터리 사용량 안내 닫기</string>
+    <string name="local_network_prompt">LAN 연결을 위해 로컬 네트워크 접근 허용</string>
+    <string name="local_network_prompt_dismiss">로컬 네트워크 안내 닫기</string>
 
     <string name="channel_sessions">터미널 세션</string>
     <plurals name="sessions_running">
@@ -254,8 +336,11 @@
 
     <string name="channel_network">네트워크 서비스</string>
     <string name="listening_title">%1$s: 포트 %2$d에서 연결 대기 중</string>
-    <string name="listening_mapped">다른 기기는 포트 %1$d에 연결하세요. 이 휴대전화의 앱은 포트 %2$d를 사용할 수 없어 Appine이 연결 포트를 변경했습니다.</string>
-    <string name="listening_direct">같은 네트워크의 다른 기기에서 연결할 수 있습니다</string>
+    <string name="listening_endpoint">%1$s에 연결하세요</string>
+    <string name="listening_port">이 휴대전화의 로컬 IP 주소와 포트 %1$d로 연결하세요</string>
+    <string name="listening_mapped">%1$s (포트 %2$d가 이 휴대전화의 포트 %3$d에 매핑되었습니다)</string>
+    <string name="copy_address">주소 복사</string>
+    <string name="address_copied">주소를 복사했습니다</string>
 
     <string name="channel_problems">프로세스 및 서비스</string>
 

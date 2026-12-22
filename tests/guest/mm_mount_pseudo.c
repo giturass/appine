@@ -6,7 +6,7 @@
  *     even while the open_tree fd remains open;
  *  3. MNT_EXPIRE marks are cleared by normal mount access/lookup (umount2 mark-then-expire);
  *  4. move_mount(MOVE_MOUNT_SET_GROUP) joins a private mount to a shared/slave peer group;
- *  5. /proc/<pid>/net entries of a process with an exited (zombie) main thread use its netns;
+ *  5. zombie leader procfs opens and the lifetime of pre-opened network and memory files;
  *  6. /proc/net/snmp reflects the namespace's ipv4 ip_forward (1 enabled, 2 disabled);
  *  7. /proc/sys/{net,ipc,uts,pid,user} sysctls stay pinned to the namespace captured at lookup
  *     time (plus writable /proc/<pid>/comm, Cpus_allowed mask, and sysfs netns tagging);
@@ -19,12 +19,13 @@
  * 12. MADV_DONTNEED on a written private file mapping marked cow at fork reverts without
  *     corrupting the peer;
  * 13. process_mrelease handles pending deliverable fatal signals (SIGTERM) and rejects single-thread
- *     exit in a zombie-leader thread group (matching Linux 6.1);
+ *     exit in a zombie-leader thread group (matching Linux 6.12);
  * 14. Secure exec computes the argument limit before clamping the 8 MiB stack limit (up to 6 MiB).
  * 15. /proc/self/auxv matches the auxiliary vector on the initial stack through AT_NULL.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -39,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -431,7 +433,7 @@ static void test_move_mount_set_group(void)
     rmdir("/tmp/sg_src");
 }
 
-/* 5. /proc/<pid>/net entries with exited (zombie) main thread use process's netns */
+/* 5. /proc/<pid>/net and memory files with an exited (zombie) main thread */
 struct zombie_net_args {
     int ready_fd;
     int done_fd;
@@ -441,22 +443,41 @@ struct zombie_net_args {
 static void *zombie_net_worker(void *arg)
 {
     struct zombie_net_args *a = arg;
-    char c = '1';
-    CHECK(write(a->ready_fd, &c, 1) == 1, "worker ready");
+    pid_t wtid = (pid_t)syscall(SYS_gettid);
+    CHECK(write(a->ready_fd, &wtid, sizeof(wtid)) == (ssize_t)sizeof(wtid), "worker ready");
+    char c;
     CHECK(read(a->done_fd, &c, 1) == 1, "worker wait done");
     close(a->sock_fd);
     return NULL;
 }
 
+static void check_zombie_mm_files(const char *dir)
+{
+    char path[128], buf[8];
+    const char *missing_mm[] = {"mem", "pagemap", "environ", "auxv", "smaps_rollup"};
+    for (size_t i = 0; i < sizeof missing_mm / sizeof *missing_mm; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, missing_mm[i]);
+        CHECK_ERR(open(path, O_RDONLY), ESRCH, "open %s", path);
+    }
+    const char *empty[] = {"maps", "smaps", "cmdline"};
+    for (size_t i = 0; i < sizeof empty / sizeof *empty; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, empty[i]);
+        int fd = open(path, O_RDONLY);
+        CHECK(fd >= 0 && read(fd, buf, sizeof buf) == 0, "read %s at EOF", path);
+        close(fd);
+    }
+}
+
 static void test_proc_pid_net_zombie_leader(void)
 {
-    int ready[2], done[2];
-    CHECK(pipe(ready) == 0 && pipe(done) == 0, "pipe");
+    int ready[2], go[2], done[2];
+    CHECK(pipe(ready) == 0 && pipe(go) == 0 && pipe(done) == 0, "pipe");
 
     pid_t pid = fork();
     CHECK(pid >= 0, "fork zombie netns");
     if (pid == 0) {
         close(ready[0]);
+        close(go[1]);
         close(done[1]);
         CHECK(unshare(CLONE_NEWNET) == 0, "unshare CLONE_NEWNET");
         write_str("/proc/sys/net/ipv4/ip_forward", "1\n");
@@ -477,33 +498,104 @@ static void test_proc_pid_net_zombie_leader(void)
         pthread_t th;
         CHECK(pthread_create(&th, NULL, zombie_net_worker, &args) == 0, "pthread_create");
         pthread_detach(th);
+        /* Wait until parent opens /proc/<pid>/net/udp while leader is alive */
+        char c;
+        CHECK(read(go[0], &c, 1) == 1, "leader wait go");
         /* Exit ONLY the main thread so it becomes a zombie leader while worker stays alive */
         syscall(SYS_exit, 0);
         _exit(99);
     }
     close(ready[1]);
+    close(go[0]);
     close(done[0]);
-    char c;
-    CHECK(read(ready[0], &c, 1) == 1, "wait worker ready");
+    pid_t wtid = 0;
+    CHECK(read(ready[0], &wtid, sizeof(wtid)) == (ssize_t)sizeof(wtid), "wait worker ready");
     close(ready[0]);
 
+    char path[128], buf[4096];
+    /* Pre-open /proc/<pid>/net/udp while leader is alive: stays pinned to child netns */
+    snprintf(path, sizeof(path), "/proc/%d/net/udp", pid);
+    int pre_udp = open(path, O_RDONLY);
+    CHECK(pre_udp >= 0, "pre-open /proc/<pid>/net/udp");
+
+    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+    int mem = open(path, O_RDONLY);
+    snprintf(path, sizeof(path), "/proc/%d/pagemap", pid);
+    int pagemap = open(path, O_RDONLY);
+    CHECK(mem >= 0 && pagemap >= 0, "open leader memory files before exit");
+
+    CHECK(write(go[1], "g", 1) == 1, "signal leader exit");
+    close(go[1]);
     wait_leader_zombie(pid);
 
-    char udp_path[64], snmp_path[64], buf[4096];
-    snprintf(udp_path, sizeof(udp_path), "/proc/%d/net/udp", pid);
-    snprintf(snmp_path, sizeof(snmp_path), "/proc/%d/net/snmp", pid);
+    /* Zombie leader: /proc/<pid>/net exists as empty dir, child lookups return ENOENT */
+    snprintf(path, sizeof(path), "/proc/%d/net", pid);
+    DIR *d = opendir(path);
+    CHECK(d != NULL, "opendir zombie leader /proc/<pid>/net");
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0)
+            count++;
+    }
+    closedir(d);
+    CHECK(count == 0, "zombie leader /proc/<pid>/net must be empty, got %d entries", count);
 
-    read_str(udp_path, buf, sizeof(buf));
+    snprintf(path, sizeof(path), "/proc/%d/net/udp", pid);
+    CHECK_ERR(open(path, O_RDONLY), ENOENT, "zombie leader /proc/<pid>/net/udp must be ENOENT");
+    snprintf(path, sizeof(path), "/proc/%d/net/snmp", pid);
+    CHECK_ERR(open(path, O_RDONLY), ENOENT, "zombie leader /proc/<pid>/net/snmp must be ENOENT");
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/net/udp", pid, pid);
+    CHECK_ERR(open(path, O_RDONLY), ENOENT, "zombie leader task/<pid>/net/udp must be ENOENT");
+
+    /* Pre-opened fd stays pinned to the child's netns after leader exit */
+    pread_str(pre_udp, buf, sizeof(buf));
     CHECK(strstr(buf, ":A8D3 ") != NULL,
-          "/proc/<pid>/net/udp with zombie leader missed child netns socket: %s", buf);
+          "pre-opened /proc/<pid>/net/udp lost child netns after leader exit: %s", buf);
+    close(pre_udp);
 
-    read_str(snmp_path, buf, sizeof(buf));
+    /* Live worker's /proc/<pid>/task/<wtid>/net entries resolve the child's netns */
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/net/udp", pid, wtid);
+    read_str(path, buf, sizeof(buf));
+    CHECK(strstr(buf, ":A8D3 ") != NULL,
+          "/proc/<pid>/task/<wtid>/net/udp missed child netns socket: %s", buf);
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/net/snmp", pid, wtid);
+    read_str(path, buf, sizeof(buf));
     CHECK(strstr(buf, "\nIp: 1 ") != NULL,
-          "/proc/<pid>/net/snmp with zombie leader fell back to init netns: %s", buf);
+          "/proc/<pid>/task/<wtid>/net/snmp missed child netns ip_forward: %s", buf);
 
+    char dir[64];
+    snprintf(dir, sizeof dir, "/proc/%d", pid);
+    check_zombie_mm_files(dir);
+    snprintf(dir, sizeof dir, "/proc/%d/task/%d", pid, pid);
+    check_zombie_mm_files(dir);
+
+    /* The worker still shares the original address space. */
+    static const char marker = 'm';
+    CHECK(pread(mem, buf, 1, (off_t)(uintptr_t)&marker) == 1 && buf[0] == marker,
+          "pre-opened mem reads the worker's address space");
+    CHECK(pread(pagemap, buf, 8, 0) == 8, "pre-opened pagemap while worker lives");
     CHECK(write(done[1], "x", 1) == 1, "release worker");
     close(done[1]);
+    siginfo_t status;
+    CHECK(waitid(P_PID, pid, &status, WEXITED | WNOWAIT) == 0, "wait for unreaped zombie");
+    CHECK(read(mem, buf, 8) == 0, "pre-opened mem after the last thread exits");
+    CHECK(read(pagemap, buf, 8) == 0, "pre-opened pagemap after the last thread exits");
+    CHECK_ERR(read(pagemap, buf, 1), EINVAL, "unaligned pre-opened pagemap read");
+    close(mem);
+    close(pagemap);
     wait_ok(pid, "zombie leader netns child");
+
+    pid_t z = fork();
+    CHECK(z >= 0, "fork single zombie");
+    if (z == 0)
+        _exit(0);
+    wait_leader_zombie(z);
+    snprintf(dir, sizeof dir, "/proc/%d", z);
+    check_zombie_mm_files(dir);
+    snprintf(path, sizeof(path), "/proc/%d/net/udp", z);
+    CHECK_ERR(open(path, O_RDONLY), ENOENT, "single-thread zombie net/udp must be ENOENT");
+    wait_ok(z, "single-thread zombie");
 }
 
 /* 6. /proc/net/snmp reflects ipv4 ip_forward (1 enabled, 2 disabled) */
@@ -1645,6 +1737,149 @@ static void test_proc_self_auxv(char **envp)
     fclose(proc);
 }
 
+static int parse_status_fdsize(void)
+{
+    char buf[4096];
+    read_str("/proc/self/status", buf, sizeof(buf));
+    char *p = strstr(buf, "FDSize:\t");
+    CHECK(p != NULL, "missing FDSize in /proc/self/status");
+    return (int)strtol(p + 8, NULL, 10);
+}
+
+static int parse_eventfd_id(int efd, uint64_t *count_out)
+{
+    char path[64], buf[1024];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", efd);
+    read_str(path, buf, sizeof(buf));
+    char *cp = strstr(buf, "eventfd-count:");
+    CHECK(cp != NULL, "missing eventfd-count in %s: %s", path, buf);
+    if (count_out)
+        *count_out = strtoull(cp + 14, NULL, 16);
+    char *ip = strstr(buf, "eventfd-id: ");
+    CHECK(ip != NULL, "missing eventfd-id in %s: %s", path, buf);
+    return (int)strtol(ip + 12, NULL, 10);
+}
+
+/* 16. Linux 6.12 procfs & sysfs ABI: task/<tid>/pagemap, net single-record EACCES writes,
+ *     eventfd-id in fdinfo, FDSize table capacity, and /sys/dev/block/8:1 rootfs block device */
+static void test_procfs_sysfs_abi_fixes(void)
+{
+    /* a) /proc/<pid>/task/<tid>/pagemap exists with 0400 and reads valid entry */
+    char path[128], buf[4096];
+    pid_t pid = getpid(), tid = (pid_t)syscall(SYS_gettid);
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/pagemap", pid, tid);
+    struct stat st;
+    CHECK(stat(path, &st) == 0, "stat %s", path);
+    CHECK((st.st_mode & 0777) == 0400, "task/<tid>/pagemap mode expected 0400, got 0%o",
+          st.st_mode & 0777);
+    void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED, "mmap page");
+    *(volatile char *)page = 42;
+    int pmfd = open(path, O_RDONLY);
+    CHECK(pmfd >= 0, "open %s", path);
+    uint64_t entry = 0;
+    off_t off = (off_t)(((uintptr_t)page / 4096) * 8);
+    CHECK(pread(pmfd, &entry, sizeof(entry), off) == sizeof(entry), "pread task pagemap");
+    CHECK((entry & (1ULL << 63)) != 0, "mapped page should be present in task/<tid>/pagemap");
+    close(pmfd);
+    munmap(page, 4096);
+
+    /* b) Single-record /proc/self/net/{netstat,snmp,sockstat,sockstat6} writes return EACCES */
+    const char *single_net[] = {"netstat", "snmp", "sockstat", "sockstat6"};
+    for (size_t i = 0; i < 4; i++) {
+        snprintf(path, sizeof(path), "/proc/self/net/%s", single_net[i]);
+        int fd = open(path, O_WRONLY);
+        CHECK(fd >= 0, "root open(O_WRONLY) %s", path);
+        CHECK_ERR(write(fd, "1\n", 2), EACCES, "write %s must be EACCES", path);
+        close(fd);
+    }
+    CHECK_ERR(open("/proc/self/net/dev", O_WRONLY), EACCES, "open(O_WRONLY) net/dev must be EACCES");
+    int cfd = open("/proc/cpuinfo", O_WRONLY);
+    CHECK(cfd >= 0, "root open(O_WRONLY) /proc/cpuinfo");
+    CHECK_ERR(write(cfd, "1\n", 2), EIO, "write /proc/cpuinfo must remain EIO");
+    close(cfd);
+
+    /* c) Eventfd fdinfo includes eventfd-count and eventfd-id (unique and reused on close) */
+    int e1 = eventfd(0x123, 0);
+    int e2 = eventfd(0, EFD_SEMAPHORE);
+    CHECK(e1 >= 0 && e2 >= 0, "eventfd");
+    uint64_t cnt1 = 0, cnt2 = 99;
+    int id1 = parse_eventfd_id(e1, &cnt1);
+    int id2 = parse_eventfd_id(e2, &cnt2);
+    CHECK(cnt1 == 0x123 && cnt2 == 0, "eventfd-count mismatch: %llx %llx",
+          (unsigned long long)cnt1, (unsigned long long)cnt2);
+    CHECK(id1 >= 0 && id2 >= 0 && id1 != id2, "eventfd-id must be distinct non-negative: %d %d",
+          id1, id2);
+    close(e1);
+    int e3 = eventfd(0, 0);
+    CHECK(e3 >= 0, "eventfd3");
+    int id3 = parse_eventfd_id(e3, NULL);
+    CHECK(id3 == id1, "closed eventfd-id must be reused: expected %d, got %d", id1, id3);
+    close(e2);
+    close(e3);
+
+    /* d) /proc/self/status FDSize reports allocated fd-table capacity */
+    pid_t fp = fork();
+    CHECK(fp >= 0, "fork FDSize");
+    if (fp == 0) {
+        CHECK(parse_status_fdsize() == 64, "initial FDSize must be 64, got %d",
+              parse_status_fdsize());
+        CHECK(dup2(1, 70) == 70, "dup2(1, 70)");
+        CHECK(parse_status_fdsize() == 128, "FDSize after dup2(70) must be 128, got %d",
+              parse_status_fdsize());
+        close(70);
+        CHECK(parse_status_fdsize() == 128, "FDSize must retain 128 after close(70), got %d",
+              parse_status_fdsize());
+        pid_t gc = fork();
+        CHECK(gc >= 0, "fork FDSize grandchild");
+        if (gc == 0) {
+            CHECK(parse_status_fdsize() == 64, "child FDSize after fork must shrink to 64, got %d",
+                  parse_status_fdsize());
+            _exit(0);
+        }
+        wait_ok(gc, "FDSize grandchild");
+        _exit(0);
+    }
+    wait_ok(fp, "FDSize child");
+
+    /* e) Rootfs backing device /sys/dev/block/8:1 (sda1) and 8:0 (sda) */
+    CHECK(stat("/", &st) == 0, "stat /");
+    unsigned maj = (unsigned)((st.st_dev >> 8) & 0xfff);
+    unsigned min = (unsigned)((st.st_dev & 0xff) | ((st.st_dev >> 12) & 0xfff00));
+    CHECK(maj == 8 && min == 1, "expected rootfs dev 8:1, got %u:%u", maj, min);
+    static const struct {
+        const char *path;
+        const char *want;
+    } sys_links[] = {
+        {"/sys/dev/block/8:1", "../../block/sda/sda1"},
+        {"/sys/dev/block/8:0", "../../block/sda"},
+    };
+    char link[128];
+    for (size_t i = 0; i < sizeof(sys_links) / sizeof(sys_links[0]); i++) {
+        ssize_t ln = readlink(sys_links[i].path, link, sizeof(link) - 1);
+        CHECK(ln > 0, "readlink %s", sys_links[i].path);
+        link[ln] = '\0';
+        CHECK(strcmp(link, sys_links[i].want) == 0, "unexpected %s link: %s", sys_links[i].path,
+              link);
+    }
+
+    static const struct {
+        const char *path;
+        const char *want;
+    } sys_files[] = {
+        {"/sys/dev/block/8:1/uevent",
+         "MAJOR=8\nMINOR=1\nDEVNAME=sda1\nDEVTYPE=partition\nPARTN=1\n"},
+        {"/sys/dev/block/8:0/uevent", "MAJOR=8\nMINOR=0\nDEVNAME=sda\nDEVTYPE=disk\n"},
+        {"/sys/dev/block/8:1/dev", "8:1\n"},
+        {"/sys/dev/block/8:1/partition", "1\n"},
+        {"/sys/dev/block/8:1/../queue/logical_block_size", "512\n"},
+    };
+    for (size_t i = 0; i < sizeof(sys_files) / sizeof(sys_files[0]); i++) {
+        read_str(sys_files[i].path, buf, sizeof(buf));
+        CHECK(strcmp(buf, sys_files[i].want) == 0, "unexpected %s: %s", sys_files[i].path, buf);
+    }
+}
+
 int main(int argc, char **argv, char **envp)
 {
     test_proc_self_auxv(envp);
@@ -1682,6 +1917,7 @@ int main(int argc, char **argv, char **envp)
     test_madv_dontneed_cow_private_file();
     test_process_mrelease();
     test_secure_exec_arg_limit(argv[0]);
+    test_procfs_sysfs_abi_fixes();
 
     printf("all ok\n");
     return 0;

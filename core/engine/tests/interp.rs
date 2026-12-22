@@ -530,6 +530,7 @@ fn unallocated_id_registers_are_undefined() {
     let mut g = Guest::new();
     let mrs_id = |crm: u32, op2: u32| 0xd538_0000u32 | (crm << 8) | (op2 << 5);
     // CRm=0: only MIDR_EL1 (op2=0), MPIDR_EL1 (op2=5), and REVIDR_EL1 (op2=6) are emulated.
+    assert_eq!(appine_engine::guest_midr(), 0x000f_0000);
     g.step(mrs_id(0, 0));
     assert_eq!(g.x(0), appine_engine::guest_midr());
     g.step(mrs_id(0, 5));
@@ -551,7 +552,7 @@ fn unallocated_id_registers_are_undefined() {
         assert_eq!(g.x(0), 0x1234);
     }
 
-    // CRm=1: all op2 values are unallocated for EL0 on Linux 6.1 arm64 and must fault with SIGILL.
+    // CRm=1: all op2 values are unallocated for EL0 on Linux 6.12 arm64 and must fault with SIGILL.
     for op2 in 0..8 {
         let insn = mrs_id(1, op2);
         let pc = g.pc();
@@ -565,7 +566,7 @@ fn unallocated_id_registers_are_undefined() {
         assert_eq!(g.x(0), 0x5678);
     }
 
-    // CRm=2..=7: emulated by Linux 6.1 (feature values or RAZ).
+    // CRm=2..=7: emulated by Linux 6.12 (feature values or RAZ).
     for crm in 2..=7 {
         for op2 in 0..8 {
             let insn = mrs_id(crm, op2);
@@ -924,6 +925,25 @@ fn dit_follows_the_feature_set() {
     assert_eq!(host(), 0);
 }
 
+/// ECV: `CNTVCTSS_EL0` is read-only and defined iff `hwcap2::ECV` is advertised; writes are
+/// always undefined.
+#[test]
+fn ecv_follows_the_feature_set() {
+    let mut g = Guest::new();
+    let mrs = 0xd53be0c0; // mrs x0, cntvctss_el0 (s3_3_c14_c0_6)
+    let msr = 0xd51be0c0; // msr cntvctss_el0, x0
+    assert_eq!(g.cpu.exec_insn(msr), Some(Exit::Undefined { insn: msr }));
+    if appine_engine::guest_hwcap2() & hwcap2::ECV == 0 {
+        assert_eq!(g.cpu.exec_insn(mrs), Some(Exit::Undefined { insn: mrs }));
+        return;
+    }
+    let cntvct = 0xd53be041; // mrs x1, cntvct_el0
+    g.step(cntvct);
+    let before = g.x(1);
+    g.step(mrs);
+    assert!(g.x(0) >= before);
+}
+
 /// FRINTTS: rounds to an integral value; values outside the 32- or 64-bit integer range and NaN
 /// give the most negative integer and set FPSR.IOC. The host does the computation; this checks
 /// the whitelist and where the registers go.
@@ -1219,6 +1239,134 @@ fn run_stops_at_a_breakpoint_on_the_current_page() {
         }
     );
     assert_eq!(g.pc(), CODE + 4);
+}
+
+#[test]
+fn register_branches_and_entry_apply_tbi0() {
+    const TAG: u64 = 0x5a << 56;
+    const KERNEL_BIT: u64 = 1 << 55;
+    let put_code = |g: &mut Guest, addr: u64, insns: &[u32]| {
+        for (i, insn) in insns.iter().enumerate() {
+            g.bytes(addr + 4 * i as u64)[..4].copy_from_slice(&insn.to_le_bytes());
+        }
+    };
+
+    // Single-instruction BR, BLR (including BLR X30) and RET clear bits 63:56 when bit 55 == 0
+    // and leave the source register untouched (except BLR writing untagged pc + 4 to X30).
+    let mut g = Guest::new();
+    let target = CODE + 0x40;
+    g.set_x(1, TAG | target);
+    assert_eq!(g.cpu.exec_insn(0xd61f_0020), None); // br x1
+    assert_eq!((g.pc(), g.x(1)), (target, TAG | target));
+
+    g.cpu.state_mut().pc = CODE;
+    g.set_x(1, TAG | target);
+    assert_eq!(g.cpu.exec_insn(0xd63f_0020), None); // blr x1
+    assert_eq!((g.pc(), g.x(30), g.x(1)), (target, CODE + 4, TAG | target));
+
+    g.cpu.state_mut().pc = CODE + 8;
+    g.set_x(30, TAG | target);
+    assert_eq!(g.cpu.exec_insn(0xd63f_03c0), None); // blr x30
+    assert_eq!((g.pc(), g.x(30)), (target, CODE + 12));
+
+    g.cpu.state_mut().pc = CODE;
+    g.set_x(30, TAG | target);
+    assert_eq!(g.cpu.exec_insn(0xd65f_03c0), None); // ret
+    assert_eq!((g.pc(), g.x(30)), (target, TAG | target));
+
+    g.cpu.state_mut().pc = CODE;
+    g.set_x(9, TAG | target);
+    assert_eq!(g.cpu.exec_insn(0xd65f_0120), None); // ret x9
+    assert_eq!((g.pc(), g.x(9)), (target, TAG | target));
+
+    // Running through tagged BR/BLR/RET observes untagged PC in ADR, ADRP and LDR literal.
+    put_code(
+        &mut g,
+        CODE,
+        &[
+            0xd61f_0020, // br x1
+        ],
+    );
+    put_code(
+        &mut g,
+        target,
+        &[
+            0x1000_0000, // adr x0, .
+            0x9000_0001, // adrp x1, .
+            0x5800_0042, // ldr x2, .+8
+            0xd400_0001, // svc #0
+        ],
+    );
+    g.put_u64(target + 16, 0x1122_3344_5566_7788);
+    g.cpu.state_mut().pc = CODE;
+    g.set_x(1, TAG | target);
+    assert_eq!(g.cpu.run(), Exit::Svc { imm: 0 });
+    assert_eq!(g.x(0), target);
+    assert_eq!(g.x(1), target & !0xfff);
+    assert_eq!(g.x(2), 0x1122_3344_5566_7788);
+    assert_eq!(g.pc(), target + 16);
+
+    // Tagged entry PCs (modeling ERET from sigreturn/sigaction/ptrace) untag on run() and step()
+    // before hardware breakpoint checks and fetch.
+    g.cpu.state_mut().pc = TAG | target;
+    assert_eq!(g.cpu.step(), None); // adr x0, .
+    assert_eq!((g.x(0), g.pc()), (target, target + 4));
+
+    g.cpu.state_mut().set_hw_debug(&[target], &[]);
+    g.cpu.state_mut().pc = TAG | target;
+    assert_eq!(
+        g.cpu.run(),
+        Exit::Fault {
+            addr: target,
+            access: Access::Exec,
+            kind: FaultKind::HwBreakpoint,
+        }
+    );
+    assert_eq!(g.pc(), target);
+    g.cpu.state_mut().set_hw_debug(&[], &[]);
+
+    // Faulting TTBR0 targets (bit 55 == 0) clear bits 63:56 before alignment or page faults;
+    // addresses with bit 55 == 1 are outside TTBR0/TBI0 and fault with raw pc preserved.
+    let faults = [
+        (TAG | (target + 2), target + 2, FaultKind::Alignment),
+        (TAG | 0x1234_0000, 0x1234_0000, FaultKind::Page),
+        (TAG | RODATA, RODATA, FaultKind::Page),
+        (
+            TAG | (1u64 << 48) | target,
+            (1u64 << 48) | target,
+            FaultKind::Page,
+        ),
+        (
+            TAG | KERNEL_BIT | target,
+            TAG | KERNEL_BIT | target,
+            FaultKind::Page,
+        ),
+        (
+            (0xffu64 << 56) | KERNEL_BIT | target,
+            (0xffu64 << 56) | KERNEL_BIT | target,
+            FaultKind::Page,
+        ),
+        (
+            TAG | KERNEL_BIT | (target + 2),
+            TAG | KERNEL_BIT | (target + 2),
+            FaultKind::Alignment,
+        ),
+    ];
+    for (raw, expected, kind) in faults {
+        let want = Exit::Fault {
+            addr: expected,
+            access: Access::Exec,
+            kind,
+        };
+        g.cpu.state_mut().pc = CODE;
+        g.set_x(1, raw);
+        assert_eq!(g.cpu.run(), want, "BR raw={raw:#x}");
+        assert_eq!(g.pc(), expected, "BR raw={raw:#x}");
+
+        g.cpu.state_mut().pc = raw;
+        assert_eq!(g.cpu.step(), Some(want), "step raw={raw:#x}");
+        assert_eq!(g.pc(), expected, "step raw={raw:#x}");
+    }
 }
 
 /// SIMD&FP and native stubs are available only on aarch64 Linux hosts (HWCAP reflects this

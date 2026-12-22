@@ -5,20 +5,24 @@
 //! wake of that channel, see [`UnixSocket::wake_objects`]); they can be interrupted by signals and
 //! time out according to `SO_RCVTIMEO`/`SO_SNDTIMEO`.
 
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::fs::{AT_FDCWD, create_parent_at, lookup_at};
 use super::net::{Message, SocketRef, epipe, timeval};
 use crate::cell::RefCell;
 use crate::cred::cap;
+use crate::display::{DisplayConnection, HostFd};
 use crate::errno::Errno;
-use crate::fd::FileRef;
+use crate::fd::{FileKind, FileRef, OpenFile, oflags};
 use crate::kernel::{Cx, Kernel, request_wake_object, wake};
-use crate::net::{AF_UNIX, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Socket};
+use crate::net::{AF_UNIX, SO_PASSPIDFD, SO_PEERPIDFD, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Socket};
+use crate::pipe::Pipe;
 use crate::unix::{
-    ChannelRef, DGRAM_MAX_LEN, Link, Name, Packet, Received, SOCK_SEQPACKET, SOCKADDR_UN_LEN,
-    SenderState, SendingRights, Ucred, UnixSocket, packet_truesize, unnamed,
+    ChannelRef, Link, Name, Packet, Pass, Received, SOCK_SEQPACKET, SOCKADDR_UN_LEN, SenderState,
+    SendingRights, Ucred, UnixSocket, dgram_max_len, stream_chunk_limit, unnamed,
 };
 use crate::vfs::Node;
 use crate::vfs::store::mode;
@@ -26,17 +30,20 @@ use crate::vfs::store::mode;
 const SOL_SOCKET: i32 = 1;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
+const SO_SNDBUF: i32 = 7;
 const SO_PASSCRED: i32 = 16;
 const SO_PEERCRED: i32 = 17;
 const SO_SNDLOWAT: i32 = 19;
 const SO_RCVTIMEO: i32 = 20;
 const SO_SNDTIMEO: i32 = 21;
 const SO_ACCEPTCONN: i32 = 30;
+const SO_SNDBUFFORCE: i32 = 32;
 const SO_PROTOCOL: i32 = 38;
 const SO_DOMAIN: i32 = 39;
 
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
+const SCM_PIDFD: i32 = 4;
 /// The most open files one message passes (Linux's `SCM_MAX_FD`).
 const SCM_MAX_FD: usize = 253;
 
@@ -50,6 +57,12 @@ const MSG_WAITALL: u32 = 0x100;
 const CMSG_HDR: usize = 16;
 /// The upper limit of the listen backlog (`SOMAXCONN`).
 const SOMAXCONN: usize = 4096;
+
+const POLLIN: i16 = 0x001;
+const POLLOUT: i16 = 0x004;
+const POLLERR: i16 = 0x008;
+const POLLHUP: i16 = 0x010;
+const POLLRDHUP: i16 = 0x2000;
 
 // ---- Creating sockets ----
 
@@ -177,9 +190,9 @@ fn bind_addr(cx: &mut Cx<'_>, sock: &SocketRef, addr: Addr<'_>) -> Result<(), Er
 }
 
 /// Linux assigns a reply address before looking up the peer, even if that lookup fails.
-fn autobind_passcred(cx: &mut Cx<'_>, sock: &SocketRef, peer: Option<&[u8]>) -> Result<(), Errno> {
+fn autobind_if_needed(cx: &mut Cx<'_>, sock: &SocketRef, peer: Option<&[u8]>) -> Result<(), Errno> {
     let needs_name = with(sock, |u| {
-        u.addr.borrow().is_empty() && u.receive_queue().borrow().passcred
+        u.addr.borrow().is_empty() && u.receive_queue().borrow().pass.wants_stamp()
     });
     if !needs_name {
         return Ok(());
@@ -240,13 +253,13 @@ pub(super) fn accept(
             _ => Err(Errno::EINVAL),
         })?;
         if let Some(new) = new {
-            let passcred = with(sock, |u| u.receive_queue().borrow().passcred);
+            let pass = with(sock, |u| u.receive_queue().borrow().pass);
             let cred = cx.cred();
             with(&new, |u| {
                 u.embryo = false;
                 u.uid = cred.fsuid;
                 u.gid = cred.fsgid;
-                u.receive_queue().borrow_mut().passcred = passcred;
+                u.receive_queue().borrow_mut().pass = pass;
             });
             cx.k().unix.remove_embryo(&new);
             // Connects waiting for room in the backlog can go on now
@@ -270,7 +283,7 @@ pub(super) fn connect(
         relink_dgram(cx, sock, Link::None);
         return Ok(());
     }
-    autobind_passcred(cx, sock, Some(addr))?;
+    autobind_if_needed(cx, sock, Some(addr))?;
     if ty == SOCK_DGRAM {
         return connect_dgram(cx, sock, addr);
     }
@@ -279,12 +292,35 @@ pub(super) fn connect(
     loop {
         with(sock, |u| match u.link {
             Link::None => Ok(()),
-            Link::Listening { .. } => Err(Errno::EINVAL),
+            Link::Listening { .. } | Link::HostListening { .. } => Err(Errno::EINVAL),
             _ => Err(Errno::EISCONN),
         })?;
         let target = find(cx, sock, addr)?;
         if Rc::ptr_eq(&target, sock) {
             return Err(Errno::ECONNREFUSED);
+        }
+        let host_accept = {
+            let t = target.borrow();
+            match &*t {
+                Socket::Unix(server) if server.ty != ty => return Err(Errno::EPROTOTYPE),
+                Socket::Unix(server) => match &server.link {
+                    Link::HostListening {
+                        backend,
+                        cred: server_cred,
+                    } => Some((backend.clone(), server.addr.clone(), server_cred.clone())),
+                    _ => None,
+                },
+                _ => return Err(Errno::ECONNREFUSED),
+            }
+        };
+        if let Some((backend, server_addr, server_cred)) = host_accept {
+            let conn = backend.accept(cred.uid, cred.gid, cred.pid.tgid)?;
+            let own = with(sock, |u| {
+                u.connect_host_stream(&server_addr, server_cred, conn);
+                wake::of(&u.rx)
+            });
+            request_wake_object(own);
+            return Ok(());
         }
         let queue = {
             let mut t = target.borrow_mut();
@@ -306,7 +342,7 @@ pub(super) fn connect(
             if pending.len() <= *backlog {
                 let (end, own) = with(sock, |u| {
                     (
-                        u.connect_stream(&server.addr, *server_cred, cred),
+                        u.connect_stream(&server.addr, server_cred.clone(), cred.clone()),
                         wake::of(&u.rx),
                     )
                 });
@@ -373,24 +409,31 @@ pub(super) fn send(
         return send_dgram(cx, sock, nonblock, deadline, data, addr, files, declared);
     }
     if ty == SOCK_SEQPACKET && with(sock, |u| matches!(u.link, Link::Stream { .. })) {
-        autobind_passcred(cx, sock, None)?;
+        autobind_if_needed(cx, sock, None)?;
     }
-    let outq = with(sock, |u| u.outq.clone());
     // A stream socket takes no destination (unix_stream_sendmsg); seqpacket ignores it
     if ty == SOCK_STREAM && !addr.is_empty() {
-        let connected = with(sock, |u| matches!(u.link, Link::Stream { .. }));
+        let connected = with(sock, |u| {
+            matches!(u.link, Link::Stream { .. } | Link::HostStream { .. })
+        });
         return Err(if connected {
             Errno::EISCONN
         } else {
             Errno::EOPNOTSUPP
         });
     }
+    if let Some(conn) = with(sock, |u| u.host_stream().cloned()) {
+        let files = files.map(|r| r.into_files()).unwrap_or_default();
+        return send_host_stream(cx, sock, conn, nonblock, deadline, data, files, flags);
+    }
+    let outq = with(sock, |u| u.outq.clone());
     let mut done = 0;
     loop {
-        let (tx, passcred) = with(sock, |u| match &u.link {
-            Link::Stream { rx, tx, .. } => Ok((tx.clone(), rx.borrow().passcred)),
+        let (tx, stamp) = with(sock, |u| match &u.link {
+            Link::Stream { rx, tx, .. } => Ok((tx.clone(), rx.borrow().pass.wants_stamp())),
             _ => Err(Errno::ENOTCONN),
         })?;
+        let sndbuf = outq.sndbuf();
         {
             let mut c = tx.borrow_mut();
             if c.eof || c.closed {
@@ -405,12 +448,12 @@ pub(super) fn send(
                     Err(epipe(cx, flags))
                 };
             }
-            let cred = packet_cred(cx, declared, passcred || c.passcred);
             if ty == SOCK_SEQPACKET {
-                if data.len() > DGRAM_MAX_LEN {
+                if data.len() > dgram_max_len(sndbuf) {
                     return Err(Errno::EMSGSIZE);
                 }
-                if c.has_packet_room() {
+                if outq.has_room() {
+                    let cred = packet_cred(cx, declared.as_ref(), stamp || c.pass.wants_stamp());
                     c.push(packet(cx.k(), &tx, data, files, cred, &outq));
                     return Ok(data.len());
                 }
@@ -418,12 +461,13 @@ pub(super) fn send(
                 if data.is_empty() && files.is_none() {
                     return Ok(0);
                 }
-                // A stream socket may queue only part of it; open files go with the first part.
-                // Even a zero-byte send carrying SCM_RIGHTS must wait when the channel is full.
-                let n = c.space().min(data.len() - done);
-                if n > 0
-                    || (data.is_empty() && c.space() > 0 && (c.bytes > 0 || c.has_packet_room()))
-                {
+                // Linux's unix_stream_sendmsg checks sk_wmem_alloc < sk_sndbuf before allocating
+                // each chunk of up to min((sk_sndbuf >> 1) - 64, STREAM_MAX_CHUNK) bytes, charging
+                // its skb truesize to the sender. Open files go with the first chunk; zero-byte
+                // sends carrying SCM_RIGHTS still wait when the send buffer is full.
+                if outq.has_room() {
+                    let n = (data.len() - done).min(stream_chunk_limit(sndbuf));
+                    let cred = packet_cred(cx, declared.as_ref(), stamp || c.pass.wants_stamp());
                     c.push(packet(
                         cx.k(),
                         &tx,
@@ -440,7 +484,7 @@ pub(super) fn send(
                 }
             }
         }
-        if let Err(e) = block(cx, nonblock, deadline, &tx) {
+        if let Err(e) = block_on(cx, nonblock, deadline, &[wake::of(&tx), outq.wake_object()]) {
             return if done > 0 { Ok(done) } else { Err(e) };
         }
     }
@@ -512,10 +556,12 @@ fn check_creds(cx: &Cx<'_>, pid: i32, uid: u32, gid: u32) -> Result<Ucred, Errno
         return Err(Errno::EPERM);
     }
     let global = cx.pid_in(pid);
-    if pid <= 0 || !cx.kr().tasks.contains_key(&global) {
+    if pid <= 0 {
         return Err(Errno::ESRCH);
     }
-    Ok(Ucred::of(global, kuid, kgid))
+    let leader = cx.kr().tasks.get(&global).map_or(global, |task| task.tgid);
+    let group = cx.kr().groups.get(&leader).ok_or(Errno::ESRCH)?;
+    Ok(Ucred::new(global, group, kuid, kgid))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,7 +577,7 @@ fn send_dgram(
 ) -> Result<usize, Errno> {
     let destination = (!addr.is_empty()).then_some(addr);
     if destination.is_some() || with(sock, |u| matches!(u.link, Link::Dgram { .. })) {
-        autobind_passcred(cx, sock, destination)?;
+        autobind_if_needed(cx, sock, destination)?;
     }
     let (own_rx, outq, connected, shut_wr) = with(sock, |u| {
         let connected = match &u.link {
@@ -573,12 +619,12 @@ fn send_dgram(
         }
         p.rx.clone()
     };
-    if data.len() > DGRAM_MAX_LEN {
+    if data.len() > dgram_max_len(outq.sndbuf()) {
         return Err(Errno::EMSGSIZE);
     }
     loop {
         // A datagram socket may be sending to itself.
-        let passcred = with(sock, |u| u.rx.borrow().passcred);
+        let stamp = with(sock, |u| u.rx.borrow().pass.wants_stamp());
         {
             let mut c = rx.borrow_mut();
             if c.closed {
@@ -592,15 +638,15 @@ fn send_dgram(
             if c.eof {
                 return Err(Errno::EPIPE);
             }
-            // Room in the peer's queue (truesize budget) and, unless the receiver is connected
-            // back to this socket, below max_dgram_qlen (unix_dgram_sendmsg's unix_recvq_full wait)
-            if c.has_packet_room() && !c.holds_back(&own_rx) {
-                let cred = packet_cred(cx, declared, passcred || c.passcred);
+            // Room in the sender's send buffer (sk_wmem_alloc < sk_sndbuf) and, unless the
+            // receiver is connected back to this socket, below max_dgram_qlen (unix_recvq_full).
+            if outq.has_room() && !c.holds_back(&own_rx) {
+                let cred = packet_cred(cx, declared.as_ref(), stamp || c.pass.wants_stamp());
                 c.push(packet(cx.k(), &rx, data, files, cred, &outq));
                 return Ok(data.len());
             }
         }
-        block(cx, nonblock, deadline, &rx)?;
+        block_on(cx, nonblock, deadline, &[wake::of(&rx), outq.wake_object()])?;
     }
 }
 
@@ -625,9 +671,10 @@ fn disconnect_dead_dgram(
 }
 
 /// Record explicit credentials, or the sender's real IDs when either endpoint requests them.
-fn packet_cred(cx: &Cx<'_>, declared: Option<Ucred>, passcred: bool) -> Ucred {
+fn packet_cred(cx: &Cx<'_>, declared: Option<&Ucred>, stamp: bool) -> Ucred {
     declared
-        .or_else(|| passcred.then(|| cx.scm_cred()))
+        .cloned()
+        .or_else(|| stamp.then(|| cx.scm_cred()))
         .unwrap_or(Ucred::UNSTAMPED)
 }
 
@@ -647,7 +694,7 @@ fn packet(
             .unwrap_or_default(),
         cred,
         from: Vec::new(),
-        outq: Some(sender.charge(packet_truesize(data.len()))),
+        outq: Some(sender.charge(data.len())),
     }
 }
 
@@ -694,6 +741,18 @@ fn recv_inner(
     let peek = flags & MSG_PEEK != 0;
     let (ty, timeout) = with(sock, |u| (u.ty, u.rcvtimeo));
     let deadline = deadline(timeout);
+    if let Some(conn) = with(sock, |u| u.host_stream().cloned()) {
+        return recv_host_stream(
+            cx,
+            sock,
+            conn,
+            (nonblock, peek, deadline),
+            max,
+            iovecs,
+            control_len,
+            flags,
+        );
+    }
     if ty == SOCK_STREAM {
         recv_stream(
             cx,
@@ -729,10 +788,278 @@ fn empty_message() -> Message {
 
 fn rx_channel(sock: &SocketRef) -> Result<ChannelRef, Errno> {
     with(sock, |u| match &u.link {
-        Link::Listening { .. } => Err(Errno::EINVAL),
+        Link::Listening { .. } | Link::HostListening { .. } => Err(Errno::EINVAL),
         Link::None if u.ty != SOCK_DGRAM => Err(Errno::ENOTCONN),
         _ => Ok(u.receive_queue().clone()),
     })
+}
+
+type PendingHostPipe = (Rc<RefCell<Pipe>>, OwnedFd);
+
+/// Translates guest `SCM_RIGHTS` open files into host descriptors for a [`Link::HostStream`].
+///
+/// Guest `Regular` files (including `memfd_create` and tmpfs files) are duplicated via
+/// `F_DUPFD_CLOEXEC` into [`HostFd::Memfd`]. Writable guest `Pipe` ends create a non-blocking host
+/// pipe pair whose write end is passed as [`HostFd::Pipe`] and whose read end is returned in
+/// `pending_pipes` to attach to the guest pipe only after the host backend accepts the send.
+fn translate_host_fds(files: Vec<FileRef>) -> Result<(Vec<HostFd>, Vec<PendingHostPipe>), Errno> {
+    let mut host_fds = Vec::with_capacity(files.len());
+    let mut pending_pipes = Vec::new();
+    for file in files {
+        let f = file.borrow();
+        if f.flags & oflags::O_PATH != 0 {
+            return Err(Errno::EBADF);
+        }
+        match &f.kind {
+            FileKind::Regular { file, .. } => {
+                let dup = appine_hal::dup_owned(file.as_raw_fd()).map_err(Errno)?;
+                let guard = crate::display::pin_shm_file(file.as_raw_fd()).map_err(Errno)?;
+                host_fds.push(HostFd::PinnedMemfd(dup, guard));
+            }
+            FileKind::HostOwned(owned) => {
+                let raw = owned.as_raw_fd();
+                let st = appine_hal::fstat(raw).map_err(Errno)?;
+                if st.st_mode & mode::S_IFMT != mode::S_IFREG {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                let dup = appine_hal::dup_owned(raw).map_err(Errno)?;
+                host_fds.push(HostFd::Memfd(dup));
+            }
+            FileKind::Pipe(end) => {
+                if !end.write {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                let (host_read, host_write) = appine_hal::pipe_nonblock().map_err(Errno)?;
+                pending_pipes.push((end.pipe.clone(), host_read));
+                host_fds.push(HostFd::Pipe(host_write));
+            }
+            _ => return Err(Errno::EOPNOTSUPP),
+        }
+    }
+    Ok((host_fds, pending_pipes))
+}
+
+fn host_fd_to_file(fd: HostFd) -> FileRef {
+    match fd {
+        HostFd::Memfd(owned) | HostFd::PinnedMemfd(owned, _) => OpenFile::with_path(
+            FileKind::HostOwned(owned),
+            oflags::O_RDONLY | oflags::O_LARGEFILE,
+            Some(Rc::from(b"/memfd:wayland-host (deleted)".as_slice())),
+        ),
+        HostFd::Pipe(owned) => OpenFile::new(
+            FileKind::HostOwned(owned),
+            oflags::O_WRONLY | oflags::O_LARGEFILE,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_host_stream(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    conn: Arc<dyn DisplayConnection>,
+    nonblock: bool,
+    deadline: Option<Instant>,
+    data: &[u8],
+    files: Vec<FileRef>,
+    flags: u32,
+) -> Result<usize, Errno> {
+    let (mut host_fds, mut pending_pipes) = translate_host_fds(files)?;
+    let mut done = 0;
+    loop {
+        let shut_wr = with(sock, |u| match &u.link {
+            Link::HostStream { shut_wr, .. } => *shut_wr,
+            _ => true,
+        });
+        if shut_wr {
+            return if done > 0 {
+                Ok(done)
+            } else {
+                Err(epipe(cx, flags))
+            };
+        }
+        match conn.send(&data[done..], &mut host_fds) {
+            Ok(n) => {
+                if !pending_pipes.is_empty() && host_fds.is_empty() {
+                    for (pipe, host_read) in pending_pipes.drain(..) {
+                        pipe.borrow_mut().attach_external_source(host_read);
+                        request_wake_object(crate::pipe::object(&pipe));
+                    }
+                }
+                done += n;
+                if done == data.len() && host_fds.is_empty() {
+                    return Ok(done);
+                }
+                if n == 0
+                    && let Err(e) = block_host_stream(cx, sock, &conn, nonblock, deadline, POLLOUT)
+                {
+                    return if done > 0 { Ok(done) } else { Err(e) };
+                }
+            }
+            Err(Errno::EAGAIN) => {
+                if let Err(e) = block_host_stream(cx, sock, &conn, nonblock, deadline, POLLOUT) {
+                    return if done > 0 { Ok(done) } else { Err(e) };
+                }
+            }
+            Err(Errno::EPIPE) => {
+                return if done > 0 {
+                    Ok(done)
+                } else {
+                    Err(epipe(cx, flags))
+                };
+            }
+            Err(e) => {
+                return if done > 0 { Ok(done) } else { Err(e) };
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recv_host_stream(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    conn: Arc<dyn DisplayConnection>,
+    (nonblock, peek, deadline): (bool, bool, Option<Instant>),
+    max: usize,
+    mut iovecs: Option<&[(u64, usize)]>,
+    control_len: usize,
+    flags: u32,
+) -> Result<(usize, Message), Errno> {
+    if peek {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let target = if flags & MSG_WAITALL != 0 {
+        max
+    } else {
+        with(sock, |u| u.opts.rcvlowat()).min(max)
+    };
+    let max_fds = control_len
+        .saturating_sub(CMSG_HDR)
+        .div_euclid(4)
+        .min(SCM_MAX_FD);
+    let mut part: Option<Received> = None;
+    let mut iov_offset = 0;
+    let finish = |cx: &mut Cx<'_>, r: Received| {
+        let pass = with(sock, |u| u.receive_queue().borrow().pass);
+        Ok((r.len, deliver(cx, r, false, pass, control_len)))
+    };
+    loop {
+        let (shut_rd, from, peer_cred) = with(sock, |u| {
+            let (shut_rd, from) = match &u.link {
+                Link::HostStream {
+                    shut_rd, peer_addr, ..
+                } => (*shut_rd, peer_addr.borrow().clone()),
+                _ => (true, Vec::new()),
+            };
+            (shut_rd, from, u.peer_cred.clone())
+        });
+        if shut_rd {
+            return match part.take() {
+                Some(r) => finish(cx, r),
+                None => Ok((0, empty_message())),
+            };
+        }
+        let copied = part.as_ref().map_or(0, |r| r.len);
+        let room = max - copied;
+        match conn.recv(room, max_fds) {
+            Ok(msg) if msg.data.is_empty() && msg.fds.is_empty() => {
+                return match part.take() {
+                    Some(r) => finish(cx, r),
+                    None => Ok((0, empty_message())),
+                };
+            }
+            Ok(msg) => {
+                let (n, short_fault) = if let Some(vecs) = &mut iovecs {
+                    match super::net::scatter_partial(cx, vecs, &mut iov_offset, &msg.data) {
+                        Ok(n) => (n, n < msg.data.len()),
+                        Err(e) => {
+                            return match part.take() {
+                                Some(r) => finish(cx, r),
+                                None => Err(e),
+                            };
+                        }
+                    }
+                } else {
+                    (msg.data.len(), false)
+                };
+                let fds: Vec<FileRef> = msg.fds.into_iter().map(host_fd_to_file).collect();
+                let has_fds = !fds.is_empty();
+                let r = match part.take() {
+                    Some(mut p) => {
+                        if iovecs.is_none() {
+                            p.data.extend_from_slice(&msg.data);
+                        }
+                        p.len += n;
+                        p.fds.extend(fds);
+                        p
+                    }
+                    None => Received {
+                        data: if iovecs.is_none() {
+                            msg.data
+                        } else {
+                            Vec::new()
+                        },
+                        len: n,
+                        fds,
+                        cred: peer_cred.unwrap_or(Ucred::UNSTAMPED),
+                        from,
+                    },
+                };
+                if short_fault || has_fds || r.len >= target || nonblock {
+                    return finish(cx, r);
+                }
+                part = Some(r);
+            }
+            Err(Errno::EAGAIN) => {
+                if part.is_some() && (nonblock || flags & MSG_WAITALL == 0) {
+                    return finish(cx, part.take().unwrap());
+                }
+                if let Err(e) = block_host_stream(cx, sock, &conn, nonblock, deadline, POLLIN) {
+                    return match part.take() {
+                        Some(r) => finish(cx, r),
+                        None => Err(e),
+                    };
+                }
+            }
+            Err(e) => {
+                return match part.take() {
+                    Some(r) => finish(cx, r),
+                    None => Err(e),
+                };
+            }
+        }
+    }
+}
+
+fn block_host_stream(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    conn: &Arc<dyn DisplayConnection>,
+    nonblock: bool,
+    deadline: Option<Instant>,
+    want: i16,
+) -> Result<(), Errno> {
+    if nonblock || deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(Errno::EAGAIN);
+    }
+    if cx.interrupted() {
+        return Err(if deadline.is_some() {
+            Errno::EINTR
+        } else {
+            Errno::ERESTARTSYS
+        });
+    }
+    let own = with(sock, |u| wake::of(&u.rx));
+    if let Some(fd) = conn.wake_raw_fd() {
+        if conn.drain_wake() || conn.readiness() & (want | POLLERR | POLLHUP | POLLRDHUP) != 0 {
+            return Ok(());
+        }
+        let mut pfds = [(fd, POLLIN, 0)];
+        cx.wait_objects(deadline, &mut pfds, wake::FILE, &[own])
+    } else {
+        cx.wait_objects(deadline, &mut [], wake::FILE, &[own])
+    }
 }
 
 fn recv_stream(
@@ -740,77 +1067,66 @@ fn recv_stream(
     sock: &SocketRef,
     (nonblock, peek, deadline): (bool, bool, Option<Instant>),
     max: usize,
-    iovecs: Option<&[(u64, usize)]>,
+    mut iovecs: Option<&[(u64, usize)]>,
     control_len: usize,
     flags: u32,
 ) -> Result<(usize, Message), Errno> {
-    let wait_all = flags & MSG_WAITALL != 0 && !peek;
-    // Bytes and ancillary data already read under MSG_WAITALL.
+    // Linux's sock_rcvlowat(sk, flags & MSG_WAITALL, size): non-peek reads wait for at least
+    // min(SO_RCVLOWAT, max) bytes (or max under MSG_WAITALL) unless EOF, reset, rights, cred
+    // change, nonblocking/timeout or a signal ends the wait early.
+    let target = if peek {
+        0
+    } else if flags & MSG_WAITALL != 0 {
+        max
+    } else {
+        with(sock, |u| u.opts.rcvlowat()).min(max)
+    };
+    // Bytes and ancillary data already read while filling up to `target`.
     let mut part: Option<Received> = None;
     // Once this read takes credentials, their boundary survives a wait and any later option change.
     let mut checked_cred = None;
+    let mut iov_offset = 0;
     let rx = rx_channel(sock)?;
     let finish = |cx: &mut Cx<'_>, r: Received| {
-        let passcred = rx.borrow().passcred;
-        Ok((r.len, deliver(cx, r, false, passcred, control_len)))
+        let pass = rx.borrow().pass;
+        Ok((r.len, deliver(cx, r, false, pass, control_len)))
     };
     loop {
-        let passcred = checked_cred.is_some() || rx.borrow().passcred;
         let copied = part.as_ref().map_or(0, |r| r.len);
         let room = max - copied;
-        let (preview, cred_break, eof, reset) = {
-            let mut c = rx.borrow_mut();
-            let queued = !c.packets.is_empty();
-            let cred_break =
-                checked_cred.is_some_and(|cred| c.packets.front().is_some_and(|h| h.cred != cred));
-            let preview = if cred_break {
-                None
-            } else {
-                Some(c.read_stream(room, true, passcred))
-                    .filter(|r| !r.data.is_empty() || !r.fds.is_empty() || (room == 0 && queued))
-            };
-            // Keep a pending ECONNRESET intact when returning partial MSG_WAITALL data so the
-            // next read reports it instead of seeing EOF
-            let reset = preview.is_none()
-                && !cred_break
-                && if part.is_some() {
-                    c.reset
-                } else {
-                    c.take_reset()
-                };
-            (preview, cred_break, c.eof, reset)
-        };
-        if cred_break {
+        let mut c = rx.borrow_mut();
+        let check_stamp = checked_cred.is_some() || c.pass.wants_stamp();
+        let queued = !c.packets.is_empty();
+        if checked_cred
+            .as_ref()
+            .is_some_and(|cred| c.packets.front().is_some_and(|h| &h.cred != cred))
+        {
+            drop(c);
             return finish(cx, part.unwrap());
         }
-        if let Some(pre) = preview {
-            let n = if let Some(vecs) = iovecs {
-                match super::net::scatter_partial(cx, vecs, copied, &pre.data) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        return match part {
-                            Some(r) => finish(cx, r),
-                            None => Err(e),
-                        };
-                    }
+        let (mut taken, short_fault) = if let Some(vecs) = &mut iovecs {
+            // Guest writes (including stack growth) run under the BKL. A FUSE miss returns
+            // FUSE_RETRY here. The page fill runs after the channel borrow is released.
+            match c.read_stream_to(room, peek, check_stamp, |bytes| {
+                super::net::scatter_partial(cx, vecs, &mut iov_offset, bytes)
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    drop(c);
+                    return match part {
+                        Some(r) => finish(cx, r),
+                        None => Err(e),
+                    };
                 }
-            } else {
-                pre.len
-            };
-            let short_fault = n < pre.len;
-            let mut taken = if peek {
-                pre
-            } else {
-                drop(pre);
-                let take_max = if short_fault { n } else { room };
-                rx.borrow_mut().read_stream(take_max, false, passcred)
-            };
-            if iovecs.is_some() {
-                taken.data.clear();
             }
-            taken.len = copied + n;
-            if passcred {
-                checked_cred = Some(taken.cred);
+        } else {
+            (c.read_stream(room, peek, check_stamp), false)
+        };
+        if taken.len != 0 || !taken.fds.is_empty() || (room == 0 && queued) {
+            drop(c);
+            taken.len += copied;
+            if check_stamp {
+                checked_cred = Some(taken.cred.clone());
             }
             let mut r = match part.take() {
                 Some(mut p) => {
@@ -821,13 +1137,21 @@ fn recv_stream(
                 }
                 None => taken,
             };
-            r.cred = checked_cred.unwrap_or(Ucred::UNSTAMPED);
-            if short_fault || !wait_all || r.len >= max || !r.fds.is_empty() {
+            r.cred = checked_cred.clone().unwrap_or(Ucred::UNSTAMPED);
+            if short_fault || peek || r.len >= target || !r.fds.is_empty() {
                 return finish(cx, r);
             }
             part = Some(r);
             continue;
         }
+        // A partial result leaves ECONNRESET pending for the next read.
+        let reset = if part.is_some() {
+            c.reset
+        } else {
+            c.take_reset()
+        };
+        let eof = c.eof;
+        drop(c);
         if reset {
             return match part.take() {
                 Some(r) => finish(cx, r),
@@ -859,47 +1183,37 @@ fn recv_packet(
 ) -> Result<(usize, Message), Errno> {
     loop {
         let rx = rx_channel(sock)?;
-        let (preview, eof) = {
-            let mut c = rx.borrow_mut();
-            // A connection reset by the peer (Linux's sk_err): datagram and seqpacket sockets
-            // report it before what is queued (__skb_try_recv_datagram)
-            if c.take_reset() {
-                return Err(Errno::ECONNRESET);
-            }
-            let preview = c.read_packet(max, true);
-            (preview, c.eof)
-        };
-        if let Some(pre) = preview {
-            if let Some(vecs) = iovecs
-                && let Err(e) =
-                    super::net::scatter(vecs, 0, &pre.data, |dst, bytes| cx.mm().write(dst, bytes))
-            {
-                if e == Errno::FUSE_RETRY {
-                    return Err(Errno::FUSE_RETRY);
-                }
-                drop(pre);
-                if !peek
-                    && let Some(dropped) = rx.borrow_mut().read_packet(0, false)
-                    && !dropped.fds.is_empty()
-                {
-                    crate::unix::released(cx.k(), dropped.fds);
-                }
-                return Err(e);
-            }
-            let mut r = if peek {
-                pre
-            } else {
-                drop(pre);
-                rx.borrow_mut().read_packet(max, false).unwrap()
-            };
-            let n = r.data.len();
-            let truncated = r.len > n;
-            if iovecs.is_some() {
-                r.data.clear();
-            }
-            let passcred = rx.borrow().passcred;
-            return Ok((n, deliver(cx, r, truncated, passcred, control_len)));
+        let mut c = rx.borrow_mut();
+        if c.take_reset() {
+            return Err(Errno::ECONNRESET);
         }
+        if let Some(head) = c.packets.front() {
+            let n = head.data.len().min(max);
+            let buffered = if let Some(vecs) = iovecs {
+                if let Err(e) = super::net::scatter(vecs, 0, &head.data[..n], |dst, bytes| {
+                    cx.mm().write(dst, bytes)
+                }) {
+                    if !peek && e != Errno::FUSE_RETRY {
+                        let dropped = c.read_packet(0, false).unwrap();
+                        drop(c);
+                        if !dropped.fds.is_empty() {
+                            crate::unix::released(cx.k(), dropped.fds);
+                        }
+                    }
+                    return Err(e);
+                }
+                0
+            } else {
+                max
+            };
+            let pass = c.pass;
+            let r = c.read_packet(buffered, peek).unwrap();
+            let truncated = n < r.len;
+            drop(c);
+            return Ok((n, deliver(cx, r, truncated, pass, control_len)));
+        }
+        let eof = c.eof;
+        drop(c);
         if eof {
             return Ok((0, empty_message()));
         }
@@ -910,26 +1224,20 @@ fn recv_packet(
 /// Hands the data read to the guest: attaches the credentials and reserves slots for passed files
 /// into the current process's fd table, as Linux's `scm_recv` fills a control buffer of
 /// `control_len` bytes: the credentials cut to what fits (`put_cmsg`), then as many files as fit
-/// after a header (`scm_detach_fds`); what does not fit is dropped and `MSG_CTRUNC` is set.
+/// after a header (`scm_detach_fds`), then a complete SCM_PIDFD. Missing space sets `MSG_CTRUNC`.
 fn deliver(
     cx: &mut Cx<'_>,
     r: Received,
     truncated: bool,
-    passcred: bool,
+    pass: Pass,
     control_len: usize,
 ) -> Message {
     let mut control = Vec::new();
     let mut room = control_len;
     let mut out_flags = if truncated { MSG_TRUNC } else { 0 };
-    if passcred {
+    if pass.cred {
         // pid and IDs as the receiver sees them (Linux's scm_recv uses pid_vnr, from_kuid_munged)
-        let me = cx.cred();
-        let cred = Ucred {
-            pid: cx.pid_out(r.cred.pid),
-            uid: me.uid_out(r.cred.uid),
-            gid: me.gid_out(r.cred.gid),
-        };
-        let data = cred.encode();
+        let data = r.cred.encode(&cx.pid_ns(), &cx.cred());
         super::net::put_cmsg(
             &mut control,
             &mut room,
@@ -939,10 +1247,8 @@ fn deliver(
             &data,
         );
     }
-    let rights = if r.fds.is_empty() {
-        None
-    } else {
-        let mut pending = crate::unix::PendingRights::new(&cx.t.fds);
+    let mut pending = crate::unix::PendingRights::new(&cx.t.fds);
+    if !r.fds.is_empty() {
         let fit = room.saturating_sub(CMSG_HDR) / 4;
         let mut fds = Vec::new();
         let mut files = r.fds.into_iter();
@@ -952,7 +1258,7 @@ fn deliver(
                 dropped.push(file);
                 break;
             };
-            pending.push(fd, file);
+            pending.push(fd, file, false);
             fds.extend_from_slice(&fd.to_le_bytes());
         }
         dropped.extend(files);
@@ -970,8 +1276,34 @@ fn deliver(
                 &fds,
             );
         }
-        pending.track(cx.k())
-    };
+    }
+    if pass.pidfd {
+        if room < CMSG_HDR + size_of::<i32>() {
+            out_flags |= MSG_CTRUNC;
+        } else if r.cred.pid.tgid != 0 {
+            // scm_pidfd_recv puts the negative errno in the cmsg when pidfd creation fails.
+            let fd = r
+                .cred
+                .pid
+                .file(cx.kr())
+                .and_then(|file| {
+                    let fd = cx.reserve_fd()?;
+                    cx.record_opener(&file);
+                    pending.push(fd, file, true);
+                    Ok(fd)
+                })
+                .unwrap_or_else(|e| -e.0);
+            super::net::put_cmsg(
+                &mut control,
+                &mut room,
+                &mut out_flags,
+                SOL_SOCKET,
+                SCM_PIDFD,
+                &fd.to_le_bytes(),
+            );
+        }
+    }
+    let rights = pending.track(cx.k());
     Message {
         data: r.data,
         len: r.len,
@@ -998,26 +1330,33 @@ pub(super) fn setsockopt(
     }
     match name {
         SO_PASSCRED => {
-            u.receive_queue().borrow_mut().passcred = value.get(..4).ok_or(Errno::EINVAL)? != [0; 4]
+            u.receive_queue().borrow_mut().pass.cred =
+                value.get(..4).ok_or(Errno::EINVAL)? != [0; 4]
+        }
+        SO_PASSPIDFD => {
+            u.receive_queue().borrow_mut().pass.pidfd =
+                value.get(..4).ok_or(Errno::EINVAL)? != [0; 4]
         }
         SO_RCVTIMEO => u.rcvtimeo = timeval(value)?,
         SO_SNDTIMEO => u.sndtimeo = timeval(value)?,
         // Read-only options (Linux's sk_setsockopt checks optlen < sizeof(int) before ENOPROTOOPT)
-        SO_SNDLOWAT | SO_ACCEPTCONN | SO_PEERCRED => {
+        SO_SNDLOWAT | SO_ACCEPTCONN | SO_PEERCRED | SO_PEERPIDFD => {
             value.get(..4).ok_or(Errno::EINVAL)?;
             return Err(Errno::ENOPROTOOPT);
         }
-        // Buffer sizes, lingering and the like are only recorded; other options are accepted
-        // without effect
+        // Generic SOL_SOCKET options; SO_SNDBUF / SO_SNDBUFFORCE also update live sender capacity
+        // and wake blocked writers / POLLOUT waiters.
         _ => {
-            if let Some(r) = u.opts.set(name, value, admin, net_admin) {
-                r?;
+            u.opts.set(name, value, admin, net_admin)?;
+            if matches!(name, SO_SNDBUF | SO_SNDBUFFORCE) {
+                u.outq.set_sndbuf(u.opts.sndbuf());
             }
         }
     }
     Ok(())
 }
 
+/// SO_PEERPIDFD uses the shared syscall copyout path to publish its descriptor.
 /// `pid_ns` and `cred` are the caller's pid namespace and credentials: `SO_PEERCRED`'s pid and IDs
 /// are translated by them (Linux's `cred_to_ucred`).
 pub(super) fn getsockopt(
@@ -1043,30 +1382,35 @@ pub(super) fn getsockopt(
             }
         }
         SO_DOMAIN => int(AF_UNIX),
-        SO_PASSCRED => int(u.receive_queue().borrow().passcred as i32),
-        SO_ACCEPTCONN => int(matches!(u.link, Link::Listening { .. }) as i32),
+        SO_PASSCRED => int(u.receive_queue().borrow().pass.cred as i32),
+        SO_PASSPIDFD => int(u.receive_queue().borrow().pass.pidfd as i32),
+        SO_ACCEPTCONN => {
+            int(matches!(u.link, Link::Listening { .. } | Link::HostListening { .. }) as i32)
+        }
         SO_RCVTIMEO => encode_timeval(u.rcvtimeo),
         SO_SNDTIMEO => encode_timeval(u.sndtimeo),
         // A listener's are its own, recorded at listen; without a peer, as Linux's cred_to_ucred
         // without credentials: pid 0, uid and gid -1
-        SO_PEERCRED => match &u.link {
-            Link::Listening { cred, .. } => Some(*cred),
-            _ => u.peer_cred,
-        }
-        .map(|c| Ucred {
-            pid: pid_ns.vnr(c.pid).unwrap_or(0),
-            uid: cred.uid_out(c.uid),
-            gid: cred.gid_out(c.gid),
-        })
-        .unwrap_or(Ucred {
-            pid: 0,
-            uid: u32::MAX,
-            gid: u32::MAX,
-        })
-        .encode()
-        .to_vec(),
+        SO_PEERCRED => peer_cred(u)
+            .map_or_else(
+                || {
+                    let mut bytes = [u8::MAX; 12];
+                    bytes[..4].fill(0);
+                    bytes
+                },
+                |c| c.encode(pid_ns, cred),
+            )
+            .to_vec(),
         _ => return u.opts.get(name).ok_or(Errno::ENOPROTOOPT),
     })
+}
+
+/// The listener records the task that last called listen.
+pub(super) fn peer_cred(u: &UnixSocket) -> Option<&Ucred> {
+    match &u.link {
+        Link::Listening { cred, .. } | Link::HostListening { cred, .. } => Some(cred),
+        _ => u.peer_cred.as_ref(),
+    }
 }
 
 fn encode_timeval(t: Option<Duration>) -> Vec<u8> {
@@ -1189,6 +1533,15 @@ fn block(
     deadline: Option<Instant>,
     on: &ChannelRef,
 ) -> Result<(), Errno> {
+    block_on(cx, nonblock, deadline, &[wake::of(on)])
+}
+
+fn block_on(
+    cx: &mut Cx<'_>,
+    nonblock: bool,
+    deadline: Option<Instant>,
+    objects: &[wake::Object],
+) -> Result<(), Errno> {
     if nonblock || deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(Errno::EAGAIN);
     }
@@ -1199,11 +1552,11 @@ fn block(
             Errno::ERESTARTSYS
         });
     }
-    cx.wait_objects(deadline, &mut [], wake::FILE, &[wake::of(on)])
+    cx.wait_objects(deadline, &mut [], wake::FILE, objects)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use super::*;
@@ -1232,11 +1585,7 @@ mod tests {
                 root: Node::ROOT,
                 cwd: Node::ROOT,
                 umask: 0o022,
-                mnt_ns: Rc::new(MntNs {
-                    id: INIT_MNT_NS,
-                    owner: crate::cred::UserNs::init(),
-                    anon: false,
-                }),
+                mnt_ns: MntNs::standalone(INIT_MNT_NS, crate::cred::UserNs::init()),
             }));
             let cpu = unsafe { appine_engine::Cpu::new(mm.borrow().mmu()) };
             let state = TaskState {
@@ -1304,7 +1653,7 @@ mod tests {
                         from: Vec::new(),
                     },
                     false,
-                    false,
+                    Pass::default(),
                     64,
                 )
             };
@@ -1363,10 +1712,9 @@ mod tests {
         };
     }
 
-    #[test]
-    fn seqpacket_epipe_omits_sigpipe_while_stream_raises_it() {
-        use crate::process::Signal;
+    const SO_RCVLOWAT: i32 = 18;
 
+    pub(in crate::syscall) fn with_test_cx(f: impl FnOnce(&mut Cx<'_>, &Rc<Task>)) {
         let mut k = Kernel::new(Tier::Interpreter);
         let (_, _, _cpu) = crate::pseudo::tests::add_task(&mut k, 10, 0, true, b"");
         let shared = Arc::new(Shared::new(k));
@@ -1374,32 +1722,459 @@ mod tests {
         let task = k.tasks[&10].clone();
         let mut state = task.state.borrow_mut();
         let mut cx = Cx::new(&shared, k, &task, &mut state);
+        f(&mut cx, &task);
+    }
 
-        // SOCK_SEQPACKET: EPIPE without SIGPIPE on peer close, peer SHUT_RD, and local SHUT_WR.
-        for mode in 0..3 {
-            let (sa, sb) = pair(&cx, SOCK_SEQPACKET, 0).unwrap();
-            let a = Rc::new(RefCell::new(sa));
-            let b = Rc::new(RefCell::new(sb));
-            match mode {
-                0 => drop(b),
-                1 => with(&b, |u| shutdown(u, 0).unwrap()),
-                _ => with(&a, |u| shutdown(u, 1).unwrap()),
+    fn pair_refs(cx: &Cx<'_>, ty: i32) -> (SocketRef, SocketRef) {
+        let (a, b) = pair(cx, ty, 0).unwrap();
+        (Rc::new(RefCell::new(a)), Rc::new(RefCell::new(b)))
+    }
+
+    fn set_int_opt(sock: &SocketRef, name: i32, val: i32) {
+        with(sock, |u| {
+            setsockopt(u, SOL_SOCKET, name, &val.to_le_bytes(), (false, false)).unwrap();
+        });
+    }
+
+    fn get_int_opt(cx: &Cx<'_>, sock: &SocketRef, name: i32) -> i32 {
+        let raw = with(sock, |u| {
+            getsockopt(u, SOL_SOCKET, name, &cx.pid_ns(), &cx.cred()).unwrap()
+        });
+        i32::from_le_bytes(raw.try_into().unwrap())
+    }
+
+    fn abs_addr(name: &[u8]) -> Vec<u8> {
+        let mut addr = unnamed();
+        addr.push(0);
+        addr.extend_from_slice(name);
+        addr
+    }
+
+    #[test]
+    fn peerpidfd_copyout_rolls_back_both_faults_and_handles_short_optlen() {
+        const PROT_READ: u32 = 1;
+        const PROT_RW: u32 = 3;
+        const TEST_BASE: u64 = 0x4000_0000;
+        const FD_LEN: i32 = size_of::<i32>() as i32;
+
+        with_test_cx(|cx, _| {
+            let (sock, _peer) = pair_refs(cx, SOCK_STREAM);
+            let socket_fd = cx
+                .install_fd(OpenFile::new(FileKind::Socket(sock), oflags::O_RDWR), false)
+                .unwrap();
+            let first_free = cx.reserve_fd().unwrap();
+            cx.fds_mut().unreserve(first_free);
+            let page = appine_engine::PAGE_SIZE;
+            cx.mm_mut()
+                .map_anonymous(TEST_BASE, page * 2, PROT_RW)
+                .unwrap();
+            super::super::put(cx, TEST_BASE, FD_LEN.to_le_bytes()).unwrap();
+            let get = |cx: &mut Cx<'_>, value| {
+                super::super::net::getsockopt(
+                    cx,
+                    socket_fd,
+                    SOL_SOCKET,
+                    SO_PEERPIDFD,
+                    value,
+                    TEST_BASE,
+                )
+            };
+            assert_eq!(get(cx, 0), Err(Errno::EFAULT));
+            cx.mm_mut().mprotect(TEST_BASE, page, PROT_READ).unwrap();
+            assert_eq!(get(cx, TEST_BASE + page), Err(Errno::EFAULT));
+            cx.mm_mut().mprotect(TEST_BASE, page, PROT_RW).unwrap();
+
+            // Linux 6.12 copies min(optlen, 4) bytes and still installs the cloexec pidfd.
+            for room in [0, 1, 2, 3, FD_LEN, FD_LEN * 2] {
+                super::super::put(cx, TEST_BASE, room.to_le_bytes()).unwrap();
+                let value_addr = if room == 0 { 0 } else { TEST_BASE + page };
+                assert_eq!(get(cx, value_addr), Ok(0));
+                let out_len = i32::from_le_bytes(super::super::get(cx, TEST_BASE).unwrap());
+                assert_eq!(out_len, room.min(FD_LEN));
+                let fd = first_free;
+                if room > 0 {
+                    let mut raw = [0u8; size_of::<i32>()];
+                    cx.mm()
+                        .read(
+                            crate::uaccess::UserSlice::new(value_addr, out_len as usize),
+                            &mut raw[..out_len as usize],
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        &raw[..out_len as usize],
+                        &fd.to_le_bytes()[..out_len as usize]
+                    );
+                }
+                assert_eq!(cx.fds().cloexec(fd), Ok(true));
+                let file = cx.fds().get(fd).unwrap();
+                assert_eq!(file.borrow().flags, oflags::O_RDWR);
+                assert!(
+                    matches!(&file.borrow().kind, FileKind::Pidfd(p) if Rc::ptr_eq(&p.group(cx.kr()).unwrap(), &cx.t.group))
+                );
+                cx.fds_mut().close(fd).unwrap();
             }
-            assert_eq!(
-                send(&mut cx, &a, true, b"x", &[], &[], 0),
-                Err(Errno::EPIPE)
-            );
-            assert_eq!(task.pending.borrow().set() & Signal::PIPE.bit(), 0);
-        }
+        });
+    }
 
-        // SOCK_STREAM: EPIPE raises SIGPIPE when MSG_NOSIGNAL is not set.
-        let (sa, sb) = pair(&cx, SOCK_STREAM, 0).unwrap();
-        let a = Rc::new(RefCell::new(sa));
-        drop(sb);
-        assert_eq!(
-            send(&mut cx, &a, true, b"x", &[], &[], 0),
-            Err(Errno::EPIPE)
-        );
-        assert_ne!(task.pending.borrow().set() & Signal::PIPE.bit(), 0);
+    #[test]
+    fn faulty_control_copyout_releases_rights_and_pidfd() {
+        use super::super::{get, net, put};
+        const PROT_RW: u32 = 3;
+        const TEST_HEADER: u64 = 0x4000_0000;
+        const MSGHDR_CONTROL_OFF: u64 = 32;
+        const MSGHDR_CONTROLLEN_OFF: u64 = 40;
+        const MSGHDR_FLAGS_OFF: u64 = 48;
+        const CONTROL_BUF_OFF: u64 = 64;
+
+        with_test_cx(|cx, _| {
+            let (sender, receiver) = pair_refs(cx, SOCK_DGRAM);
+            set_int_opt(&receiver, SO_PASSPIDFD, 1);
+            let fd = cx
+                .install_fd(
+                    OpenFile::new(FileKind::Socket(receiver), oflags::O_RDWR),
+                    false,
+                )
+                .unwrap();
+            let mut control = Vec::new();
+            let mut room = CONTROL_BUF_OFF as usize;
+            let mut flags = 0;
+            net::put_cmsg(
+                &mut control,
+                &mut room,
+                &mut flags,
+                SOL_SOCKET,
+                SCM_RIGHTS,
+                &fd.to_le_bytes(),
+            );
+            send(cx, &sender, true, &[], &[], &control, 0).unwrap();
+
+            let page = appine_engine::PAGE_SIZE;
+            cx.mm_mut()
+                .map_anonymous(TEST_HEADER, page, PROT_RW)
+                .unwrap();
+            let capacity = (control.len() * 2) as u64;
+            put(
+                cx,
+                TEST_HEADER + MSGHDR_CONTROL_OFF,
+                (TEST_HEADER + page).to_le_bytes(),
+            )
+            .unwrap();
+            put(
+                cx,
+                TEST_HEADER + MSGHDR_CONTROLLEN_OFF,
+                capacity.to_le_bytes(),
+            )
+            .unwrap();
+            let next = cx.reserve_fd().unwrap();
+            cx.fds_mut().unreserve(next);
+            assert_eq!(net::recvmsg(cx, fd, TEST_HEADER, MSG_PEEK), Ok(0));
+            assert_eq!(
+                u32::from_le_bytes(get(cx, TEST_HEADER + MSGHDR_FLAGS_OFF).unwrap()),
+                MSG_CTRUNC
+            );
+            assert_eq!(
+                u64::from_le_bytes(get(cx, TEST_HEADER + MSGHDR_CONTROLLEN_OFF).unwrap()),
+                0
+            );
+
+            // The same datagram now fits and reuses both consecutive slots.
+            let buffer = TEST_HEADER + CONTROL_BUF_OFF;
+            put(cx, TEST_HEADER + MSGHDR_CONTROL_OFF, buffer.to_le_bytes()).unwrap();
+            put(
+                cx,
+                TEST_HEADER + MSGHDR_CONTROLLEN_OFF,
+                capacity.to_le_bytes(),
+            )
+            .unwrap();
+            assert_eq!(net::recvmsg(cx, fd, TEST_HEADER, 0), Ok(0));
+            let data = buffer + CMSG_HDR as u64;
+            assert_eq!(i32::from_le_bytes(get(cx, data).unwrap()), next);
+            assert_eq!(
+                i32::from_le_bytes(get(cx, data + control.len() as u64).unwrap()),
+                next + 1
+            );
+            assert_eq!(cx.fds().cloexec(next), Ok(false));
+            assert_eq!(cx.fds().cloexec(next + 1), Ok(true));
+        });
+    }
+
+    #[test]
+    fn pidfd_delivery_reserves_until_copyout_and_rejects_reaped_identity() {
+        with_test_cx(|cx, _| {
+            let (sender, receiver) = pair_refs(cx, SOCK_DGRAM);
+            set_int_opt(&receiver, SO_PASSPIDFD, 1);
+            send(cx, &sender, true, b"x", &[], &[], 0).unwrap();
+            let first_free = cx.reserve_fd().unwrap();
+            cx.fds_mut().unreserve(first_free);
+            let peek =
+                |cx: &mut Cx<'_>, room| recv(cx, &receiver, true, 1, room, MSG_PEEK).unwrap();
+            let pidfd = |m: &Message| {
+                i32::from_le_bytes(m.control[CMSG_HDR..CMSG_HDR + 4].try_into().unwrap())
+            };
+            for room in [0, 8, 16, 18] {
+                let m = peek(cx, room);
+                assert_eq!(m.flags, MSG_CTRUNC);
+                assert!(m.control.is_empty());
+            }
+            let m = peek(cx, CMSG_HDR + 4);
+            assert_eq!(pidfd(&m), first_free);
+            assert_eq!(cx.fds().get(first_free).err(), Some(Errno::EBADF));
+            let second = peek(cx, CMSG_HDR + 4);
+            assert_ne!(pidfd(&m), pidfd(&second));
+            drop((m, second));
+            let m = peek(cx, CMSG_HDR + 4);
+            assert_eq!(pidfd(&m), first_free);
+            m.rights.unwrap().install(&mut cx.fds_mut(), false);
+            assert_eq!(cx.fds().cloexec(first_free), Ok(true));
+            let tgid = cx.tgid();
+            cx.k().groups.remove(&tgid);
+            let m = peek(cx, CMSG_HDR + 4);
+            assert_eq!((pidfd(&m), m.flags), (-Errno::EINVAL.0, 0));
+            assert!(m.rights.is_none());
+        });
+    }
+
+    #[test]
+    fn seqpacket_epipe_omits_sigpipe_while_stream_raises_it() {
+        use crate::process::Signal;
+
+        with_test_cx(|cx, task| {
+            // SOCK_SEQPACKET: EPIPE without SIGPIPE on peer close, peer SHUT_RD, and local SHUT_WR.
+            for mode in 0..3 {
+                let (a, b) = pair_refs(cx, SOCK_SEQPACKET);
+                match mode {
+                    0 => drop(b),
+                    1 => with(&b, |u| shutdown(u, 0).unwrap()),
+                    _ => with(&a, |u| shutdown(u, 1).unwrap()),
+                }
+                assert_eq!(send(cx, &a, true, b"x", &[], &[], 0), Err(Errno::EPIPE));
+                assert_eq!(task.pending.borrow().set() & Signal::PIPE.bit(), 0);
+            }
+
+            // SOCK_STREAM: EPIPE raises SIGPIPE when MSG_NOSIGNAL is not set.
+            let (a, b) = pair_refs(cx, SOCK_STREAM);
+            drop(b);
+            assert_eq!(send(cx, &a, true, b"x", &[], &[], 0), Err(Errno::EPIPE));
+            assert_ne!(task.pending.borrow().set() & Signal::PIPE.bit(), 0);
+        });
+    }
+
+    #[test]
+    fn sndbuf_enforces_stream_truesize_dgram_max_len_and_sender_isolation() {
+        const SO_RCVBUF: i32 = 8;
+
+        with_test_cx(|cx, _| {
+            // Stream: SO_SNDBUF=4096 (doubled to 8192) chunks at 4032 B and fills at 8064 B / 9728 outq.
+            let (a, b) = pair_refs(cx, SOCK_STREAM);
+            set_int_opt(&a, SO_SNDBUF, 4096);
+            assert_eq!(get_int_opt(cx, &a, SO_SNDBUF), 8192);
+            let big = vec![0x41u8; 65536];
+            assert_eq!(send(cx, &a, true, &big, &[], &[], 0), Ok(8064));
+            assert_eq!(with(&a, |u| u.outq()), 9728);
+            assert_eq!(with(&b, |u| u.unread()), Some(8064));
+            assert_eq!(send(cx, &a, true, b"x", &[], &[], 0), Err(Errno::EAGAIN));
+            // Raising SO_SNDBUF immediately restores send room and POLLOUT.
+            set_int_opt(&a, SO_SNDBUF, 65536);
+            assert_eq!(send(cx, &a, true, b"y", &[], &[], 0), Ok(1));
+
+            // Stream 1-byte writes at default SO_SNDBUF cap at 278 packets by truesize (213504 >= 212992)
+            // while FIONREAD reports exact payload bytes (278).
+            let (a2, b2) = pair_refs(cx, SOCK_STREAM);
+            // Shrinking receiver SO_RCVBUF has no effect on AF_UNIX queueing.
+            set_int_opt(&b2, SO_RCVBUF, 1);
+            let mut ones = 0;
+            while send(cx, &a2, true, b"x", &[], &[], 0) == Ok(1) {
+                ones += 1;
+            }
+            assert_eq!(ones, 278);
+            assert_eq!(with(&a2, |u| u.outq()), 278 * 768);
+            assert_eq!(with(&b2, |u| u.unread()), Some(278));
+
+            // Default stream send(524288) queues 6 * 36544 = 219264 bytes (outq = 222720).
+            let (a3, _b3) = pair_refs(cx, SOCK_STREAM);
+            let huge = vec![0x42u8; 524_288];
+            assert_eq!(send(cx, &a3, true, &huge, &[], &[], 0), Ok(219_264));
+            assert_eq!(with(&a3, |u| u.outq()), 222_720);
+
+            // Datagram & seqpacket: dynamic dgram_max_len = sk_sndbuf - 32.
+            for ty in [SOCK_DGRAM, SOCK_SEQPACKET] {
+                let (a, b) = pair_refs(cx, ty);
+                set_int_opt(&a, SO_SNDBUF, 1);
+                assert_eq!(
+                    send(cx, &a, true, &vec![0u8; 4577], &[], &[], 0),
+                    Err(Errno::EMSGSIZE)
+                );
+                assert_eq!(send(cx, &a, true, &vec![0u8; 4576], &[], &[], 0), Ok(4576));
+                let _ = recv(cx, &b, true, 8192, 0, 0).unwrap();
+            }
+
+            // Datagram multi-sender & multi-receiver per-sender accounting.
+            let srv1: SocketRef = Rc::new(RefCell::new(socket(SOCK_DGRAM, 0).unwrap()));
+            let srv2: SocketRef = Rc::new(RefCell::new(socket(SOCK_DGRAM, 0).unwrap()));
+            let a_srv1 = abs_addr(b"sndbuf-ms-1");
+            let a_srv2 = abs_addr(b"sndbuf-ms-2");
+            bind(cx, &srv1, &a_srv1).unwrap();
+            bind(cx, &srv2, &a_srv2).unwrap();
+
+            let c1: SocketRef = Rc::new(RefCell::new(socket(SOCK_DGRAM, 0).unwrap()));
+            let c2: SocketRef = Rc::new(RefCell::new(socket(SOCK_DGRAM, 0).unwrap()));
+            set_int_opt(&c1, SO_SNDBUF, 1);
+            let blk = [0u8; 1024];
+            assert_eq!(send(cx, &c1, true, &blk, &a_srv1, &[], 0), Ok(1024));
+            assert_eq!(send(cx, &c1, true, &blk, &a_srv1, &[], 0), Ok(1024));
+            assert_eq!(
+                send(cx, &c1, true, &blk, &a_srv1, &[], 0),
+                Err(Errno::EAGAIN)
+            );
+            // Same sender cannot send to a second receiver while its own outq is full.
+            assert_eq!(
+                send(cx, &c1, true, &blk, &a_srv2, &[], 0),
+                Err(Errno::EAGAIN)
+            );
+            // A second sender with default SO_SNDBUF can still send to srv1.
+            assert_eq!(send(cx, &c2, true, &blk, &a_srv1, &[], 0), Ok(1024));
+        });
+    }
+
+    #[test]
+    fn stream_scatter_keeps_iovec_progress_and_pending_reset() {
+        with_test_cx(|cx, _| {
+            let (a, b) = pair_refs(cx, SOCK_STREAM);
+            let page = appine_engine::PAGE_SIZE;
+            let base = 0x4000_0000;
+            cx.mm_mut().map_anonymous(base, 2 * page, 3).unwrap();
+            let head = [1; 64];
+            let body = [2; 8192];
+            send(cx, &a, true, &head, &[], &[], 0).unwrap();
+            send(cx, &a, true, &body, &[], &[], 0).unwrap();
+            let rx = rx_channel(&b).unwrap();
+            rx.borrow_mut().reset = true;
+            set_int_opt(&b, SO_RCVLOWAT, 8192);
+            let vecs = [(0, 0), (base, 17), (base + 17, 8241)];
+            let valid = (2 * page) as usize;
+            for flags in [MSG_PEEK, MSG_WAITALL] {
+                let (n, r) = recv_into(cx, &b, true, &vecs, 0, flags).unwrap();
+                assert_eq!((n, r.len, r.data.capacity()), (valid, valid, 0));
+                let mut data = vec![0; valid];
+                cx.mm()
+                    .read(crate::uaccess::UserSlice::new(base, valid), &mut data)
+                    .unwrap();
+                assert_eq!(&data[..64], &head);
+                assert_eq!(&data[64..], &body[..valid - 64]);
+                assert!(rx.borrow().reset);
+            }
+            let (n, _) = recv_into(cx, &b, true, &[(base, 128)], 0, MSG_WAITALL).unwrap();
+            assert_eq!(n, 8256 - valid);
+            assert_eq!(
+                recv_into(cx, &b, true, &[(base, 1)], 0, 0).err(),
+                Some(Errno::ECONNRESET)
+            );
+            assert!(!rx.borrow().reset);
+        });
+    }
+
+    #[test]
+    fn unix_payload_faults_preserve_retry_and_drop_only_consuming_records() {
+        use crate::mm::{Fill, FillPages, flags};
+        with_test_cx(|cx, _| {
+            let page = appine_engine::PAGE_SIZE;
+            let host = appine_hal::memfd(c"unix-recv-test").unwrap();
+            host.set_len(page).unwrap();
+            let fill = Rc::new(Fill {
+                shared: false,
+                source: OpenFile::new(FileKind::Host(-1), oflags::O_RDWR),
+                pages: FillPages::new(host, page),
+            });
+            let cold = cx
+                .mm_mut()
+                .mmap_fill(0, page, 3, flags::MAP_PRIVATE, (fill, 0))
+                .unwrap();
+            for ty in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
+                let (a, b) = pair_refs(cx, ty);
+                send(cx, &a, true, b"queued", &[], &[], 0).unwrap();
+                let rx = rx_channel(&b).unwrap();
+                // The received right is the last external reference to a socket in its own
+                // inbox. Merely dropping the record's file vector would leak that cycle.
+                let (tx, cyclic) = pair_refs(cx, SOCK_STREAM);
+                send(cx, &tx, true, b"x", &[], &[], 0).unwrap();
+                let inbox = rx_channel(&cyclic).unwrap();
+                let file = OpenFile::new(FileKind::Socket(cyclic), oflags::O_RDWR);
+                let weak = Rc::downgrade(&file);
+                for channel in [&inbox, &rx] {
+                    let rights = SendingRights::track(cx.k(), vec![file.clone()]).unwrap();
+                    let files = rights.into_packet(cx.k(), channel);
+                    channel.borrow_mut().packets[0].fds = files;
+                }
+                drop((file, tx, inbox));
+                let charge = with(&a, |u| u.outq());
+                for (addr, flags, error) in [
+                    (cold, MSG_PEEK, Errno::FUSE_RETRY),
+                    (cold, 0, Errno::FUSE_RETRY),
+                    (0, MSG_PEEK, Errno::EFAULT),
+                ] {
+                    assert_eq!(
+                        recv_into(cx, &b, true, &[(addr, 6)], 0, flags).err(),
+                        Some(error)
+                    );
+                    assert_eq!(with(&a, |u| u.outq()), charge);
+                    let c = rx.borrow();
+                    assert_eq!((c.bytes, c.arrivals, c.taken), (6, 1, 0));
+                    assert_eq!(c.packets[0].fds.len(), 1);
+                }
+                assert_eq!(
+                    recv_into(cx, &b, true, &[(0, 6)], 0, 0).err(),
+                    Some(Errno::EFAULT)
+                );
+                if ty == SOCK_STREAM {
+                    assert_eq!(rx.borrow().bytes, 6);
+                    assert!(weak.upgrade().is_some());
+                    assert_eq!(recv(cx, &b, true, 6, 0, 0).unwrap().data, b"queued");
+                } else {
+                    assert!(rx.borrow().packets.is_empty());
+                    assert_eq!(rx.borrow().taken, u64::from(ty == SOCK_DGRAM));
+                    send(cx, &a, true, b"", &[], &[], 0).unwrap();
+                    assert_eq!(recv_into(cx, &b, true, &[], 0, 0).unwrap().0, 0);
+                    send(cx, &a, true, b"hello", &[], &[], 0).unwrap();
+                    for flags in [MSG_PEEK, 0] {
+                        let (n, r) = recv_into(cx, &b, true, &[], 0, flags | MSG_TRUNC).unwrap();
+                        assert_eq!((n, r.len, r.flags & MSG_TRUNC), (0, 5, MSG_TRUNC));
+                    }
+                }
+                assert!(weak.upgrade().is_none());
+                assert_eq!(with(&a, |u| u.outq()), 0);
+            }
+            assert!(crate::mm::take_wanted().is_some());
+        });
+    }
+
+    #[test]
+    fn rcvlowat_stream_nonblock_peek_eof_and_dgram_ignored() {
+        with_test_cx(|cx, _| {
+            let (a, b) = pair_refs(cx, SOCK_STREAM);
+            set_int_opt(&b, SO_RCVLOWAT, 10);
+            assert_eq!(get_int_opt(cx, &b, SO_RCVLOWAT), 10);
+            send(cx, &a, true, b"12345", &[], &[], 0).unwrap();
+            // Linux AF_UNIX unix_poll reports POLLIN regardless of SO_RCVLOWAT.
+            assert_ne!(with(&b, |u| u.readiness()) & 0x001, 0);
+            // MSG_PEEK returns queued bytes immediately without waiting for SO_RCVLOWAT.
+            assert_eq!(recv(cx, &b, false, 20, 0, MSG_PEEK).unwrap().data, b"12345");
+            // Nonblocking recv returns queued bytes immediately even when below SO_RCVLOWAT.
+            assert_eq!(recv(cx, &b, true, 20, 0, 0).unwrap().data, b"12345");
+            // Blocking recv with max <= queued returns immediately (target = min(lowat, max)).
+            send(cx, &a, true, b"abcde", &[], &[], 0).unwrap();
+            assert_eq!(recv(cx, &b, false, 4, 0, 0).unwrap().data, b"abcd");
+            // EOF finishes blocking recv below SO_RCVLOWAT.
+            with(&a, |u| shutdown(u, 1).unwrap());
+            assert_eq!(recv(cx, &b, false, 20, 0, 0).unwrap().data, b"e");
+            assert_eq!(recv(cx, &b, false, 20, 0, 0).unwrap().data, b"");
+
+            // Datagram and seqpacket ignore SO_RCVLOWAT.
+            for ty in [SOCK_DGRAM, SOCK_SEQPACKET] {
+                let (a, b) = pair_refs(cx, ty);
+                set_int_opt(&b, SO_RCVLOWAT, 10);
+                send(cx, &a, true, b"hello", &[], &[], 0).unwrap();
+                assert_eq!(recv(cx, &b, false, 20, 0, 0).unwrap().data, b"hello");
+            }
+        });
     }
 }

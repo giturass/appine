@@ -1,0 +1,93 @@
+# Curated WLCS (canonical/wlcs v1.8.1, commit 2b385328366d) conformance selection for appine-wayland.
+#
+# Format (tab-separated):
+#   <group>	<expected_passes>	<gtest_filter>
+#
+# scripts/wlcs runs each row and requires exit 0, exact <expected_passes>, 0 failures, and 0 skips.
+# Total WLCS v1.8.1 runnable test cases: 1,225 (+ 3 upstream DISABLED_* cases).
+#   - Curated & passing (genuine, non-vacuous): 52 across 15 groups
+#   - Excluded (explicitly classified below): 1,173
+
+# --- Curated passing groups (52 tests) ---
+
+BadBufferTest	1	BadBufferTest.client_lies_about_buffer_size
+CopyCutPaste	1	CopyCutPaste.given_source_has_offered_when_sink_gets_focus_it_sees_offer
+ClientSurfaceEventsTest	3	ClientSurfaceEventsTest.frame_timestamp_increases:ClientSurfaceEventsTest.frame_timestamp_never_decreases:ClientSurfaceEventsTest.surface_enters_output
+WlOutputTest	2	WlOutputTest.*
+FrameSubmission	4	FrameSubmission.*
+XdgSurfaceStableTest	6	XdgSurfaceStableTest.*
+XdgToplevelStableTest	4	XdgToplevelStableTest.parent_can_be_set:XdgToplevelStableTest.null_parent_can_be_set:XdgToplevelStableTest.when_parent_is_set_to_self_error_is_raised:XdgToplevelStableTest.when_parent_is_set_to_child_descendant_error_is_raised
+XdgToplevelStableConfigurationTest	1	XdgToplevelStableConfigurationTest.window_can_fullscreen_itself
+XdgDecorationV1Test	2	XdgDecorationV1Test.happy_path:XdgDecorationV1Test.duplicate_decorations_throw_already_constructed
+WpViewporterTest	6	WpViewporterTest.when_destination_is_not_set_source_must_have_integer_size:WpViewporterTest.source_rectangle_out_of_buffer_bounds_raises_protocol_error:WpViewporterTest.assigning_a_viewport_to_a_surface_with_an_existing_viewport_is_an_error:WpViewporterTest.setting_destination_after_surface_has_been_destroyed_is_an_error:WpViewporterTest.setting_source_after_surface_has_been_destroyed_is_an_error:WpViewporterTest.can_destroy_viewport_after_surface_is_destroyed
+WpViewporterSrcParamsTest	6	WpViewporterSrcParamsTest.*
+WpViewporterDestParamsTest	4	WpViewporterDestParamsTest.*
+FractionalScaleV1Test	2	FractionalScaleV1Test.*
+XdgShellStableSubsurfaces	1	XdgShellStableSubsurfaces/SubsurfaceTest.subsurface_has_correct_parent/0
+SelfTest	9	SelfTest.*-*xfail*
+
+# --- Excluded suites & cases (1,173 runnable tests; 52 + 1,173 = 1,225) ---
+#
+# 1. Unsupported protocols / globals (514 tests in pure-unsupported suites; auto-skipped via get_descriptor):
+#    - zwlr_layer_shell_v1 (324): Anchor/LayerSurfaceLayoutTest (256), Anchors/LayerSurfaceErrorsTest (17),
+#      Layer/LayerSurfaceLayerTest (27), LayerSurfaceTest (16), LayerShellPopup/XdgPopupTest (8)
+#    - zwlr_foreign_toplevel_management_v1 (30): ForeignToplevelHandleTest (24), ForeignToplevelManagerTest (6)
+#    - zxdg_shell_v6 (48): XdgSurfaceV6Test (2), XdgToplevelV6Test (8), XdgToplevelV6ConfigurationTest (6),
+#      XdgPopupUnstableV6/XdgPopupTest (8), XdgShellV6Subsurfaces/SubsurfaceTest (16),
+#      XdgShellV6Subsurfaces/SubsurfaceMultilevelTest (8)
+#    - wl_shell (48): WlShellSubsurfaces/SubsurfaceTest (16), WlShellSubsurfaces/SubsurfaceMultilevelTest (8),
+#      TouchInputSubsurfaces/SubsurfaceTest (16), TouchInputSubsurfaces/SubsurfaceMultilevelTest (8)
+#    - pointer constraints / relative pointer / virtual pointer (30): PointerConstraints (15),
+#      RelativePointer (3), VirtualPointerV1Test (12)
+#    - primary selection (10): GtkPrimarySelection (5), PrimarySelection (5)
+#    - input-method-v1 / input-method-v2 / text-input-v2 (23): TextInputV2WithInputMethodV1Test (12),
+#      TextInputV3WithInputMethodV2Test (11; appine-wayland drives zwp_text_input_manager_v3 from host IME
+#      rather than exposing zwp_input_method_manager_v2)
+#    - zxdg_output_manager_v1 (1): XdgOutputV1Test (1)
+#
+# 2. Floating-window position_window_absolute assumption & single-output maximized policy (504 tests):
+#    appine-wayland is a single-output maximized compositor that intentionally omits arbitrary floating
+#    window positioning (position_window_absolute) and interactive move/resize.
+#    - RegionSurfaceInputCombinations (288), SurfaceInputCombinations (132), ToplevelInputCombinations (6):
+#      116 skip on unsupported wl_shell/zxdg_shell_v6; remaining 310 require position_window_absolute and/or
+#      hit WLCS's XdgStableSurfaceBuilder attaching a buffer before initial configure (32 negative-assertion
+#      subsurface cases pass only vacuously when position_window_absolute is a no-op and are excluded).
+#    - AllSurfaceTypes/TouchTest (24): 8 skip on wl_shell/zxdg_shell_v6; 16 require position_window_absolute
+#      and/or XdgStableSurfaceBuilder initial-configure compliance.
+#    - PointerCrossingSurfaceCorner/SurfacePointerMotionTest (4), PointerCrossingSurfaceEdge/SurfacePointerMotionTest (4):
+#      require position_window_absolute(23, 231).
+#    - ClientSurfaceEventsTest (4 of 7): surface_moves_under_pointer, surface_moves_over_surface_under_pointer,
+#      surface_resizes_under_pointer, surface_moves_while_under_pointer require position_window_absolute(400..450).
+#    - WpViewporterTest (7 of 13): set_destination_sets_output_size, committing_new_destination_without_new_buffer_still_changes_size,
+#      when_source_but_no_destination_set_window_has_src_size, when_buffer_is_scaled_destination_is_in_scaled_coordinates,
+#      when_buffer_is_scaled_source_is_in_scaled_coordinates, all_minus_one_source_unsets_source_rect,
+#      all_minus_one_destination_unsets_destination_viewport call surface_has_size() -> position_window_absolute(100, 100).
+#    - XdgShellStableSubsurfaces/SubsurfaceTest (15 of 16) & SubsurfaceMultilevelTest (8 of 8):
+#      assert pointer coordinates relative to position_window_absolute(20, 30).
+#    - XdgToplevelStableTest (7 of 12): pointer_respects_window_geom_offset and touch_respects_window_geom_offset
+#      require position_window_absolute(200, 280); 5 interactive move/resize tests require floating-window
+#      interactive move/resize and also attach a buffer before initial configure.
+#    - XdgToplevelStableConfigurationTest (5 of 6): defaults, window_can_maximize_itself,
+#      window_can_unmaximize_itself, window_can_unfullscreen_itself assume floating default (width=0, height=0,
+#      maximized=false); activated_state_follows_pointer requires two side-by-side floating windows.
+#
+# 3. Upstream WLCS XdgPopupStableManager spec violation + position_window_absolute (144 tests):
+#    - XdgPopupTest (4), XdgPopupStable/XdgPopupTest (8), */XdgPopupPositionerTest (132: 88 skip on
+#      zxdg_shell_v6/zwlr_layer_shell_v1, 44 stable cases): WLCS v1.8.1's XdgPopupStableManager attaches a
+#      buffer to its parent xdg_toplevel without an initial bufferless commit + ack_configure (violating
+#      xdg_surface.unconfigured_buffer, which appine-wayland enforces) and also calls position_window_absolute(500, 500).
+#
+# 4. Deliberately stricter compositor behavior, Mir-specific timing assumptions, & known map omissions (11 tests):
+#    - BadBufferTest.test_truncated_shm_file (1): appine-wayland validates fstat upfront in wl_shm.create_pool
+#      to avoid SIGBUS, emitting WL_SHM_ERROR_INVALID_FD on wl_shm rather than on wl_buffer at commit time.
+#    - CopyCutPaste.given_sink_has_focus_when_source_makes_offer_sink_sees_offer (1): appine-wayland enforces
+#      keyboard focus on wl_data_device.set_selection (sending cancelled to unfocused clients).
+#    - XdgToplevelStableTest.wm_capabilities_are_sent (1): expects wm_capabilities before initial wl_surface.commit.
+#    - XdgDecorationV1Test (4 of 6): set_mode_client_results_in_a_configure_event,
+#      set_mode_server_results_in_a_configure_event, unset_mode_results_in_a_configure_event expect configure
+#      before initial wl_surface.commit; destroying_toplevel_before_decoration_throws_orphaned is a known omission
+#      in .agents/maps/wayland.md (xdg_toplevel.destroy omits ERR_ORPHANED, and WLCS expects the error on
+#      zxdg_decoration_manager_v1 rather than zxdg_toplevel_decoration_v1).
+#    - SelfTest (4 of 13): xfail_failure_is_noted, expected_missing_extension_is_xfail,
+#      acquiring_unsupported_extension_is_xfail, acquiring_unsupported_extension_version_is_xfail test WLCS's
+#      own expected-skip/xfail reporting.

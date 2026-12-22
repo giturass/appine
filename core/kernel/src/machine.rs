@@ -80,6 +80,17 @@ pub enum Stdio {
     Console(u32),
 }
 
+/// Periodic host-poll events and kernel statistics sampled under one BKL hold by [`Machine::poll`].
+pub struct HostPoll {
+    pub listens: Vec<crate::ListenEvent>,
+    pub kills: Vec<crate::KillReport>,
+    pub power: Option<crate::Power>,
+    pub processes: usize,
+    pub cpu_time_ns: u64,
+    pub changed_dirs: Vec<Vec<u8>>,
+    pub stats: Option<Vec<Option<crate::vfs::store::Stat>>>,
+}
+
 /// Running kernels that use a store: when the host opens a store separately and changes something
 /// ([`crate::browse_changing`]), they are found to report inotify events ([`store_changed`]). Store
 /// directories are compared by canonical path; when a kernel stops its weak reference expires and
@@ -106,7 +117,7 @@ thread_local! {
 impl Machine {
     /// Creates a kernel instance: opens the inode store and creates the built-in init (pid 1).
     pub fn start(options: &MachineOptions) -> Result<Machine, RunError> {
-        Self::start_with_renderer(options, None)
+        Self::start_with_devices(options, None, None, None)
     }
 
     /// Starts a machine with a render node when the host supplied a probed renderer.
@@ -114,21 +125,37 @@ impl Machine {
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
     ) -> Result<Machine, RunError> {
-        crate::bug::host_call("Machine::start", || Self::start_kernel(options, gpu))
-            .unwrap_or(Err(RunError::Internal))
+        Self::start_with_devices(options, gpu, None, None)
+    }
+
+    /// Starts a machine with optional host GPU renderer, audio backend, and Wayland display
+    /// backend.
+    pub fn start_with_devices(
+        options: &MachineOptions,
+        gpu: Option<Arc<dyn crate::gpu::Renderer>>,
+        audio: Option<Arc<dyn crate::audio::AudioBackend>>,
+        display: Option<Arc<dyn crate::display::DisplayBackend>>,
+    ) -> Result<Machine, RunError> {
+        crate::bug::host_call("Machine::start", || {
+            Self::start_kernel(options, gpu, audio, display)
+        })
+        .unwrap_or(Err(RunError::Internal))
     }
 
     fn start_kernel(
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
+        audio: Option<Arc<dyn crate::audio::AudioBackend>>,
+        display: Option<Arc<dyn crate::display::DisplayBackend>>,
     ) -> Result<Machine, RunError> {
         crate::bug::install_panic_hook();
-        if options.tier == Tier::Dbt && Dbt::new().is_none() {
+        if options.tier == Tier::Dbt && !Dbt::is_supported() {
             return Err(RunError::TierUnavailable);
         }
         let vfs = match &options.rootfs {
             Some(dir) => Some(Rc::new(
-                Vfs::open_with_gpu(dir, gpu.is_some()).map_err(RunError::Rootfs)?,
+                Vfs::open_with_devices(dir, gpu.is_some(), audio.is_some(), display.is_some())
+                    .map_err(RunError::Rootfs)?,
             )),
             None => None,
         };
@@ -147,9 +174,15 @@ impl Machine {
             let mut k = shared.lock();
             if let Some(vfs) = &vfs {
                 vfs.store().guard_with_bkl(shared.id());
+                if options.tier == Tier::Dbt {
+                    k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(
+                        vfs.store().dbt_cache_dir(),
+                    )));
+                }
             }
             k.vfs = vfs;
             k.gpu = gpu;
+            k.audio = audio.map(crate::audio::AudioCard::new);
             k.oom.limit = options
                 .memory_limit
                 .unwrap_or_else(crate::oom::default_limit);
@@ -163,8 +196,27 @@ impl Machine {
             if options.exception_trace {
                 k.sysctls.insert(signal::EXCEPTION_TRACE, 1);
             }
-            let init = ThreadGroup::new(INIT, 0, Rc::new(RefCell::new(SigHandlers::default())));
-            k.groups.insert(INIT, Rc::new(RefCell::new(init)));
+            let init = Rc::new(RefCell::new(ThreadGroup::new(
+                INIT,
+                0,
+                Rc::new(RefCell::new(SigHandlers::default())),
+            )));
+            k.groups.insert(INIT, init.clone());
+            if let Some(backend) = display {
+                if let Some(ino) = k.vfs.as_ref().and_then(|v| v.display_socket_ino()) {
+                    let cred = crate::unix::Ucred::new(INIT, &init, 0, 0);
+                    let sock = Rc::new(RefCell::new(crate::net::Socket::Unix(
+                        crate::unix::UnixSocket::host_listener(
+                            backend.clone(),
+                            b"/run/appine/wayland-0",
+                            cred,
+                        ),
+                    )));
+                    k.unix.insert(crate::unix::Name::Path(ino), &sock);
+                    k.display_listener = Some(sock);
+                }
+                k.display = Some(backend);
+            }
         }
         if let Some(dir) = &options.rootfs {
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
@@ -348,6 +400,7 @@ impl Machine {
 
         let tid = k.alloc_tid().map_err(io_err)?;
         let mut group = ThreadGroup::new(tid, INIT, Rc::new(RefCell::new(SigHandlers::default())));
+        group.pid_ns = k.pid_ns_of(INIT);
         group.exe = Some(Rc::new(crate::process::ExeFile::new(
             exe.clone(),
             walked,
@@ -355,6 +408,7 @@ impl Machine {
             None,
             mm.exe,
             &file,
+            None,
             None,
         )));
         // Whether the console had a session before this one, for giving it back on failure
@@ -381,7 +435,6 @@ impl Machine {
         let mut cpu = unsafe { Cpu::new(mm.borrow().mmu()) };
         cpu.state_mut().pc = image.entry;
         cpu.state_mut().sp = image.sp;
-        let group = Rc::new(RefCell::new(group));
         let state = TaskState {
             mm,
             fds: Rc::new(RefCell::new(fds)),
@@ -391,16 +444,15 @@ impl Machine {
                 umask: 0o022,
                 mnt_ns: vfs.as_ref().map_or_else(
                     || {
-                        Rc::new(crate::vfs::MntNs {
-                            id: crate::vfs::INIT_MNT_NS,
-                            owner: crate::cred::UserNs::init(),
-                            anon: false,
-                        })
+                        crate::vfs::MntNs::standalone(
+                            crate::vfs::INIT_MNT_NS,
+                            crate::cred::UserNs::init(),
+                        )
                     },
                     |v| v.init_ns(),
                 ),
             })),
-            group: group.clone(),
+            group: Rc::new(RefCell::new(group)),
             vfs,
             altstack: Default::default(),
             clear_child_tid: 0,
@@ -420,9 +472,7 @@ impl Machine {
             }
             return Err(io_err(e));
         }
-        // Registered only once its thread has started, as clone does: a process left without
-        // threads would keep its pid and its watched slot and never finish
-        k.groups.insert(tid, group);
+        // Only a started child can exit and fill its watched slot.
         k.groups[&INIT].borrow_mut().children.push(tid);
         k.forks += 1;
         k.watched.insert(tid, None);
@@ -448,15 +498,31 @@ impl Machine {
     /// Reads the console's output, waiting when there is none. Returns 0 when the session has
     /// ended: every slave is closed and the output has all been read.
     pub fn read_console(&self, id: u32, buf: &mut [u8]) -> Result<usize, Errno> {
-        let objects = terminal::wake_objects(&self.shared.lock(), id);
-        let out = self.wait_objects(wake::FILE, objects.as_deref(), |k| {
-            on_console(k, id, "Machine::read_console", |k| {
-                terminal::take_output(k, id, buf.len())
-            })
-            .transpose()
-        })?;
-        buf[..out.len()].copy_from_slice(&out);
-        Ok(out.len())
+        self.on_console_unlocked(id, "Machine::read_console", || {
+            let out = self.shared.console_output(id).ok_or(Errno::ENOENT)?;
+            match out.read_blocking(
+                buf,
+                false,
+                false,
+                None,
+                || 0,
+                || self.shared.is_shutting_down(),
+            ) {
+                crate::tty::ConsoleDrain::Data {
+                    len, wake_guest, ..
+                } => {
+                    if wake_guest {
+                        let k = self.shared.lock();
+                        terminal::wake_guest_writer(&k, id);
+                    }
+                    Ok(len)
+                }
+                crate::tty::ConsoleDrain::Eof { .. } => Ok(0),
+                crate::tty::ConsoleDrain::Closed | crate::tty::ConsoleDrain::Timeout => {
+                    Err(Errno::ENOENT)
+                }
+            }
+        })
     }
 
     /// As [`Machine::read_console`], but reads only up to where the output's writer changes
@@ -476,19 +542,100 @@ impl Machine {
         buf: &mut [u8],
         timeout: Option<std::time::Duration>,
     ) -> Result<Option<(usize, bool)>, Errno> {
-        let objects = terminal::wake_objects(&self.shared.lock(), id);
-        let deadline = timeout.map(|d| std::time::Instant::now() + d);
-        let Some(result) = self.wait_deadline(wake::FILE, objects.as_deref(), deadline, |k| {
-            on_console(k, id, "Machine::read_console_run", |k| {
-                terminal::take_output_run(k, id, buf.len())
-            })
-            .transpose()
-        }) else {
-            return Ok(None);
-        };
-        let (out, background) = result?;
-        buf[..out.len()].copy_from_slice(&out);
-        Ok(Some((out.len(), background)))
+        Ok(self
+            .read_console_run_state(id, buf, timeout)?
+            .map(|r| (r.len, r.background)))
+    }
+
+    /// As [`Machine::read_console_run_timeout`], returning lightweight password-input and
+    /// foreground-process identity metadata. Drains output and parks on the console's own event
+    /// without taking the BKL while metadata is unchanged and no guest writer is blocked.
+    pub fn read_console_run_state(
+        &self,
+        id: u32,
+        buf: &mut [u8],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Option<crate::ConsoleRead>, Errno> {
+        self.on_console_unlocked(id, "Machine::read_console_run", || {
+            let out = self.shared.console_output(id).ok_or(Errno::ENOENT)?;
+            let deadline = timeout.map(|d| std::time::Instant::now() + d);
+            match out.read_blocking(
+                buf,
+                true,
+                true,
+                deadline,
+                || self.shared.console_meta_epoch(),
+                || self.shared.is_shutting_down(),
+            ) {
+                crate::tty::ConsoleDrain::Data {
+                    len,
+                    background,
+                    meta,
+                    wake_guest,
+                } => {
+                    let meta = match (wake_guest, meta) {
+                        (false, Some(m)) => m,
+                        (wake_guest, meta) => {
+                            let k = self.shared.lock();
+                            if wake_guest {
+                                terminal::wake_guest_writer(&k, id);
+                            }
+                            match meta {
+                                Some(m) => m,
+                                None => self.refresh_console_meta(&k, id)?,
+                            }
+                        }
+                    };
+                    Ok(Some(crate::ConsoleRead {
+                        len,
+                        background,
+                        password_input: meta.password_input,
+                        fg_pgrp: meta.fg_pgrp,
+                        fg_key: meta.fg_key,
+                    }))
+                }
+                crate::tty::ConsoleDrain::Eof { meta } => {
+                    let meta = match meta {
+                        Some(m) => m,
+                        None => self.refresh_console_meta(&self.shared.lock(), id)?,
+                    };
+                    Ok(Some(crate::ConsoleRead {
+                        len: 0,
+                        background: false,
+                        password_input: meta.password_input,
+                        fg_pgrp: meta.fg_pgrp,
+                        fg_key: None,
+                    }))
+                }
+                crate::tty::ConsoleDrain::Closed => Err(Errno::ENOENT),
+                crate::tty::ConsoleDrain::Timeout => Ok(None),
+            }
+        })
+    }
+
+    /// Lock-free counterpart to [`on_console`]: runs a host call on console `id` without holding
+    /// the BKL; on a kernel-layer panic, closes the console (sending SIGHUP) and returns EIO.
+    fn on_console_unlocked<T>(
+        &self,
+        id: u32,
+        what: &str,
+        f: impl FnOnce() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        crate::bug::host_call(what, f).unwrap_or_else(|| {
+            let _ = crate::bug::host_call("Machine::close_console", || {
+                terminal::close(&mut self.shared.lock(), id)
+            });
+            Err(Errno::EIO)
+        })
+    }
+
+    fn refresh_console_meta(
+        &self,
+        k: &Kernel,
+        id: u32,
+    ) -> Result<crate::tty::CachedConsoleMeta, Errno> {
+        let epoch = self.shared.console_meta_epoch();
+        terminal::refresh_console_meta(k, id, epoch)
     }
 
     /// Writes input to the console (through the line discipline), waiting while the input queue is
@@ -497,21 +644,26 @@ impl Machine {
         if data.is_empty() {
             return Ok(0);
         }
-        let objects = terminal::wake_objects(&self.shared.lock(), id);
-        self.wait_objects(wake::FILE, objects.as_deref(), |k| {
-            on_console(k, id, "Machine::write_console", |k| {
-                if terminal::ended(k, id)? {
-                    return Err(Errno::EIO);
-                }
-                let room = terminal::input_room(k, id)?;
-                if room > 0 {
-                    let n = room.min(data.len());
-                    return terminal::feed(k, id, &data[..n]).map(|()| Some(n));
-                }
-                Ok(None)
-            })
-            .transpose()
-        })
+        self.wait_deadline(
+            wake::FILE,
+            None,
+            |k| terminal::wake_object(k, id),
+            |k| {
+                on_console(k, id, "Machine::write_console", |k| {
+                    if terminal::ended(k, id)? {
+                        return Err(Errno::EIO);
+                    }
+                    let room = terminal::input_room(k, id)?;
+                    if room > 0 {
+                        let n = room.min(data.len());
+                        return terminal::feed(k, id, &data[..n]).map(|()| Some(n));
+                    }
+                    Ok(None)
+                })
+                .transpose()
+            },
+        )
+        .expect("waited without a deadline")
     }
 
     /// The console's window size changed: the foreground process group gets SIGWINCH.
@@ -612,6 +764,22 @@ impl Machine {
     /// at any time, so deferred write transactions are committed too.
     pub fn trim_memory(&self) {
         crate::debug::log(format_args!("trimming memory"));
+        // Snapshot and persist eligible live Tier 1 translations off-BKL before `trim_dbt_pool()`
+        // clears `templates.arena`, so backgrounded long-lived apps do not lose cold-start
+        // templates to Android's `trimWhenHidden` or LMK.
+        let live = crate::bug::host_call("Machine::trim_memory(collect)", || {
+            let k = self.shared.lock();
+            k.dbt_cache.clone().map(|cache| {
+                let spaces = crate::dbt_cache::collect_live_disk_spaces(&k);
+                (cache, spaces)
+            })
+        })
+        .flatten();
+        if let Some((cache, spaces)) = live {
+            let _ = crate::bug::host_call("Machine::trim_memory(persist)", || {
+                cache.persist_live_spaces_for_trim(&spaces);
+            });
+        }
         appine_engine::trim_dbt_pool();
         crate::bug::host_call("Machine::trim_memory", || {
             let k = self.shared.lock();
@@ -630,6 +798,7 @@ impl Machine {
     /// reading the host's, synthesised from the interface addresses when that cannot be read.
     pub fn set_routes(&self, routes: Option<Vec<crate::HostRoute>>) {
         crate::bug::host_call("Machine::set_routes", || {
+            crate::netdev::invalidate_host_interfaces();
             self.shared.lock().host_routes = routes;
         });
     }
@@ -793,6 +962,14 @@ impl Machine {
             }
         });
         self.wait_for(|k| k.tasks.is_empty().then_some(()));
+        let audio = self.shared.lock().audio.clone();
+        if let Some(audio) = audio {
+            audio.shutdown();
+        }
+        let display = self.shared.lock().display.clone();
+        if let Some(display) = display {
+            display.shutdown();
+        }
     }
 
     /// Takes the shutdown request the guest sent to the built-in init (busybox's reboot, halt,
@@ -805,7 +982,10 @@ impl Machine {
     /// after the last tab is closed the app uses it to decide whether to stay in the background or
     /// exit (the android/service map).
     pub fn processes(&self) -> usize {
-        let k = self.shared.lock();
+        Self::live_processes(&self.shared.lock())
+    }
+
+    fn live_processes(k: &Kernel) -> usize {
         k.groups
             .values()
             .filter(|g| {
@@ -819,9 +999,19 @@ impl Machine {
     /// and timer threads are excluded, so the host can detect guest activity without keeping
     /// itself awake through its own sampling. Takes the BKL.
     pub fn cpu_time_ns(&self) -> u64 {
-        let k = self.shared.lock();
+        Self::guest_cpu_time_ns(&self.shared.lock())
+    }
+
+    fn guest_cpu_time_ns(k: &Kernel) -> u64 {
         k.tasks.values().fold(k.cpu.total_ns, |sum, task| {
             sum.saturating_add(task.cpu_ns())
+        })
+    }
+
+    /// Live initial-namespace low-port mappings as (IP protocol, host port, guest port).
+    pub fn port_mappings(&self) -> Option<Vec<(i32, u16, u16)>> {
+        crate::bug::host_call("Machine::port_mappings", || {
+            self.shared.lock().portmap.borrow().active()
         })
     }
 
@@ -845,6 +1035,20 @@ impl Machine {
         .unwrap_or_default()
     }
 
+    /// Restores previously drained kill reports to the front of the queue so a failed JNI
+    /// conversion does not drop a kill batch permanently.
+    pub fn restore_kills(&self, mut kills: Vec<crate::KillReport>) {
+        if kills.is_empty() {
+            return;
+        }
+        crate::bug::host_call("Machine::restore_kills", || {
+            let k = self.shared.lock();
+            let mut q = k.kills.borrow_mut();
+            kills.append(&mut *q);
+            *q = kills;
+        });
+    }
+
     /// Samples paths in the root filesystem seen by host-spawned programs under one BKL hold.
     /// Missing paths have no metadata. Nodes requiring a guest syscall cannot be sampled here.
     pub fn rootfs_stats(
@@ -853,30 +1057,48 @@ impl Machine {
     ) -> Result<Vec<Option<crate::vfs::store::Stat>>, Errno> {
         crate::bug::host_call("Machine::rootfs_stats", || {
             let k = self.shared.lock();
-            let vfs = k.vfs.as_ref().ok_or(Errno::ENOENT)?;
-            let root = Cred::root();
-            let mut stats = Vec::with_capacity(paths.len());
-            for &path in paths {
-                let node = vfs.resolve_mountpoint(
-                    &crate::pseudo::Offline::HostStat,
-                    &root,
-                    &Node::ROOT,
-                    &Node::ROOT,
-                    path,
-                    true,
-                );
-                let stat = match node {
-                    Ok(Node::Store(_, ino)) => Some(vfs.store().stat(ino)?),
-                    Ok(Node::Overlay(_, node)) => Some(vfs.overlay_stat(node)?),
-                    Ok(_) => return Err(Errno::EOPNOTSUPP),
-                    Err(Errno::ENOENT | Errno::ENOTDIR) => None,
-                    Err(err) => return Err(err),
-                };
-                stats.push(stat);
-            }
-            Ok(stats)
+            Self::sample_rootfs_stats(&k, paths)
         })
         .unwrap_or(Err(Errno::EIO))
+    }
+
+    fn sample_rootfs_stats(
+        k: &Kernel,
+        paths: &[&[u8]],
+    ) -> Result<Vec<Option<crate::vfs::store::Stat>>, Errno> {
+        let vfs = k.vfs.as_ref().ok_or(Errno::ENOENT)?;
+        let root = Cred::root();
+        let mut stats = Vec::with_capacity(paths.len());
+        for &path in paths {
+            let node = vfs.resolve_mountpoint(
+                &crate::pseudo::Offline::HostStat,
+                &root,
+                &Node::ROOT,
+                &Node::ROOT,
+                path,
+                true,
+            );
+            let stat = match node {
+                Ok(Node::Store(_, ino)) => Some(vfs.store().stat(ino)?),
+                Ok(Node::Overlay(_, node)) => Some(vfs.overlay_stat(node)?),
+                Ok(_) => return Err(Errno::EOPNOTSUPP),
+                Err(Errno::ENOENT | Errno::ENOTDIR) => None,
+                Err(err) => return Err(err),
+            };
+            stats.push(stat);
+        }
+        Ok(stats)
+    }
+
+    /// Enables or disables changed-directory tracking in the store; disabling clears buffered
+    /// entries so VFS mutations avoid recording directory changes while file access is off.
+    pub fn set_track_changed_dirs(&self, track: bool) {
+        crate::bug::host_call("Machine::set_track_changed_dirs", || {
+            let k = self.shared.lock();
+            if let Some(vfs) = &k.vfs {
+                vfs.store().set_track_changed_dirs(track);
+            }
+        });
     }
 
     /// Takes the store paths of directories whose entries the guest changed (created, deleted,
@@ -884,18 +1106,57 @@ impl Machine {
     /// starts only at the first call; deleted directories and those in tmpfs are not reported.
     pub fn take_changed_dirs(&self) -> Vec<Vec<u8>> {
         crate::bug::host_call("Machine::take_changed_dirs", || {
-            let k = self.shared.lock();
-            let Some(vfs) = &k.vfs else {
-                return Vec::new();
-            };
-            let store = vfs.store();
-            store
-                .take_changed_dirs()
-                .into_iter()
-                .filter_map(|d| crate::vfs::browse::dir_path(store, d).ok())
-                .collect()
+            Self::take_changed_dir_paths(&self.shared.lock())
         })
         .unwrap_or_default()
+    }
+
+    fn take_changed_dir_paths(k: &Kernel) -> Vec<Vec<u8>> {
+        let Some(vfs) = &k.vfs else {
+            return Vec::new();
+        };
+        let store = vfs.store();
+        store
+            .take_changed_dirs()
+            .into_iter()
+            .filter_map(|d| crate::vfs::browse::dir_path(store, d).ok())
+            .collect()
+    }
+
+    /// Drains periodic host-poll events and samples kernel statistics under one BKL hold.
+    /// When `track_changed_dirs` is false, changed-directory tracking in the store is disabled and
+    /// cleared; when `stat_paths` is non-empty, those rootfs paths are sampled under the same hold.
+    pub fn poll(&self, track_changed_dirs: bool, stat_paths: &[&[u8]]) -> Option<HostPoll> {
+        crate::bug::host_call("Machine::poll", || {
+            let mut k = self.shared.lock();
+            let changed_dirs = if track_changed_dirs {
+                Self::take_changed_dir_paths(&k)
+            } else {
+                if let Some(vfs) = &k.vfs {
+                    vfs.store().set_track_changed_dirs(false);
+                }
+                Vec::new()
+            };
+            let stats = (!stat_paths.is_empty())
+                .then(|| Self::sample_rootfs_stats(&k, stat_paths).ok())
+                .flatten();
+            let processes = Self::live_processes(&k);
+            let cpu_time_ns = Self::guest_cpu_time_ns(&k);
+            // Drain destructive event queues last so a contained panic in VFS/store work above
+            // does not drop listens, kills, or power requests.
+            let listens = k.portmap.borrow_mut().take_listens();
+            let kills = std::mem::take(&mut *k.kills.borrow_mut());
+            let power = k.power.take();
+            HostPoll {
+                listens,
+                kills,
+                power,
+                processes,
+                cpu_time_ns,
+                changed_dirs,
+                stats,
+            }
+        })
     }
 
     /// The latest hold of the BKL that lasted longer than the watchdog's threshold
@@ -921,18 +1182,7 @@ impl Machine {
 
     /// The same as [`Machine::wait_for`], but woken only by the channels in `interest` ([`wake`]).
     fn wait_on<T>(&self, interest: u32, cond: impl FnMut(&mut Kernel) -> Option<T>) -> T {
-        self.wait_objects(interest, None, cond)
-    }
-
-    /// The same as [`Machine::wait_on`]; when `objects` is not None, changes that affect only other
-    /// objects do not wake it ([`crate::kernel::Cx::wait_objects`]).
-    fn wait_objects<T>(
-        &self,
-        interest: u32,
-        objects: Option<&[wake::Object]>,
-        cond: impl FnMut(&mut Kernel) -> Option<T>,
-    ) -> T {
-        self.wait_deadline(interest, objects, None, cond)
+        self.wait_deadline(interest, None, |_| None, cond)
             .expect("waited without a deadline")
     }
 
@@ -943,18 +1193,21 @@ impl Machine {
         deadline: Option<std::time::Instant>,
         cond: impl FnMut(&mut Kernel) -> Option<T>,
     ) -> Option<T> {
-        self.wait_deadline(interest, None, deadline, cond)
+        self.wait_deadline(interest, deadline, |_| None, cond)
     }
 
+    /// Checks `cond` repeatedly with the BKL held until it gives a result or `deadline` passes,
+    /// lazily resolving an optional wake object under the same BKL acquisition only when blocking.
     fn wait_deadline<T>(
         &self,
         interest: u32,
-        objects: Option<&[wake::Object]>,
         deadline: Option<std::time::Instant>,
+        mut wake_object: impl FnMut(&Kernel) -> Option<wake::Object>,
         mut cond: impl FnMut(&mut Kernel) -> Option<T>,
     ) -> Option<T> {
         EVENT.with(|event| {
             let mut k = self.shared.lock();
+            let mut cached: Option<Option<wake::Object>> = None;
             loop {
                 if let Some(v) = cond(&mut k) {
                     return Some(v);
@@ -962,6 +1215,8 @@ impl Machine {
                 if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     return None;
                 }
+                let object = *cached.get_or_insert_with(|| wake_object(&k));
+                let objects = object.as_ref().map(std::slice::from_ref);
                 let (k2, _) =
                     block_for(&self.shared, k, event, deadline, &mut [], interest, objects);
                 k = k2;
@@ -973,10 +1228,16 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         self.kill_all();
+        let cache = self.shared.lock().dbt_cache.clone();
+        if let Some(cache) = cache {
+            cache.wait_background_loads();
+            cache.flush_pending();
+        }
         self.sync();
         {
             let mut k = self.shared.lock();
             k.shutting_down = true;
+            k.close_all_consoles();
             request_wake();
         }
         if let Some(t) = self.timers.take() {
@@ -1029,6 +1290,13 @@ fn timers(shared: Arc<Shared>) {
             Some(None) => {}
             None => crate::bug::report(format_args!(
                 "kernel panic while unmapping the written code views"
+            )),
+        }
+        match crate::bug::catch(|| crate::dbt_cache::check_quiescent(&mut k, &shared)) {
+            Some(Some(due)) => next = Some(next.map_or(due, |n| n.min(due))),
+            Some(None) => {}
+            None => crate::bug::report(format_args!(
+                "kernel panic while checking quiescent DBT persistence"
             )),
         }
         match crate::bug::catch(|| crate::loadavg::sample(&mut k, &shared)) {
@@ -1287,8 +1555,7 @@ pub(crate) fn truncate_host_object(
         id: (u64, u64),
     ) -> Result<(), Errno> {
         let Some((shared, rest)) = kernels.split_first() else {
-            return file
-                .set_len(0)
+            return crate::display::with_shm_shrink_lock(file, 0, || file.set_len(0))
                 .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::EIO)));
         };
         let kernel = shared.lock();

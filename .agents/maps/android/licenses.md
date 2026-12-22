@@ -3,117 +3,78 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/android/licenses.md` for the paired decision history (pre-split decisions D3, D4, D13, the license-page part of D50 and D55 stay in `.agents/decisions/android/terminal.md`; the newer offline-reader decision remains in bd580227 Decision 1 with its android/terminal tag until distilled).
 >
-> Verified: 2026-11-14 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
+> Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-11-22 (targeted verification only since the full mapping; latest change: settings entry ownership and virglrenderer notice inventory with retained tonal rows)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored tonal notice rows and reader subtitles)
 
 ## Responsibilities
 
-`android/licenses` presents the checked-in component notices as a list and an offline HTML
-reader, resolves catalog IDs and local document links, and restores reading position.
+`android/licenses` presents the checked-in component notices as a sorted list and an offline HTML reader, resolves catalog IDs and local document links, and preserves reading position across activity recreation.
 
-Root: `LicensesActivity.kt`, `LicenseActivity.kt` and `LicenseCatalog.kt` in
-`android/app/src/main/java/io/github/mthli/appine/`, and `layout/list_item.xml` and `values/ids.xml`
-(the license list and reader IDs) under `android/app/src/main/res/`.
+Root: `LicensesActivity.kt`, `LicenseActivity.kt`, and `LicenseCatalog.kt` in `android/app/src/main/java/io/github/mthli/appine/`, and `layout/list_item.xml` and `values/ids.xml` under `android/app/src/main/res/`.
 
-Outside the module: the About entry is android/settings's; the shared strings, themes, `page.xml`
-and `Ui.kt` are android/terminal's; authentication is android/privacy's; the notice assets,
-their CSS, reference license texts, dependency inventory, build and manifest remain android/build's;
-instrumentation tests belong to android/tests. This module consumes those assets without owning their upkeep.
+Outside the module: Settings' About entry (`android/settings`); shared strings, themes, `R.layout.page`, `dp`, and `themeColor` (`android/terminal`); automatic lifecycle authentication (`android/privacy`); checked-in notice HTML/JSON assets, `style.css`, dependency inventory, build, and manifest (`android/build`); instrumentation tests (`android/tests`). This module consumes those assets without owning their upkeep.
 
 ## Key types
 
-- `LicenseCatalog` — reads `assets/notices/index.json`: stable ID, name, version, chosen license,
-  HTML file, optional package count and standalone-license kind; formats localized summaries.
-- `LicensesActivity` — the Material 3 list, one `list_item.xml` per component entry (excluding
-  standalone license texts), sorted by name ignoring case, with a stable scroll-view ID.
-- `LicenseActivity` — a separate non-exported Activity, opened with a catalog ID; an offline
-  WebView reader on the Material 3 page, with relative scroll position saved across recreation.
+- `LicenseCatalog` — internal singleton parsing `assets/notices/index.json` into `Entry(id, name, version, license, file, packageCount, fullText)` (`fullText = kind == "license"`), exposing `title` (`name` or `name version`) and localized `subtitle(context)` (plural package count when `packageCount > 0`, localized `license_public_domain` for `"Public domain"`, else `license`).
+- `LicensesActivity` — non-exported `AppCompatActivity` rendering a Material 3 list of non-standalone `LicenseCatalog` entries (sorted case-insensitively by `name`), inflating `R.layout.list_item` into a `LinearLayout` inside a `NestedScrollView` (`id = R.id.license_list`, `clipToPadding = false`) on `R.layout.page`.
+- `LicenseActivity` — non-exported `AppCompatActivity` hosting a private `Reader : WebView` inside `R.layout.page`, loading the selected `assets/notices/<file>` offline with Material theme colors injected as CSS variables and saving/restoring relative scroll position (`STATE_POSITION`).
 
 ## Public entry points
 
-- `LicensesActivity`, opened from Settings; `LicenseActivity`, opened from the list or a local
-  license link with `EXTRA_ID` (unknown IDs finish without loading a URL).
-- `LicenseCatalog.read` reads the bundled index; entries expose the display title and localized
-  subtitle to the list and reader.
+- `LicensesActivity`, launched from `SettingsFragment`'s About category (also launched directly as a lightweight `FragmentActivity` host by unrelated instrumentation tests).
+- `LicenseActivity`, launched from `LicensesActivity` or from local links inside another notice document via `EXTRA_ID` (`"license_id"`). Unknown or missing IDs call `finish()` without loading a WebView.
+- `LicenseCatalog.read(context)` — reads `assets/notices/index.json`.
 
 ## Data flow / lifecycle
 
-### Catalog, navigation and reading
+### Catalog, navigation, and offline reading
 
-- Settings' About group has a separate localized Project website action (android/settings); the
-  license summary names GNU AGPL 3.0 or later, with copyright and warranty details in the Appine notice.
-  Its final Version action is labeled "Version" / "版本号"; android/settings supplies the build
-  version summary and Google Play navigation.
-- `notices/` is checked in (android/build): Appine, Fuchsia, virglrenderer, libghostty-vt and its linked
-  components, JetBrains Mono, Alpine and the bundled doas/bash/procps/bubblewrap packages with libcap2, Android
-  libraries, Rust crates, SQLite and standalone license texts. Subtitles show the chosen
-  license; Alpine shows a localized package count and "Multiple licenses", and SQLite "Public
-  domain". Standalone texts stay in the catalog and assets for links from Android libraries and
-  Alpine, but do not appear in the main list. Upstream alternatives remain in the body.
-- The shared page (`page.xml`) has a `MaterialToolbar` of at least 72 dp with TitleLarge title,
-  BodySmall subtitle and back arrow, inside an `AppBarLayout` that lifts to colorSurfaceContainer
-  while content scrolls. Its scrolling `FrameLayout` hosts the list's `NestedScrollView` or the
-  reader's WebView; each activity applies status, navigation and cutout insets edge to edge.
-  Dynamic colours follow the wallpaper from Android 12 on. The reader's toolbar names the
-  entry and shows its localized subtitle; Back and Up finish it. The list retains its place
-  across recreation.
-- List items are rounded tonal rows of at least 80 dp with TitleMedium titles, BodyMedium
-  summaries and a decorative chevron. The list has 16 dp side/top padding and 24 dp below
-  the navigation inset.
-- The reader uses AndroidX `WebViewAssetLoader` on `appassets.androidplatform.net`; only the
-  selected HTML file, shared CSS and an in-memory theme stylesheet can load. JavaScript, file,
-  content and network access are disabled. HTTP(S) links open Custom Tabs; local links to other
-  catalog documents open another reader, and same-document anchors stay in the current reader.
-  A renderer exit destroys the WebView and shows a localized message to reopen the page.
-- Shared CSS gives selectable, wrapping 16 px body text, 1.65 line height, 24 px side padding
-  and a 48 rem maximum reading width. WebView text zoom follows system font scale; pinch zoom
-  is available. Material colours are resolved before background asset requests.
-- The reader recreates for configuration changes, loads its ID again and restores its relative
-  scroll position after visual layout; the list handles orientation in place. Both recreate
-  for dark mode, density, locale and font-scale changes.
+- `assets/notices/index.json` covers Appine (`AGPL-3.0-or-later`), Fuchsia Starnix line discipline, `virglrenderer`, `libghostty-vt` and its linked libraries (`uucode`, `simdutf`, `Highway`, `Wuffs`, `translate-c`, `Zig compiler_rt`), `musl` (guest browser launcher), `JetBrains Mono`, `Alpine Linux` (reporting `packageCount` and plural package subtitle, covering busybox and bundled `doas`/`bash`/`procps-ng`/`bubblewrap` packages and dependencies), `Android libraries`, Rust crates (`crate-*`), `SQLite`, and 5 standalone license full texts (`kind: "license"`: `GPL-3.0`, `GPL-2.0`, `LGPL-2.1`, `Apache-2.0`, `MPL-2.0`). Standalone texts are filtered out of `LicensesActivity` and remain reachable via local links from component notices.
+- Both activities apply `DynamicColors.applyToActivityIfAvailable`, `enableEdgeToEdge()`, and `R.layout.page` (`MaterialToolbar` inside `AppBarLayout` over `FrameLayout` `R.id.content`), padding left/right on `R.id.root` and top on `R.id.app_bar` for system bars and display cutouts (`LicensesActivity` pads bottom on `NestedScrollView`, `LicenseActivity` pads bottom on `R.id.root`).
+- `LicenseActivity` resolves Material theme colors (`colorSurface`, `colorOnSurface`, `colorOnSurfaceVariant`, `colorPrimary`, `colorOutlineVariant`) on the UI thread into `:root` CSS (`colors.css`), builds a `WebViewAssetLoader` serving `/assets/` (`AssetsPathHandler`) and `/theme/colors.css` on `https://appassets.androidplatform.net`, and configures `Reader` with `javaScriptEnabled = false`, `allowFileAccess = false`, `allowContentAccess = false`, `blockNetworkLoads = true`, `builtInZoomControls = true`, `displayZoomControls = false`, and `textZoom = (fontScale * 100).roundToInt()`.
+- `Reader`'s `WebViewClient`:
+  - `shouldInterceptRequest` serves only `/assets/notices/<entry.file>`, `/assets/notices/style.css` (16 px / 1.65 line-height, 24 px side padding, 48 rem max width, `overflow-wrap: anywhere`), and `/theme/colors.css` from `appassets.androidplatform.net`; every other request receives an empty 404 response.
+  - `shouldOverrideUrlLoading` blocks subframe navigation (`!isForMainFrame`), allows same-document anchors (`uri.path == pagePath`), opens another `LicenseActivity` when `uri.path` matches another catalog entry, and launches `CustomTabsIntent` for `http`/`https` links (showing `R.string.link_no_app` toast on `ActivityNotFoundException`).
+  - `onPageFinished` registers a one-shot `WebView.VisualStateCallback` (`restorePending`) to apply `Reader.restorePosition(restoring)` after layout, and `onSaveInstanceState` saves the pending or current normalized scroll ratio (`scrollY / range`).
+  - `onRenderProcessGone` removes and destroys the `WebView`, clears `reader`, and displays `R.string.license_unavailable` (`24 dp` padding). `onDestroy` removes and destroys any remaining `WebView`.
+- `LicensesActivity` handles `orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation` (`NestedScrollView` preserves scroll state); `LicenseActivity` handles no `configChanges` and recreates on orientation, dark-mode, density, locale, and font-scale changes, restoring relative scroll position after reflow.
+
+### List and reader presentation
+
+Notice rows have minimum height 80 dp, 20 dp horizontal/16 dp vertical padding, 6 dp gaps,
+a trailing chevron and `settings_item_background`. Outer padding is 16 dp at top/sides and
+24 dp plus the bottom inset. The reader toolbar displays the selected entry subtitle.
+Offline routing, reader restoration and security contracts remain unchanged.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- android/settings: Settings' About action opens the list without requiring a running kernel.
-- android/build: bundled catalog and HTML assets and manifest registration; android/tests: `LicenseTest`.
-- android/privacy: automatic lifecycle protection installed on both activities.
+- `SettingsFragment` (`android/settings`: launches `LicensesActivity` from About).
+- `android/build` (`AndroidManifest.xml` registration and `assets/notices/` bundle).
+- `android/privacy` (automatic `FragmentActivity` lifecycle gate on `LicensesActivity` and `LicenseActivity`).
+- `android/tests` (`LicenseTest`, plus `PrivacyTest`, `TerminalInputTest`, and `SearchExtraKeysInstrumentedTest` using `LicensesActivity` as a lightweight host activity).
 
 ### Outbound
 
-- android/terminal: shared `Theme.Appine`, localized strings, `page.xml`,
-  `settings_item_background.xml`, `ic_chevron_right.xml`, `dp` and `themeColor`.
-- android/build: `assets/notices/index.json`, the selected HTML and shared CSS.
-- AndroidX WebKit's asset loader, WebView, Custom Tabs for external HTTP(S) links, AppCompat,
-  Material Components, insets helpers and the system-selected browser.
+- `android/terminal` (`R.layout.page`, `R.string.settings_licenses`, `R.string.license_unavailable`, `R.string.link_no_app`, `R.plurals.license_packages`, `R.string.license_public_domain`, `Theme.Appine`, `dp`, `themeColor`).
+- `android/build` (`assets/notices/index.json`, notice HTML files, `assets/notices/style.css`).
+- AndroidX WebKit (`WebViewAssetLoader`), AndroidX Browser (`CustomTabsIntent`), Android `WebView`, AppCompat, Material Components (`DynamicColors`, `AppBarLayout`, `MaterialToolbar`), and `org.json.JSONArray`.
 
 ## Invariants and gotchas
 
-- Open the reader by a catalog ID, not an arbitrary URL. Requests are restricted to the selected
-  HTML, shared CSS and generated theme CSS; local links resolve through the catalog.
-- Standalone license texts stay addressable by local links but do not appear in the main list.
-- Resolve Material colors on the UI thread before asset requests on WebView's worker threads.
-- The licenses and Settings leave `uiMode` out of `configChanges`: dark-mode changes recreate
-  them, since an AppCompat activity handling the change would retain its existing views' colors.
-  Neither handles `density`; every view is sized in dp when built. Locale and font scale also
-  recreate the pages. The shared frame remains android/terminal's.
-- Both pages use android/privacy's automatic gate. Keeping them separate activities must not
-  bypass authentication or the secure-window policy.
+- Open `LicenseActivity` exclusively by catalog `EXTRA_ID` (`"license_id"`), never by arbitrary URL; `shouldInterceptRequest` restricts loads to the single selected notice HTML, shared `style.css`, and generated `colors.css`, and local navigation resolves against `LicenseCatalog`.
+- Standalone full-text licenses (`kind: "license"`) must remain in `LicenseCatalog` so local links resolve, while `LicensesActivity` filters them out of the main component list.
+- Material colors must be resolved on the UI thread before `WebView` worker threads invoke `WebViewAssetLoader` path handlers.
+- Both `LicensesActivity` and `LicenseActivity` omit `uiMode` and `density` from `configChanges` so dark-mode and display-size changes recreate views and `WebView` colors cleanly.
+- Both activities receive `android/privacy`'s automatic `FragmentActivity` gate; keeping separate reader/list activities must not bypass `FLAG_SECURE` or lock enforcement.
 
 ## Open questions
 
-None recorded in the parent mapping for this concern.
+None.
 
 ## To verify
 
-- The offline license reader's renderer-exit fallback, pinch zoom, very large system fonts and
-  tablet layouts remain untried. Prior API 34 emulator checks covered offline rendering,
-  no horizontal overflow, scroll restoration, list navigation and light/dark Material colours.
-- The current row/toolbar redesign passed static source, XML and cached Material API checks,
-  CI debug/release assembly/lint and signed-APK verification for source
-  `bf32d596e7cfbd3b833f7b4eeccfcdaf04d79fc0`
-  ([Release](https://github.com/giturass/appine/actions/runs/44601366210),
-  [Android](https://github.com/giturass/appine/actions/runs/44601362739));
-  runtime layout, accessibility and restoration with the new styling remain unverified.
+- `LicenseActivity` renderer-exit fallback (`onRenderProcessGone`), pinch zoom, very large system font scales, and tablet layouts on physical devices.

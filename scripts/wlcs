@@ -1,0 +1,127 @@
+#!/bin/sh
+# Runs Canonical's WLCS (Wayland Conformance Test Suite) against appine-wayland.
+#
+# Usage:
+#   scripts/wlcs                         Run the curated suite in tests/wlcs/wlcs.filters
+#                                        and verify exact pass counts with zero failures/skips.
+#   scripts/wlcs --all                   Run all WLCS tests for exploration.
+#   scripts/wlcs --list                  List all WLCS test cases.
+#   scripts/wlcs <filter> [gtest opts]   Run a single test or GoogleTest filter directly.
+#   scripts/wlcs --filter <filter> [...] Same as positional <filter>.
+#
+# On non-aarch64-Linux hosts (e.g. macOS), this script builds the cached WLCS runner on the
+# host via scripts/build-wlcs and re-executes inside scripts/dev.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+case ${1:-} in
+-h|--help)
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+esac
+
+if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "aarch64" ]; then
+    "$root/scripts/build-wlcs" >/dev/null
+    exec "$root/scripts/dev" /work/scripts/wlcs "$@"
+fi
+
+wlcs_prefix=$("$root/scripts/build-wlcs")
+wlcs_bin=$wlcs_prefix/bin/wlcs
+if [ ! -x "$wlcs_bin" ]; then
+    echo "scripts/wlcs: WLCS runner not found at $wlcs_bin; run scripts/build-wlcs first" >&2
+    exit 1
+fi
+
+target_dir=${CARGO_TARGET_DIR:-$root/target/wlcs-adapter}
+cargo build --quiet --locked \
+    --manifest-path "$root/tests/wlcs/integration/Cargo.toml" \
+    --target-dir "$target_dir" \
+    --release
+so=$target_dir/release/libappine_wlcs.so
+if [ ! -f "$so" ]; then
+    echo "scripts/wlcs: adapter shared library not found at $so" >&2
+    exit 1
+fi
+
+case ${1:-} in
+--list)
+    shift
+    exec "$wlcs_bin" "$so" --gtest_list_tests "$@"
+    ;;
+--all)
+    shift
+    exec "$wlcs_bin" "$so" --gtest_filter='*' "$@"
+    ;;
+--filter)
+    shift
+    if [ $# -lt 1 ]; then
+        echo "scripts/wlcs: --filter requires a GoogleTest filter argument" >&2
+        exit 2
+    fi
+    filter=$1
+    shift
+    exec "$wlcs_bin" "$so" --gtest_filter="$filter" "$@"
+    ;;
+"")
+    ;;
+*)
+    filter=$1
+    shift
+    exec "$wlcs_bin" "$so" --gtest_filter="$filter" "$@"
+    ;;
+esac
+
+filters_file=$root/tests/wlcs/wlcs.filters
+if [ ! -f "$filters_file" ]; then
+    echo "scripts/wlcs: curated filter file not found at $filters_file" >&2
+    exit 1
+fi
+
+tmpout=$(mktemp)
+trap 'rm -f "$tmpout"' EXIT
+
+groups=0
+total_expected=0
+total_passed=0
+any_failed=0
+
+while IFS='	' read -r group expected filter; do
+    case "$group" in
+        ""|\#*) continue ;;
+    esac
+    groups=$((groups + 1))
+    total_expected=$((total_expected + expected))
+
+    rc=0
+    "$wlcs_bin" "$so" --gtest_color=no --gtest_filter="$filter" >"$tmpout" 2>&1 || rc=$?
+
+    IFS=' ' read -r ok skip fail <<EOF
+$(awk '
+        /^\[==========\].*total elapsed/ { exit }
+        /^\[       OK \]/ { ok++ }
+        /^\[     SKIP \]/ { skip++ }
+        /^\[  FAILED  \]/ { fail++ }
+        END { printf "%d %d %d\n", ok + 0, skip + 0, fail + 0 }
+    ' "$tmpout")
+EOF
+
+    if [ "$rc" -eq 0 ] && [ "$ok" -eq "$expected" ] && [ "$skip" -eq 0 ] && [ "$fail" -eq 0 ]; then
+        printf "  ok   %-36s (%d/%d)\n" "$group" "$ok" "$expected"
+        total_passed=$((total_passed + ok))
+    else
+        printf "  FAIL %-36s (exit=%d ok=%d expected=%d skip=%d fail=%d)\n" \
+            "$group" "$rc" "$ok" "$expected" "$skip" "$fail"
+        cat "$tmpout"
+        any_failed=1
+    fi
+done < "$filters_file"
+
+if [ "$groups" -eq 0 ]; then
+    echo "scripts/wlcs: no test groups defined in $filters_file" >&2
+    exit 1
+fi
+
+echo "WLCS curated suite: $total_passed/$total_expected passed across $groups groups"
+exit "$any_failed"

@@ -43,6 +43,8 @@ internal value class VtFrame(private val b: ByteBuffer) {
     val mouseTracking: Boolean get() = flags and FLAG_MOUSE != 0
     val altScreen: Boolean get() = flags and FLAG_ALT_SCREEN != 0
     val altScroll: Boolean get() = flags and FLAG_ALT_SCROLL != 0
+    /** Synchronized output hold skipped rows/images/cursor due to mismatched render dimensions. */
+    val skipRows: Boolean get() = flags and FLAG_SKIP_ROWS != 0
     val selection: Boolean get() = flags and FLAG_SELECTION != 0
     val rectangle: Boolean get() = flags and FLAG_RECTANGLE != 0
 
@@ -104,58 +106,90 @@ internal value class VtFrame(private val b: ByteBuffer) {
      * viewport (y == rows), and calls [painted] with each one's y once copied.
      */
     fun takeRows(screen: VtScreen, painted: (Int) -> Unit) {
+        val count = rowCount
+        if (count == 0) return
+        val startByte = HEADER_BYTES + imageCount * IMAGE_BYTES
+        val wordCount = (b.limit() - startByte) ushr 2
+        if (wordCount < ROW_HEADER_INTS) return
+        val words = screen.rowBuffer(wordCount)
+        val savedPos = b.position()
+        b.position(startByte)
+        b.asIntBuffer().get(words, 0, wordCount)
+        b.position(savedPos)
+
         val cols = screen.cols
-        var pos = HEADER_BYTES + imageCount * IMAGE_BYTES
-        repeat(rowCount) {
-            val y = u16(pos)
-            val n = u16(pos + 2)
-            val extra = b.getInt(pos + 4)
-            val from = coordinate(pos + 8)
-            val to = coordinate(pos + 10)
-            pos += ROW_HEADER_BYTES
-            var e = pos + n * CELL_BYTES
-            if (y <= screen.rows) {
-                screen.selFrom[y] = if (to >= 0) from else -1
-                screen.selTo[y] = to
+        val maxRow = screen.rows
+        val cp = screen.cp
+        val fg = screen.fg
+        val bg = screen.bg
+        val attrs = screen.attrs
+        val clusters = screen.clusters
+        val selFrom = screen.selFrom
+        val selTo = screen.selTo
+        val rowHasMarks = screen.rowHasMarks
+
+        var pos = 0
+        repeat(count) {
+            val w0 = words[pos]
+            val y = w0 and 0xffff
+            val n = w0 ushr 16
+            val extra = words[pos + 1]
+            val w2 = words[pos + 2]
+            val from = decodeCoordinate(w2 and 0xffff)
+            val to = decodeCoordinate(w2 ushr 16)
+            pos += ROW_HEADER_INTS
+            var e = pos + n * CELL_INTS
+            if (y <= maxRow) {
+                selFrom[y] = if (to >= 0) from else -1
+                selTo[y] = to
                 val base = y * cols
-                for (x in 0 until cols) {
+                val copyCols = min(n, cols)
+                var rowAttrsOr = 0
+                var o = pos
+                for (x in 0 until copyCols) {
                     val i = base + x
-                    if (x >= n) {
-                        screen.cp[i] = 0
-                        screen.fg[i] = 0
-                        screen.bg[i] = 0
-                        screen.attrs[i] = 0
-                        screen.clusters[i] = null
-                        continue
-                    }
-                    val o = pos + x * CELL_BYTES
-                    screen.cp[i] = b.getInt(o)
-                    screen.fg[i] = b.getInt(o + 4)
-                    screen.bg[i] = b.getInt(o + 8)
-                    screen.attrs[i] = u16(o + 12)
-                    val more = u16(o + 14)
-                    screen.clusters[i] = if (more == 0) {
+                    val codepoint = words[o]
+                    cp[i] = codepoint
+                    fg[i] = words[o + 1]
+                    bg[i] = words[o + 2]
+                    val w3 = words[o + 3]
+                    val attr = w3 and 0xffff
+                    attrs[i] = attr
+                    rowAttrsOr = rowAttrsOr or attr
+                    val more = w3 ushr 16
+                    clusters[i] = if (more == 0) {
                         null
                     } else {
                         StringBuilder().apply {
-                            appendCodePoint(screen.cp[i])
+                            appendCodePoint(codepoint)
                             repeat(more) {
-                                appendCodePoint(b.getInt(e))
-                                e += 4
+                                appendCodePoint(words[e++])
                             }
                         }.toString()
                     }
+                    o += CELL_INTS
                 }
+                for (x in copyCols until cols) {
+                    val i = base + x
+                    cp[i] = 0
+                    fg[i] = 0
+                    bg[i] = 0
+                    attrs[i] = 0
+                    clusters[i] = null
+                }
+                rowHasMarks[y] = (rowAttrsOr and MARK_MASK) != 0
                 painted(y)
             }
-            pos += n * CELL_BYTES + extra * 4
+            pos += n * CELL_INTS + extra
         }
     }
 
     private fun u16(at: Int): Int = b.getShort(at).toInt() and 0xffff
 
     /** A u16 coordinate, -1 for 0xffff (none). */
-    private fun coordinate(at: Int): Int = u16(at).let { if (it == 0xffff) -1 else it }
+    private fun coordinate(at: Int): Int = decodeCoordinate(u16(at))
+
+    private fun decodeCoordinate(raw: Int): Int = if (raw == 0xffff) -1 else raw
 
     companion object {
         const val DIRTY_NONE = 0
@@ -163,11 +197,13 @@ internal value class VtFrame(private val b: ByteBuffer) {
 
         private const val HEADER_BYTES = 64
         private const val IMAGE_BYTES = 56
-        private const val ROW_HEADER_BYTES = 12
-        private const val CELL_BYTES = 16
+        private const val ROW_HEADER_INTS = 3
+        private const val CELL_INTS = 4
+        private const val MARK_MASK = 3 shl 14
         private const val FLAG_MOUSE = 1
         private const val FLAG_ALT_SCREEN = 1 shl 1
         private const val FLAG_ALT_SCROLL = 1 shl 2
+        private const val FLAG_SKIP_ROWS = 1 shl 3
         private const val FLAG_SELECTION = 1 shl 4
         private const val FLAG_RECTANGLE = 1 shl 5
         private const val FLAG_SEARCH_PENDING = 1 shl 6

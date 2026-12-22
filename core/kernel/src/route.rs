@@ -101,6 +101,12 @@ pub(crate) struct Entry {
     pub host: bool,
 }
 
+/// Namespace route snapshot. Even an empty IPv6 table has an implicit reject route on loopback.
+pub(crate) struct NamespaceRoutes {
+    pub entries: Vec<Entry>,
+    pub loopback: String,
+}
+
 /// The routes of the host's main table: the ones the host handed over
 /// ([`crate::Machine::set_routes`]), otherwise the host's own read directly.
 pub(crate) fn host_routes(k: &crate::kernel::Kernel) -> Option<Vec<Route>> {
@@ -926,7 +932,7 @@ fn owner<'a>(ifaces: &'a [Interface], ip: &[u8]) -> Option<&'a Interface> {
 /// `/proc/net/route`: the IPv4 unicast routes of the main table (Linux's `fib_route_seq_show`),
 /// with addresses printed as their in-memory bytes read as little-endian, and each line padded
 /// with spaces to 127 characters.
-pub(crate) fn proc_route(entries: &[Entry]) -> String {
+pub(crate) fn proc_route(tables: &NamespaceRoutes) -> String {
     const RTF_UP: u32 = 0x1;
     const RTF_GATEWAY: u32 = 0x2;
     const RTF_HOST: u32 = 0x4;
@@ -935,7 +941,8 @@ pub(crate) fn proc_route(entries: &[Entry]) -> String {
             .to_owned(),
     ];
     let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-    for e in entries
+    for e in tables
+        .entries
         .iter()
         .filter(|e| e.family == AF_INET && e.table == RT_TABLE_MAIN && e.ty == RTN_UNICAST)
     {
@@ -962,7 +969,7 @@ pub(crate) fn proc_route(entries: &[Entry]) -> String {
 /// `/proc/net/ipv6_route`: the IPv6 tables (Linux's `ipv6_route_native_seq_show`); each table ends
 /// with the null route at the tree root (when there is no `::/0` route). Reference counts mean
 /// nothing, so they are all 1.
-pub(crate) fn proc_ipv6_route(entries: &[Entry]) -> String {
+pub(crate) fn proc_ipv6_route(tables: &NamespaceRoutes) -> String {
     const RTF_UP: u32 = 0x1;
     const RTF_GATEWAY: u32 = 0x2;
     const RTF_REJECT: u32 = 0x200;
@@ -972,7 +979,8 @@ pub(crate) fn proc_ipv6_route(entries: &[Entry]) -> String {
     let zero = hex(&[0; 16]);
     let mut s = String::new();
     for table in [RT_TABLE_MAIN, RT_TABLE_LOCAL] {
-        let part: Vec<&Entry> = entries
+        let part: Vec<&Entry> = tables
+            .entries
             .iter()
             .filter(|e| e.family == AF_INET6 && e.table == table)
             .collect();
@@ -998,7 +1006,7 @@ pub(crate) fn proc_ipv6_route(entries: &[Entry]) -> String {
                 s,
                 "{zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 {:08x} {:>8}",
                 RTF_NONEXTHOP | RTF_REJECT,
-                "lo"
+                tables.loopback
             )
             .unwrap();
         }
@@ -1201,7 +1209,10 @@ mod tests {
     /// container.
     #[test]
     fn formats_proc_files() {
-        let t = tables(&container(), Some(host_routes()));
+        let t = NamespaceRoutes {
+            entries: tables(&container(), Some(host_routes())),
+            loopback: "lo".into(),
+        };
         let route = proc_route(&t);
         let lines: Vec<&str> = route.lines().map(str::trim_end).collect();
         assert_eq!(

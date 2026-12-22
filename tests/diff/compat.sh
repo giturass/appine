@@ -77,9 +77,8 @@ gcc -O1 -o rtsig rtsig.c
 ./rtsig
 
 # pidfd: readable when the process ends, waitid(P_PIDFD) waits for it, pidfd_send_signal sends
-# signals, pidfd_getfd copies its fds; CLONE_PIDFD of clone and clone3. Only the parts where 6.1
-# and newer kernels behave the same are tested (from 6.9 on there is POLLHUP after reaping, and
-# CLONE_PIDFD can be used together with CLONE_THREAD)
+# signals, pidfd_getfd copies its fds, and clone and clone3 can return a CLONE_PIDFD.
+# Reaping adds POLLHUP to the pidfd's exit readiness.
 cat > pidfd.c <<'C'
 #define _GNU_SOURCE
 #include <errno.h>
@@ -159,6 +158,7 @@ int main(void)
     memset(&si, 0, sizeof si);
     printf("waitid %d pid ok %d code %d status %d\n", waitid(P_PIDFD, fd, &si, WEXITED),
            si.si_pid == pid, si.si_code, si.si_status);
+    printf("after reap: hangup %d\n", !!(readable(fd, 0) & POLLHUP));
     printf("after reap: send %d %s\n", pidfd_send_signal(fd, SIGTERM, NULL, 0), strerror(errno));
     printf("after reap: waitid %d %s\n", waitid(P_PIDFD, fd, &si, WEXITED), strerror(errno));
     printf("after reap: getfd %d %s\n", pidfd_getfd(fd, 42, 0), strerror(errno));

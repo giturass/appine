@@ -3,18 +3,24 @@ package io.github.mthli.appine
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Build
+import android.os.LocaleList
 import android.os.SystemClock
+import android.text.InputType
 import android.view.ContextThemeWrapper
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inspector.WindowInspector
 import android.widget.TextView
+import androidx.core.content.edit
 import androidx.core.graphics.createBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -30,6 +36,7 @@ import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.reflect.Proxy
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -294,12 +301,149 @@ class TerminalInputTest {
             onMain {
                 assertTrue(connection.replaceText(0, 0, "first", 1, null))
                 assertEquals("first", host.text())
-                assertEquals("", connection.getTextBeforeCursor(100, 0).toString())
+                assertEquals("first", connection.getTextBeforeCursor(100, 0).toString())
                 connection.finishComposingText()
                 assertEquals("first", host.text())
-                connection.replaceText(0, 0, "second", 1, null)
+                connection.replaceText(5, 5, "second", 1, null)
                 connection.finishComposingText()
                 assertEquals("firstsecond", host.text())
+            }
+        }
+    }
+
+    @Test
+    fun suggestionReplacementDiffsCommittedTextInsteadOfAppending() {
+        assumeTrue(Build.VERSION.SDK_INT >= 34)
+        withConnection { connection, host, _ ->
+            onMain {
+                for (ch in "abcd") connection.commitText(ch.toString(), 1)
+                connection.beginBatchEdit()
+                connection.replaceText(0, 4, "ABCD ", 1, null)
+                connection.endBatchEdit()
+                assertEquals("abcd\u007f\u007f\u007f\u007fABCD ", host.text())
+
+                host.bytes.reset()
+                connection.commitText("h", 1)
+                connection.commitText("z", 1)
+                connection.beginBatchEdit()
+                connection.replaceText(6, 7, "i ", 1, null)
+                connection.endBatchEdit()
+                assertEquals("hz\u007fi ", host.text())
+
+                host.bytes.reset()
+                for (ch in "hell") connection.commitText(ch.toString(), 1)
+                connection.replaceText(8, 12, "hello ", 1, null)
+                assertEquals("hello ", host.text())
+            }
+        }
+    }
+
+    @Test
+    fun composingRegionAndSelectionEditsReplaceCommittedText() {
+        withFixture { f ->
+            val preeditField = field(VtView::class.java, "preedit")
+            onMain {
+                for (ch in "abcd") f.connection.commitText(ch.toString(), 1)
+                f.connection.beginBatchEdit()
+                f.connection.setComposingRegion(0, 4)
+                f.connection.commitText("ABCD ", 1)
+                f.connection.endBatchEdit()
+                assertEquals("abcd\u007f\u007f\u007f\u007fABCD ", f.host.text())
+
+                // Undo-commit on Backspace re-opens the committed word as preedit without duplicating it.
+                f.host.bytes.reset()
+                f.connection.beginBatchEdit()
+                f.connection.setComposingRegion(0, 5)
+                f.connection.setComposingText("ABC", 1)
+                f.connection.endBatchEdit()
+                assertEquals("\u007f\u007f\u007f\u007f\u007f", f.host.text())
+                assertEquals("ABC", preeditField.get(f.view))
+                f.connection.commitText("ABCD", 1)
+                assertEquals("", preeditField.get(f.view))
+                assertEquals("\u007f\u007f\u007f\u007f\u007fABCD", f.host.text())
+
+                // Swipe-to-delete selects a committed range and commits empty text.
+                f.host.bytes.reset()
+                f.connection.beginBatchEdit()
+                f.connection.setSelection(0, 4)
+                f.connection.commitText("", 1)
+                f.connection.endBatchEdit()
+                assertEquals("\u007f\u007f\u007f\u007f", f.host.text())
+            }
+        }
+    }
+
+    @Test
+    fun surrogatePairReplacementCountsCodePointsAndDoesNotSplitSurrogates() {
+        assumeTrue(Build.VERSION.SDK_INT >= 34)
+        withConnection { connection, host, _ ->
+            onMain {
+                connection.commitText("\uD83D\uDE00", 1) // U+1F600
+                connection.replaceText(0, 2, "\uD83D\uDE01", 1, null) // U+1F601
+                assertEquals("\uD83D\uDE00\u007f\uD83D\uDE01", host.text())
+            }
+        }
+    }
+
+    @Test
+    fun cjkCompositionAfterCommittedTextShowsOnlyComposingPreedit() {
+        withFixture { f ->
+            val preeditField = field(VtView::class.java, "preedit")
+            onMain {
+                f.connection.commitText("你好", 1)
+                assertEquals("你好", f.host.text())
+                f.connection.setComposingText("shijie", 1)
+                assertEquals("shijie", preeditField.get(f.view))
+                assertEquals("你好", f.host.text())
+                f.connection.commitText("世界", 1)
+                assertEquals("", preeditField.get(f.view))
+                assertEquals("你好世界", f.host.text())
+            }
+        }
+    }
+
+    @Test
+    fun backspaceKeepsBufferInSyncAndNonImeKeysResetIt() {
+        assumeTrue(Build.VERSION.SDK_INT >= 34)
+        withFixture { f ->
+            onMain {
+                for (ch in "abcd") f.connection.commitText(ch.toString(), 1)
+                f.view.press(KeyEvent.KEYCODE_DEL)
+                assertEquals("abc", f.connection.getTextBeforeCursor(100, 0).toString())
+                f.connection.replaceText(0, 3, "ABC", 1, null)
+                assertEquals("abcd\u007f\u007f\u007f\u007fABC", f.host.text())
+
+                f.host.bytes.reset()
+                f.view.press(KeyEvent.KEYCODE_ENTER)
+                assertEquals("", f.connection.getTextBeforeCursor(100, 0).toString())
+                // A stale replacement after Enter must not delete into the new line.
+                f.connection.replaceText(0, 3, "XYZ", 1, null)
+                assertEquals("\rXYZ", f.host.text())
+
+                f.host.bytes.reset()
+                f.view.type("/")
+                assertEquals("", f.connection.getTextBeforeCursor(100, 0).toString())
+                f.connection.commitText("ab", 1)
+                f.connection.deleteSurroundingText(4, 0)
+                assertEquals("/ab\u007f\u007f\u007f\u007f", f.host.text())
+            }
+        }
+    }
+
+    @Test
+    fun unsafeReplacementAfterCommittedTextDoesNotDeleteBeforeConfirmation() {
+        assumeTrue(Build.VERSION.SDK_INT >= 34)
+        withConnection { connection, host, _ ->
+            onMain {
+                connection.commitText("echo ", 1)
+                connection.replaceText(0, 5, "first\nsecond", 1, null)
+                assertTrue("Unsafe replacement must show the paste preview", hasPreview())
+                assertEquals("echo ", host.text())
+                button(android.R.id.button2)!!.performClick()
+            }
+            onMain {
+                connection.finishComposingText()
+                assertEquals("echo ", host.text())
             }
         }
     }
@@ -637,6 +781,58 @@ class TerminalInputTest {
         } finally {
             releaseBlocker.countDown()
             executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun englishKeyboardSettingControlsHintLocales() {
+        val isolated = object : ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                super.getSharedPreferences("terminal-input-test-$name", mode)
+        }
+        val prefs = isolated.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        prefs.edit(commit = true) { clear() }
+        try {
+            assertFalse(Settings.englishKeyboard(isolated))
+            Settings.setEnglishKeyboard(isolated, true)
+            assertTrue(Settings.englishKeyboard(isolated))
+            Settings.setEnglishKeyboard(isolated, false)
+            assertFalse(Settings.englishKeyboard(isolated))
+        } finally {
+            prefs.edit(commit = true) { clear() }
+        }
+
+        val english = LocaleList(Locale.ENGLISH)
+        ActivityScenario.launch<LicensesActivity>(Intent(context, LicensesActivity::class.java)).use { scenario ->
+            scenario.onActivity { activity ->
+                val view = VtView(ContextThemeWrapper(activity, R.style.Theme_Appine_Terminal), Host())
+                fun attrs() = EditorInfo().also(view::onCreateInputConnection)
+
+                val defaultAttrs = attrs()
+                assertNull(defaultAttrs.hintLocales)
+                assertEquals(0, defaultAttrs.imeOptions and EditorInfo.IME_FLAG_FORCE_ASCII)
+
+                view.setEnglishKeyboard(true)
+                val englishAttrs = attrs()
+                assertEquals(english, englishAttrs.hintLocales)
+                assertEquals(
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+                    englishAttrs.inputType,
+                )
+                assertEquals(0, englishAttrs.imeOptions and EditorInfo.IME_FLAG_FORCE_ASCII)
+
+                field(VtView::class.java, "imePassword").setBoolean(view, true)
+                val passwordAttrs = attrs()
+                assertEquals(english, passwordAttrs.hintLocales)
+                assertEquals(
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                    passwordAttrs.inputType,
+                )
+                assertTrue(passwordAttrs.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
+
+                view.setEnglishKeyboard(false)
+                assertNull(attrs().hintLocales)
+            }
         }
     }
 }

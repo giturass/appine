@@ -187,7 +187,7 @@ struct fuse_notify_store_out {
     uint32_t padding;
 };
 
-/* Minimal Linux 6.1 AIO structs */
+/* Minimal Linux 6.12 AIO structs */
 struct my_iocb {
     uint64_t aio_data;
     uint32_t aio_key;

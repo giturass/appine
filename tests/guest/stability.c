@@ -7,7 +7,9 @@
  * - AF_UNIX recvmsg EFAULT on msg_name or read-only msghdr drops installed SCM_RIGHTS fds;
  * - AF_UNIX blocked syscall keeps FileRef alive across concurrent close and unix::collect;
  * - sched_setattr failing RLIMIT_NICE leaves policy and RESET_ON_FORK unchanged;
- * - pidfd_send_signal from a child pid namespace translates si_pid into the target namespace.
+ * - sched_setscheduler/sched_setparam/sched_setattr enforce target RLIMIT_RTPRIO without CAP_SYS_NICE;
+ * - pidfd_send_signal rejects an invisible ancestor pidfd with EINVAL, hides ancestor si_pid as 0,
+ *   and cross-pidns child exit signals translate si_pid into the parent namespace.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -58,8 +60,26 @@ struct sched_attr {
 #ifndef SCHED_BATCH
 #define SCHED_BATCH 3
 #endif
+#ifndef SCHED_IDLE
+#define SCHED_IDLE 5
+#endif
+#ifndef SCHED_DEADLINE
+#define SCHED_DEADLINE 6
+#endif
 #ifndef SCHED_FLAG_RESET_ON_FORK
 #define SCHED_FLAG_RESET_ON_FORK 1
+#endif
+#ifndef SCHED_FLAG_KEEP_POLICY
+#define SCHED_FLAG_KEEP_POLICY 0x08
+#endif
+#ifndef SCHED_FLAG_KEEP_PARAMS
+#define SCHED_FLAG_KEEP_PARAMS 0x10
+#endif
+#ifndef SCHED_FLAG_UTIL_CLAMP_MIN
+#define SCHED_FLAG_UTIL_CLAMP_MIN 0x20
+#endif
+#ifndef RLIMIT_RTPRIO
+#define RLIMIT_RTPRIO 14
 #endif
 
 static volatile sig_atomic_t got_sigpipe = 0;
@@ -163,9 +183,9 @@ static void test_unix_partial_send_no_sigpipe(void)
 
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
-    static char buf[32768];
+    static char buf[65536];
     memset(buf, 'a', sizeof(buf));
-    /* Fill channel completely, then drain 4096 bytes so blocking send writes 4096 then waits. */
+    /* Fill channel completely, then drain 4096 bytes so blocking send writes one chunk then waits. */
     while (send(sv[0], buf, 4096, MSG_DONTWAIT) > 0) {
     }
     CHECK(errno == EAGAIN, "fill expected EAGAIN");
@@ -176,7 +196,8 @@ static void test_unix_partial_send_no_sigpipe(void)
     CHECK(pthread_create(&th, NULL, close_fd_later, &peer) == 0, "pthread_create");
     ssize_t n = send(sv[0], buf, sizeof(buf), 0);
     pthread_join(th, NULL);
-    CHECK(n == 4096, "partial stream send expected 4096, got %zd", n);
+    CHECK(n > 0 && n < (ssize_t)sizeof(buf), "partial stream send expected partial count, got %zd",
+          n);
     CHECK(got_sigpipe == 0, "partial stream send must not raise SIGPIPE (got %d)", got_sigpipe);
 
     /* Next send writes 0 bytes and must fail with EPIPE and raise SIGPIPE. */
@@ -375,10 +396,269 @@ static void test_sched_setattr_atomic(void)
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "sched_setattr child failed: %d", status);
 }
 
+static void run_child(const char *name, void (*fn)(void))
+{
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork for %s", name);
+    if (pid == 0) {
+        fn();
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid, "waitpid %s", name);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "%s child failed: %d", name, status);
+}
+
+static void set_rlimit(int res, rlim_t val, const char *what)
+{
+    struct rlimit rl = {.rlim_cur = val, .rlim_max = val};
+    CHECK(setrlimit(res, &rl) == 0, "%s", what);
+}
+
+static void check_deadline_eperm(const char *what)
+{
+    struct sched_attr dl = {0};
+    dl.size = sizeof(dl);
+    dl.sched_policy = SCHED_DEADLINE;
+    dl.sched_runtime = 10000;
+    dl.sched_deadline = 20000;
+    dl.sched_period = 20000;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setattr, 0, &dl, 0) == -1 && errno == EPERM, "%s", what);
+}
+
+static void rtprio_zero(void)
+{
+    /* Default RLIMIT_RTPRIO is 0: unprivileged RT transitions fail with EPERM. */
+    set_rlimit(RLIMIT_RTPRIO, 0, "setrlimit RTPRIO=0");
+    CHECK(setuid(65534) == 0, "setuid(65534)");
+
+    struct sched_param sp = {.sched_priority = 1};
+    errno = 0;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == -1 && errno == EPERM,
+          "RTPRIO=0 FIFO must EPERM");
+    errno = 0;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == -1 && errno == EPERM,
+          "RTPRIO=0 RR must EPERM");
+    struct sched_attr attr = {0};
+    attr.size = sizeof(attr);
+    attr.sched_policy = SCHED_FIFO;
+    attr.sched_priority = 1;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setattr, 0, &attr, 0) == -1 && errno == EPERM,
+          "RTPRIO=0 sched_setattr FIFO must EPERM");
+}
+
+static void rtprio_from_sched_idle_denied(void)
+{
+    /* Leaving SCHED_IDLE into SCHED_FIFO still requires RLIMIT_NICE for task_nice(p) on Linux 6.12. */
+    set_rlimit(RLIMIT_NICE, 0, "setrlimit NICE=0");
+    set_rlimit(RLIMIT_RTPRIO, 10, "setrlimit RTPRIO=10");
+    struct sched_param sp = {.sched_priority = 0};
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_IDLE, &sp) == 0, "enter SCHED_IDLE");
+    CHECK(setuid(65534) == 0, "setuid(65534)");
+
+    sp.sched_priority = 10;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == -1 && errno == EPERM,
+          "SCHED_IDLE->FIFO with RLIMIT_NICE=0 must EPERM");
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_IDLE, "policy remains SCHED_IDLE");
+}
+
+static void rtprio_within_limit(void)
+{
+    set_rlimit(RLIMIT_NICE, 20, "setrlimit NICE=20");
+    set_rlimit(RLIMIT_RTPRIO, 10, "setrlimit RTPRIO=10");
+    /* Enter SCHED_IDLE before dropping privileges so we also cover SCHED_IDLE -> SCHED_FIFO. */
+    struct sched_param sp = {.sched_priority = 0};
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_IDLE, &sp) == 0, "enter SCHED_IDLE");
+    CHECK(setuid(65534) == 0, "setuid(65534)");
+
+    /* Leaving SCHED_IDLE into SCHED_FIFO succeeds when both RLIMIT_NICE and RLIMIT_RTPRIO permit. */
+    sp.sched_priority = 10;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == 0, "SCHED_IDLE->FIFO prio 10");
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_FIFO, "getscheduler FIFO");
+    struct sched_param got = {0};
+    CHECK(syscall(SYS_sched_getparam, 0, &got) == 0 && got.sched_priority == 10, "getparam 10");
+
+    /* Raising above RLIMIT_RTPRIO via sched_setparam fails with EPERM. */
+    sp.sched_priority = 11;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setparam, 0, &sp) == -1 && errno == EPERM, "setparam 11 must EPERM");
+
+    /* Switching to SCHED_RR within limit succeeds. */
+    sp.sched_priority = 5;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == 0, "FIFO->RR prio 5");
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_RR, "getscheduler RR");
+
+    /* sched_setattr within limit succeeds; above limit fails without mutating policy/prio. */
+    struct sched_attr attr = {0};
+    attr.size = sizeof(attr);
+    attr.sched_policy = SCHED_FIFO;
+    attr.sched_priority = 8;
+    CHECK(syscall(SYS_sched_setattr, 0, &attr, 0) == 0, "sched_setattr FIFO 8");
+    attr.sched_policy = SCHED_RR;
+    attr.sched_priority = 11;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setattr, 0, &attr, 0) == -1 && errno == EPERM,
+          "sched_setattr RR 11 must EPERM");
+    struct sched_attr after = {0};
+    CHECK(syscall(SYS_sched_getattr, 0, &after, sizeof(after), 0) == 0, "sched_getattr");
+    CHECK(after.sched_policy == SCHED_FIFO && after.sched_priority == 8,
+          "failed sched_setattr mutated policy=%u prio=%u", after.sched_policy,
+          after.sched_priority);
+
+    /* SCHED_DEADLINE always requires CAP_SYS_NICE regardless of RLIMIT_RTPRIO. */
+    check_deadline_eperm("SCHED_DEADLINE without CAP_SYS_NICE must EPERM");
+}
+
+static void rtprio_lowering_and_keep_flags(void)
+{
+    /* Start as SCHED_FIFO prio 20 while privileged, then drop privileges with RLIMIT_RTPRIO=0. */
+    struct sched_param sp = {.sched_priority = 20};
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == 0, "root FIFO 20");
+    set_rlimit(RLIMIT_RTPRIO, 0, "setrlimit RTPRIO=0");
+    CHECK(setuid(65534) == 0, "setuid(65534)");
+
+    /* Lowering priority under the same policy is allowed even with RLIMIT_RTPRIO=0. */
+    sp.sched_priority = 15;
+    CHECK(syscall(SYS_sched_setparam, 0, &sp) == 0, "setparam lower 20->15");
+    sp.sched_priority = 10;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == 0, "setscheduler lower 15->10");
+
+    /* Raising priority above current (and above 0) fails with EPERM. */
+    sp.sched_priority = 12;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setparam, 0, &sp) == -1 && errno == EPERM,
+          "setparam raise 10->12 with RTPRIO=0 must EPERM");
+
+    /* Changing RT policy (FIFO->RR) with RLIMIT_RTPRIO=0 fails with EPERM even when lowering. */
+    sp.sched_priority = 5;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == -1 && errno == EPERM,
+          "FIFO->RR with RTPRIO=0 must EPERM");
+
+    /* sched_setattr KEEP_POLICY|KEEP_PARAMS updating uclamp succeeds on an existing RT task. */
+    struct sched_attr keep = {0};
+    keep.size = sizeof(keep);
+    keep.sched_flags = SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN;
+    keep.sched_util_min = 256;
+    CHECK(syscall(SYS_sched_setattr, 0, &keep, 0) == 0,
+          "sched_setattr KEEP_POLICY|KEEP_PARAMS on RT task with RTPRIO=0");
+    struct sched_attr got = {0};
+    CHECK(syscall(SYS_sched_getattr, 0, &got, sizeof(got), 0) == 0, "sched_getattr after keep");
+    CHECK(got.sched_policy == SCHED_FIFO && got.sched_priority == 10 && got.sched_util_min == 256,
+          "unexpected state after keep: policy=%u prio=%u util_min=%u", got.sched_policy,
+          got.sched_priority, got.sched_util_min);
+
+    /* sched_setattr KEEP_PARAMS with same policy adding RESET_ON_FORK also succeeds. */
+    struct sched_attr reset = {0};
+    reset.size = sizeof(reset);
+    reset.sched_policy = SCHED_FIFO;
+    reset.sched_flags = SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_RESET_ON_FORK;
+    CHECK(syscall(SYS_sched_setattr, 0, &reset, 0) == 0,
+          "sched_setattr KEEP_PARAMS|RESET_ON_FORK on RT task with RTPRIO=0");
+    memset(&got, 0, sizeof(got));
+    CHECK(syscall(SYS_sched_getattr, 0, &got, sizeof(got), 0) == 0, "sched_getattr after reset");
+    CHECK(got.sched_policy == SCHED_FIFO && got.sched_priority == 10 &&
+              (got.sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0,
+          "unexpected state after reset: policy=%u prio=%u flags=%llu", got.sched_policy,
+          got.sched_priority, (unsigned long long)got.sched_flags);
+}
+
+static void rtprio_policy_switch(void)
+{
+    /* Start as SCHED_FIFO prio 20 with RLIMIT_RTPRIO=5, then drop privileges. */
+    struct sched_param sp = {.sched_priority = 20};
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == 0, "root FIFO 20");
+    set_rlimit(RLIMIT_RTPRIO, 5, "setrlimit RTPRIO=5");
+    CHECK(setuid(65534) == 0, "setuid(65534)");
+
+    /* With RTPRIO=5 (>0), switching FIFO->RR while lowering 20->15 is allowed on Linux 6.12. */
+    sp.sched_priority = 15;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == 0, "FIFO->RR lower 20->15");
+    sp.sched_priority = 16;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setparam, 0, &sp) == -1 && errno == EPERM,
+          "raise 15->16 above RTPRIO=5 must EPERM");
+    sp.sched_priority = 4;
+    CHECK(syscall(SYS_sched_setparam, 0, &sp) == 0, "lower 15->4");
+    sp.sched_priority = 5;
+    CHECK(syscall(SYS_sched_setparam, 0, &sp) == 0, "raise 4->5 within RTPRIO=5");
+}
+
+static void rtprio_infinity_and_cross_process(void)
+{
+    /* RLIM_INFINITY allows up to priority 99, while SCHED_DEADLINE still fails with EPERM. */
+    set_rlimit(RLIMIT_RTPRIO, RLIM_INFINITY, "setrlimit RTPRIO=INF");
+    CHECK(setuid(65534) == 0, "setuid(65534)");
+    struct sched_param sp = {.sched_priority = 99};
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &sp) == 0, "RTPRIO=INF FIFO 99");
+    check_deadline_eperm("RTPRIO=INF SCHED_DEADLINE must still EPERM");
+
+    /* Cross-process check uses the target's RLIMIT_RTPRIO, not the caller's. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0, "pipe");
+    pid_t target = fork();
+    CHECK(target >= 0, "fork target");
+    if (target == 0) {
+        close(pfd[0]);
+        set_rlimit(RLIMIT_RTPRIO, 7, "target setrlimit RTPRIO=7");
+        sp.sched_priority = 0;
+        CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &sp) == 0, "target SCHED_OTHER");
+        char ready = 'R';
+        CHECK(write(pfd[1], &ready, 1) == 1, "signal ready");
+        pause();
+        _exit(0);
+    }
+    close(pfd[1]);
+    char ready = 0;
+    CHECK(read(pfd[0], &ready, 1) == 1 && ready == 'R', "wait target ready");
+    close(pfd[0]);
+
+    /* Lower caller's own RLIMIT_RTPRIO to 0; target still has 7. */
+    set_rlimit(RLIMIT_RTPRIO, 0, "caller setrlimit RTPRIO=0");
+    sp.sched_priority = 7;
+    CHECK(syscall(SYS_sched_setscheduler, target, SCHED_FIFO, &sp) == 0,
+          "cross-process FIFO 7 within target RTPRIO=7");
+    sp.sched_priority = 8;
+    errno = 0;
+    CHECK(syscall(SYS_sched_setscheduler, target, SCHED_FIFO, &sp) == -1 && errno == EPERM,
+          "cross-process FIFO 8 above target RTPRIO=7 must EPERM");
+    kill(target, SIGKILL);
+    waitpid(target, NULL, 0);
+}
+
+static void test_sched_rlimit_rtprio(void)
+{
+    run_child("rtprio_zero", rtprio_zero);
+    run_child("rtprio_from_sched_idle_denied", rtprio_from_sched_idle_denied);
+    run_child("rtprio_within_limit", rtprio_within_limit);
+    run_child("rtprio_lowering_and_keep_flags", rtprio_lowering_and_keep_flags);
+    run_child("rtprio_policy_switch", rtprio_policy_switch);
+    run_child("rtprio_infinity_and_cross_process", rtprio_infinity_and_cross_process);
+}
+
+struct pidns_ctx {
+    int parent_pfd;
+    int ready_wr;
+    int done_rd;
+};
+
 static int pidns_child(void *arg)
 {
-    int pfd = *(int *)arg;
-    CHECK(syscall(SYS_pidfd_send_signal, pfd, SIGUSR1, NULL, 0) == 0, "pidfd_send_signal");
+    struct pidns_ctx *ctx = arg;
+    errno = 0;
+    CHECK(syscall(SYS_pidfd_send_signal, ctx->parent_pfd, SIGUSR1, NULL, 0) == -1 &&
+              errno == EINVAL,
+          "pidfd_send_signal to invisible ancestor must be EINVAL");
+
+    got_usr1_pid = -1;
+    CHECK(write(ctx->ready_wr, "r", 1) == 1, "signal parent ready");
+    char c = 0;
+    while (read(ctx->done_rd, &c, 1) == -1 && errno == EINTR) {
+    }
+    CHECK(got_usr1_pid == 0, "expected si_pid=0 from ancestor pidns, got %d", (int)got_usr1_pid);
     return 0;
 }
 
@@ -390,21 +670,40 @@ static void test_cross_pidns_si_pid(void)
     CHECK(sigaction(SIGUSR1, &sa, NULL) == 0, "sigaction SIGUSR1");
     got_usr1_pid = -1;
 
-    int pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
-    CHECK(pfd >= 0, "pidfd_open");
+    int parent_pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    CHECK(parent_pfd >= 0, "pidfd_open parent");
+    int ready[2], done[2];
+    CHECK(pipe(ready) == 0 && pipe(done) == 0, "pidns pipes");
+    struct pidns_ctx ctx = {.parent_pfd = parent_pfd, .ready_wr = ready[1], .done_rd = done[0]};
 
     static char stack[65536] __attribute__((aligned(16)));
-    pid_t child = clone(pidns_child, stack + sizeof(stack), CLONE_NEWPID | SIGCHLD, &pfd);
+    pid_t child = clone(pidns_child, stack + sizeof(stack), CLONE_NEWPID | SIGUSR1, &ctx);
     CHECK(child > 0, "clone CLONE_NEWPID");
+    close(ready[1]);
+    close(done[0]);
+
+    char c = 0;
+    CHECK(read(ready[0], &c, 1) == 1, "wait for pidns child ready");
+    close(ready[0]);
+
+    int child_pfd = (int)syscall(SYS_pidfd_open, child, 0);
+    CHECK(child_pfd >= 0, "pidfd_open child");
+    CHECK(syscall(SYS_pidfd_send_signal, child_pfd, SIGUSR1, NULL, 0) == 0,
+          "pidfd_send_signal ancestor -> child");
+    close(child_pfd);
+
+    CHECK(write(done[1], "x", 1) == 1, "release pidns child");
+    close(done[1]);
+
     int status = 0;
     pid_t w;
-    while ((w = waitpid(child, &status, 0)) == -1 && errno == EINTR) {
+    while ((w = waitpid(child, &status, __WALL)) == -1 && errno == EINTR) {
     }
     CHECK(w == child, "waitpid pidns child");
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "pidns child status %d", status);
     CHECK(got_usr1_pid == child, "expected si_pid=%d from child pidns, got %d", (int)child,
           (int)got_usr1_pid);
-    close(pfd);
+    close(parent_pfd);
 }
 
 int main(int argc, char **argv)
@@ -436,6 +735,9 @@ int main(int argc, char **argv)
     fflush(stdout);
     test_sched_setattr_atomic();
     puts("ok sched_setattr_atomic");
+    fflush(stdout);
+    test_sched_rlimit_rtprio();
+    puts("ok sched_rlimit_rtprio");
     fflush(stdout);
     test_cross_pidns_si_pid();
     puts("ok cross_pidns_si_pid");

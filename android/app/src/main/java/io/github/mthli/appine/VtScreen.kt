@@ -35,6 +35,13 @@ internal class VtScreen {
     var selTo = IntArray(0)
         private set
 
+    /** Whether each row contains any cell with a search mark (attrs bits 14–15). */
+    var rowHasMarks = BooleanArray(0)
+        private set
+
+    /** Reusable little-endian word scratch for [VtFrame.takeRows] bulk buffer copies. */
+    private var rowWords = IntArray(0)
+
     var defaultFg = Color.WHITE
     var defaultBg = Color.BLACK
     var cursorColor = 0
@@ -56,8 +63,17 @@ internal class VtScreen {
         clusters = arrayOfNulls(n)
         selFrom = IntArray(rows + 1) { -1 }
         selTo = IntArray(rows + 1) { -1 }
+        rowHasMarks = BooleanArray(rows + 1)
     }
 
     /** How many cells the character in cell [i] takes: 2 when it is wide, else 1. */
     fun span(i: Int): Int = if ((attrs[i] shr 12) and 3 == VtRenderer.WIDE) 2 else 1
+
+    /** Returns a reusable scratch array of at least [minInts] words for frame row unpacking. */
+    fun rowBuffer(minInts: Int): IntArray {
+        if (rowWords.size < minInts) {
+            rowWords = IntArray(maxOf(minInts, rowWords.size * 2))
+        }
+        return rowWords
+    }
 }

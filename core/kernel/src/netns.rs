@@ -16,10 +16,13 @@
 //! `RTM_NEWLINK`) and interface ioctls, which is how bubblewrap brings lo up.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::cred::{Cred, cap};
 use crate::errno::Errno;
+use crate::netdev::{Addr4, IFNAMSIZ};
 use crate::nsproxy::{Loopback, NetNs};
 use appine_hal::net::Interface;
 
@@ -355,13 +358,9 @@ impl Loopback {
     /// always be bound (even while lo is down or has no address), and is reachable only when lo
     /// is up and the address's subnet is configured on it.
     fn has_v4(&self, ip: [u8; 4], usage: Use) -> bool {
-        let covered = |&(a, len): &([u8; 4], u8)| {
-            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
-            u32::from_be_bytes(a) & mask == u32::from_be_bytes(ip) & mask
-        };
         match usage {
             Use::Bind => true,
-            Use::Reach => self.up && self.v4.iter().any(covered),
+            Use::Reach => self.up && self.v4.iter().any(|a| a.contains(ip)),
         }
     }
 }
@@ -750,6 +749,17 @@ pub(crate) struct Binding {
     wide: bool,
 }
 
+impl Binding {
+    fn endpoint(&self, [a, b]: [u8; 2]) -> ([u8; 4], u16) {
+        let ip = if self.wide {
+            [127, a, b, 1]
+        } else {
+            self.host_ip
+        };
+        (ip, self.host_port)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Lingered {
     guest_port: u16,
@@ -760,9 +770,47 @@ struct Lingered {
 /// Per-namespace table of bound TCP/UDP sockets and host-port mappings in a new network namespace.
 #[derive(Debug, Default)]
 pub(crate) struct Bindings {
-    entries: Vec<Binding>,
+    entries: HashMap<u64, Binding>,
+    by_guest_port: PortIndex,
+    by_host_port: PortIndex,
+    /// First effective host IP per UDP guest port, or None once the port has used several.
+    /// Outlives the bindings because a connected client can outlive its listener.
+    udp_host_ips: HashMap<u16, Option<[u8; 4]>>,
+    released: VecDeque<(Instant, HostEndpoint)>,
     /// Recently released `(proto, host_ip, host_port)` entries kept for [`LINGER`].
-    linger: std::collections::HashMap<(i32, [u8; 4], u16), Lingered>,
+    linger: HashMap<HostEndpoint, Lingered>,
+}
+
+type HostEndpoint = (i32, [u8; 4], u16);
+
+/// Binding IDs stay in registration order so lookups can prefer the newest match.
+type PortIndex = HashMap<(i32, u16), Vec<u64>>;
+
+impl Bindings {
+    fn on_port<'a>(
+        &'a self,
+        index: &'a PortIndex,
+        proto: i32,
+        port: u16,
+    ) -> impl DoubleEndedIterator<Item = &'a Binding> + Clone {
+        index
+            .get(&(proto, port))
+            .into_iter()
+            .flatten()
+            .map(|id| &self.entries[id])
+    }
+
+    pub fn unique_udp_host_ip(&self, port: u16) -> bool {
+        matches!(self.udp_host_ips.get(&port), Some(Some(_)))
+    }
+}
+
+fn remove_from_port(index: &mut PortIndex, key: (i32, u16), id: u64) {
+    let ids = index.get_mut(&key).expect("registered port");
+    ids.retain(|&other| other != id);
+    if ids.is_empty() {
+        index.remove(&key);
+    }
 }
 
 /// Whether `req` conflicts with any existing binding in `me` (excluding `skip_id`, used when a
@@ -770,22 +818,25 @@ pub(crate) struct Bindings {
 /// `udp_lib_lport_inuse` (UDP).
 pub(crate) fn bind_conflict(me: &NetNs, req: &BindReq, skip_id: Option<u64>) -> bool {
     let is_tcp = req.proto == crate::net::IPPROTO_TCP;
-    me.listeners.borrow().entries.iter().any(|b| {
-        if Some(b.id) == skip_id || b.proto != req.proto || b.guest_port != req.guest_port {
-            return false;
-        }
-        // Sockets bound to two distinct devices never conflict (Linux's inet_csk_bind_conflict /
-        // udp_lib_lport_inuse).
-        if req.bound_dev_if != 0 && b.bound_dev_if != 0 && req.bound_dev_if != b.bound_dev_if {
-            return false;
-        }
-        if !addrs_overlap(req.addr, req.v6only, b.addr, b.v6only) {
-            return false;
-        }
-        let reuse_ok = req.reuseaddr && b.reuseaddr && !(is_tcp && b.listening);
-        let rport_ok = req.reuseport && b.reuseport && req.euid == b.euid;
-        !reuse_ok && !rport_ok
-    })
+    let bindings = me.listeners.borrow();
+    bindings
+        .on_port(&bindings.by_guest_port, req.proto, req.guest_port)
+        .any(|b| {
+            if Some(b.id) == skip_id {
+                return false;
+            }
+            // Sockets bound to two distinct devices never conflict (Linux's inet_csk_bind_conflict /
+            // udp_lib_lport_inuse).
+            if req.bound_dev_if != 0 && b.bound_dev_if != 0 && req.bound_dev_if != b.bound_dev_if {
+                return false;
+            }
+            if !addrs_overlap(req.addr, req.v6only, b.addr, b.v6only) {
+                return false;
+            }
+            let reuse_ok = req.reuseaddr && b.reuseaddr && !(is_tcp && b.listening);
+            let rport_ok = req.reuseport && b.reuseport && req.euid == b.euid;
+            !reuse_ok && !rport_ok
+        })
 }
 
 /// Checks whether the already-registered TCP binding `id` conflicts with any other binding in `me`
@@ -794,19 +845,16 @@ pub(crate) fn bind_conflict(me: &NetNs, req: &BindReq, skip_id: Option<u64>) -> 
 pub(crate) fn listen_conflict(me: &NetNs, id: std::num::NonZeroU64) -> bool {
     let req = {
         let b = me.listeners.borrow();
-        b.entries
-            .iter()
-            .find(|e| e.id == id.get())
-            .map(|e| BindReq {
-                proto: e.proto,
-                guest_port: e.guest_port,
-                addr: e.addr,
-                v6only: e.v6only,
-                reuseaddr: e.reuseaddr,
-                reuseport: e.reuseport,
-                euid: e.euid,
-                bound_dev_if: e.bound_dev_if,
-            })
+        b.entries.get(&id.get()).map(|e| BindReq {
+            proto: e.proto,
+            guest_port: e.guest_port,
+            addr: e.addr,
+            v6only: e.v6only,
+            reuseaddr: e.reuseaddr,
+            reuseport: e.reuseport,
+            euid: e.euid,
+            bound_dev_if: e.bound_dev_if,
+        })
     };
     req.is_some_and(|r| bind_conflict(me, &r, Some(id.get())))
 }
@@ -817,22 +865,24 @@ pub(crate) fn listen_conflict(me: &NetNs, id: std::num::NonZeroU64) -> bool {
 /// distinct host ports so they never collide on `127.a.b.1`.
 pub(crate) fn shared_host_port(me: &NetNs, req: &BindReq, host_ip: [u8; 4]) -> Option<u16> {
     let is_udp = req.proto == crate::net::IPPROTO_UDP;
-    me.listeners.borrow().entries.iter().rev().find_map(|b| {
-        if b.proto != req.proto
-            || b.guest_port != req.guest_port
-            || b.addr != req.addr
-            || b.v6only != req.v6only
-            || b.bound_dev_if != req.bound_dev_if
-            || b.host_ip != host_ip
-            || b.wide
-            || b.accepted
-        {
-            return None;
-        }
-        let share = (req.reuseport && b.reuseport && req.euid == b.euid)
-            || (is_udp && req.reuseaddr && b.reuseaddr);
-        share.then_some(b.host_port)
-    })
+    let bindings = me.listeners.borrow();
+    bindings
+        .on_port(&bindings.by_guest_port, req.proto, req.guest_port)
+        .rev()
+        .find_map(|b| {
+            if b.addr != req.addr
+                || b.v6only != req.v6only
+                || b.bound_dev_if != req.bound_dev_if
+                || b.host_ip != host_ip
+                || b.wide
+                || b.accepted
+            {
+                return None;
+            }
+            let share = (req.reuseport && b.reuseport && req.euid == b.euid)
+                || (is_udp && req.reuseaddr && b.reuseaddr);
+            share.then_some(b.host_port)
+        })
 }
 
 /// Registers a bound socket in `me` at `guest_port` and returns its unique binding ID.
@@ -858,7 +908,24 @@ pub(crate) fn add_binding(me: &NetNs, guest_port: u16, entry: NewBinding) -> std
     let mut b = me.listeners.borrow_mut();
     b.linger
         .remove(&(binding.proto, binding.host_ip, binding.host_port));
-    b.entries.push(binding);
+    if binding.proto == crate::net::IPPROTO_UDP
+        && let Some(block) = me.host_net
+    {
+        let ip = binding.endpoint(block).0;
+        let unique = b.udp_host_ips.entry(guest_port).or_insert(Some(ip));
+        if *unique != Some(ip) {
+            *unique = None;
+        }
+    }
+    b.by_guest_port
+        .entry((binding.proto, guest_port))
+        .or_default()
+        .push(id);
+    b.by_host_port
+        .entry((binding.proto, binding.host_port))
+        .or_default()
+        .push(id);
+    b.entries.insert(id, binding);
     std::num::NonZeroU64::new(id).expect("starts at 1")
 }
 
@@ -872,11 +939,7 @@ pub(crate) fn add_ephemeral(
 ) -> (u16, std::num::NonZeroU64) {
     let guest_port = {
         let b = me.listeners.borrow();
-        let in_use = |p: u16| {
-            b.entries
-                .iter()
-                .any(|e| e.proto == entry.proto && e.guest_port == p)
-        };
+        let in_use = |p| b.by_guest_port.contains_key(&(entry.proto, p));
         if !in_use(entry.host_port) {
             entry.host_port
         } else {
@@ -900,19 +963,38 @@ pub(crate) fn remove_binding(me: &NetNs, id: std::num::NonZeroU64) {
     let Ok(mut b) = me.listeners.try_borrow_mut() else {
         return;
     };
-    let Some(pos) = b.entries.iter().position(|e| e.id == id.get()) else {
+    let Some(removed) = b.entries.remove(&id.get()) else {
         return;
     };
-    let removed = b.entries.swap_remove(pos);
-    let still_live = b.entries.iter().any(|e| {
-        e.proto == removed.proto && e.host_ip == removed.host_ip && e.host_port == removed.host_port
-    });
+    remove_from_port(
+        &mut b.by_guest_port,
+        (removed.proto, removed.guest_port),
+        removed.id,
+    );
+    remove_from_port(
+        &mut b.by_host_port,
+        (removed.proto, removed.host_port),
+        removed.id,
+    );
+    let still_live = b
+        .on_port(&b.by_host_port, removed.proto, removed.host_port)
+        .any(|e| e.host_ip == removed.host_ip);
     if !still_live {
-        let now = std::time::Instant::now();
-        b.linger
-            .retain(|_, v| now.duration_since(v.released) < LINGER);
+        let now = Instant::now();
+        while let Some(&(released, key)) = b.released.front() {
+            if now.duration_since(released) < LINGER {
+                break;
+            }
+            b.released.pop_front();
+            // The endpoint may have been rebound and released again since this entry.
+            if b.linger.get(&key).is_some_and(|l| l.released == released) {
+                b.linger.remove(&key);
+            }
+        }
+        let key = (removed.proto, removed.host_ip, removed.host_port);
+        b.released.push_back((now, key));
         b.linger.insert(
-            (removed.proto, removed.host_ip, removed.host_port),
+            key,
             Lingered {
                 guest_port: removed.guest_port,
                 addr: removed.addr,
@@ -924,13 +1006,7 @@ pub(crate) fn remove_binding(me: &NetNs, id: std::num::NonZeroU64) {
 
 /// Updates the `listening` state of binding `id` (TCP `listen()` / `shutdown()`).
 pub(crate) fn set_listening(me: &NetNs, id: std::num::NonZeroU64, listening: bool) {
-    if let Some(e) = me
-        .listeners
-        .borrow_mut()
-        .entries
-        .iter_mut()
-        .find(|e| e.id == id.get())
-    {
+    if let Some(e) = me.listeners.borrow_mut().entries.get_mut(&id.get()) {
         e.listening = listening;
     }
 }
@@ -938,13 +1014,7 @@ pub(crate) fn set_listening(me: &NetNs, id: std::num::NonZeroU64, listening: boo
 /// Updates `SO_REUSEADDR` (`reuseport == false`) or `SO_REUSEPORT` (`reuseport == true`) on
 /// binding `id`.
 pub(crate) fn set_reuse(me: &NetNs, id: std::num::NonZeroU64, reuseport: bool, on: bool) {
-    if let Some(e) = me
-        .listeners
-        .borrow_mut()
-        .entries
-        .iter_mut()
-        .find(|e| e.id == id.get())
-    {
+    if let Some(e) = me.listeners.borrow_mut().entries.get_mut(&id.get()) {
         if reuseport {
             e.reuseport = on;
         } else {
@@ -955,13 +1025,7 @@ pub(crate) fn set_reuse(me: &NetNs, id: std::num::NonZeroU64, reuseport: bool, o
 
 /// Updates the `SO_BINDTODEVICE` / `SO_BINDTOIFINDEX` index on binding `id`.
 pub(crate) fn set_bound_dev(me: &NetNs, id: std::num::NonZeroU64, bound_dev_if: i32) {
-    if let Some(e) = me
-        .listeners
-        .borrow_mut()
-        .entries
-        .iter_mut()
-        .find(|e| e.id == id.get())
-    {
+    if let Some(e) = me.listeners.borrow_mut().entries.get_mut(&id.get()) {
         e.bound_dev_if = bound_dev_if;
     }
 }
@@ -983,10 +1047,9 @@ pub(crate) fn resolve_target(t: &NetNs, proto: i32, dst: &[u8]) -> Option<([u8; 
     if want_v4.is_none() && want_v6.is_none() {
         return None;
     }
-    let has_dev_bound =
-        t.listeners.borrow().entries.iter().any(|e| {
-            e.proto == proto && e.guest_port == port && e.listening && e.bound_dev_if != 0
-        });
+    let bindings = t.listeners.borrow();
+    let on_port = bindings.on_port(&bindings.by_guest_port, proto, port);
+    let has_dev_bound = on_port.clone().any(|e| e.listening && e.bound_dev_if != 0);
     let dst_if: Option<i32> = if !has_dev_bound {
         None
     } else if want_v4.is_some_and(|ip| ip[0] == 127)
@@ -1004,16 +1067,12 @@ pub(crate) fn resolve_target(t: &NetNs, proto: i32, dst: &[u8]) -> Option<([u8; 
     };
     let dev_ok =
         |e: &Binding| e.bound_dev_if == 0 || dst_if.is_none_or(|idx| e.bound_dev_if == idx);
-    let bindings = t.listeners.borrow();
-    let endpoint = |e: &Binding| {
-        let ip = if e.wide { [127, a, b, 1] } else { e.host_ip };
-        (ip, e.host_port)
-    };
+    let endpoint = |e: &Binding| e.endpoint([a, b]);
     // Prefer device-bound matches over unbound matches within each address-specificity tier.
     let pick = |pred: &dyn Fn(&Binding) -> bool| -> Option<&Binding> {
         let mut best: Option<&Binding> = None;
-        for e in bindings.entries.iter().rev() {
-            if e.proto != proto || e.guest_port != port || !e.listening || !dev_ok(e) || !pred(e) {
+        for e in on_port.clone().rev() {
+            if !e.listening || !dev_ok(e) || !pred(e) {
                 continue;
             }
             if dst_if.is_some_and(|idx| e.bound_dev_if == idx) {
@@ -1073,17 +1132,11 @@ pub(crate) fn lookup_host(
     host_port: u16,
 ) -> Option<(u16, BindAddr)> {
     let b = owner.listeners.borrow();
-    if let Some(e) = b
-        .entries
-        .iter()
-        .rev()
-        .find(|e| e.proto == proto && e.host_port == host_port && e.host_ip == host_ip)
-        .or_else(|| {
-            b.entries
-                .iter()
-                .rev()
-                .find(|e| e.proto == proto && e.host_port == host_port && e.wide)
-        })
+    let mut live = b.on_port(&b.by_host_port, proto, host_port).rev();
+    if let Some(e) = live
+        .clone()
+        .find(|e| e.host_ip == host_ip)
+        .or_else(|| live.find(|e| e.wide))
     {
         return Some((e.guest_port, e.addr));
     }
@@ -1103,11 +1156,18 @@ pub(crate) fn host_ipv4(addr: &[u8]) -> [u8; 4] {
 
 /// Rewrites `addr`'s IPv4 (or IPv4-mapped IPv6) address to `ip` and its port to `port`.
 pub(crate) fn with_host_endpoint(addr: &[u8], ip: [u8; 4], port: u16) -> Vec<u8> {
-    let mut out = with_ipv4(addr, ip);
-    if out.len() >= 4 {
-        out[2..4].copy_from_slice(&port.to_be_bytes());
-    }
+    let mut out = addr.to_vec();
+    set_host_endpoint(&mut out, ip, port);
     out
+}
+
+pub(crate) fn set_host_endpoint(addr: &mut [u8], ip: [u8; 4], port: u16) {
+    set_ipv4(addr, ip);
+    addr[2..4].copy_from_slice(&port.to_be_bytes());
+}
+
+pub(crate) fn matches_host_endpoint(addr: &[u8], ip: [u8; 4], port: u16) -> bool {
+    ipv4_of(addr) == Some(ip) && addr[2..4] == port.to_be_bytes()
 }
 
 // ---- Sending to its own virtual address ----
@@ -1355,15 +1415,14 @@ pub(crate) struct Flow<'a> {
     pub mark: u32,
 }
 
-/// The filter chains a connection or datagram sent by a socket in `me` passes
-/// (docs/rounds/175-filter.md), IPv4 only:
+/// IPv4 filter hooks for a connection or datagram sent by a socket in `me`.
 ///
 /// 1. `me`'s OUTPUT.
 /// 2. From a new namespace, through the initial namespace: going out to the host network (`t` is
 ///    None) takes its FORWARD, with a host interface as the output; going to it takes INPUT; going
 ///    to another namespace whose destination is not in `me`'s directly connected subnets (through
-///    a gateway) takes FORWARD. A switched IPv4 flow with bridge filtering enabled takes the
-///    bridge owner's hooks using the logical bridge as its interface.
+///    a gateway) takes FORWARD. Published-port DNAT back to the sender also takes FORWARD.
+///    A filtered bridge flow uses the logical bridge as its interface.
 /// 3. On arrival in the destination's namespace `t`: INPUT (for the initial namespace see above).
 ///
 /// On entering a namespace, the filter chains on its PREROUTING (the raw table and the like) come
@@ -1414,11 +1473,11 @@ pub(crate) fn path_filter(
             return (o, true);
         }
     }
-    let steps = filter_steps(w.init(), me, t, f.bridge, src, ip, final_ip);
-    let step_count = steps.len();
     let init_dnated = f.bridge.is_none()
         && !Rc::ptr_eq(w.init(), me)
         && f.origs.iter().any(|(id, _)| *id == w.init().id);
+    let steps = filter_steps(w.init(), me, t, f.bridge, src, (ip, final_ip), init_dnated);
+    let step_count = steps.len();
     for (idx, Step { ns, hook, iif, oif }) in steps.into_iter().enumerate() {
         let (pre_dst, post_dst) = match f.bridge {
             Some(b) if Rc::ptr_eq(&b.ns, ns) => (f.dst, b.dst.as_slice()),
@@ -1435,7 +1494,11 @@ pub(crate) fn path_filter(
             let nft = ns.nft.borrow();
             (nft.has_filter(HOOK_PRE_ROUTING), nft.has_filter(hook))
         };
-        let mut mark = if Rc::ptr_eq(ns, me) { out_mark } else { 0 };
+        let mut mark = if idx == 0 && Rc::ptr_eq(ns, me) {
+            out_mark
+        } else {
+            0
+        };
         // What a namespace sends to itself over loopback also passes PREROUTING, as on Linux.
         // Chains ordered before NF_IP_PRI_NAT_DST (-100) see the pre-DNAT destination; chains at
         // or after -100 see the post-DNAT destination.
@@ -1471,8 +1534,8 @@ fn filter_steps<'a>(
     target: Option<&'a Rc<NetNs>>,
     bridge: Option<&'a BridgeHop>,
     src: [u8; 4],
-    dst: [u8; 4],
-    final_dst: [u8; 4],
+    (dst, final_dst): ([u8; 4], [u8; 4]),
+    init_dnated: bool,
 ) -> Vec<Step<'a>> {
     let mut steps = Vec::new();
     if let Some(bridge) = bridge {
@@ -1496,10 +1559,10 @@ fn filter_steps<'a>(
             return steps;
         };
         // A published port can DNAT back to the sender via the initial namespace.
-        if Rc::ptr_eq(target, me) && !(new_ns && dst != final_dst && local_v4(init, dst)) {
+        if Rc::ptr_eq(target, me) && !init_dnated {
             let lo = crate::nft::Iif {
                 index: 1,
-                name: b"lo".to_vec(),
+                name: me.lo.borrow().name.clone(),
                 addr: vec![127, 0, 0, 1],
             };
             return vec![Step::input(me, lo)];
@@ -1507,7 +1570,7 @@ fn filter_steps<'a>(
         if new_ns && !Rc::ptr_eq(target, init) {
             let on_link = crate::netdev::route_v4(me, dst).is_some_and(|e| e.gateway.is_none())
                 && !local_v4(init, dst);
-            if !on_link {
+            if init_dnated || !on_link {
                 steps.push(Step::forward(
                     init,
                     iif_facing(init, src),
@@ -1808,7 +1871,7 @@ fn hook_eval(
             return found(&|i| i.name.as_bytes() == &o[..]).unwrap_or((0, o.clone()));
         }
         if is_local(ns, &ip) {
-            return found(&|i| i.name == "lo").unwrap_or((1, b"lo".to_vec()));
+            return found(&|i| i.flags & IFF_LOOPBACK != 0).unwrap_or((1, b"lo".to_vec()));
         }
         let index = v4
             .then(|| crate::netdev::route_v4(ns, ip[..4].try_into().unwrap()))
@@ -1954,7 +2017,12 @@ fn ipv4_of(addr: &[u8]) -> Option<[u8; 4]> {
 /// scope id cleared).
 fn with_ipv4(addr: &[u8], ip: [u8; 4]) -> Vec<u8> {
     let mut out = addr.to_vec();
-    if family(addr) == Some(AF_INET) {
+    set_ipv4(&mut out, ip);
+    out
+}
+
+fn set_ipv4(out: &mut [u8], ip: [u8; 4]) {
+    if family(out) == Some(AF_INET) {
         out[4..8].copy_from_slice(&ip);
     } else {
         out[8..18].fill(0);
@@ -1964,7 +2032,6 @@ fn with_ipv4(addr: &[u8], ip: [u8; 4]) -> Vec<u8> {
             s.fill(0);
         }
     }
-    out
 }
 
 fn family(addr: &[u8]) -> Option<i32> {
@@ -1990,6 +2057,7 @@ pub(crate) fn configure(ns: &NetNs, cred: &Cred, req: &[u8]) -> Option<i32> {
     const NLM_F_EXCL: u16 = 0x200;
     const IFA_ADDRESS: u16 = 1;
     const IFA_LOCAL: u16 = 2;
+    const IFA_LABEL: u16 = 3;
     let ty = u16::from_le_bytes([req[4], req[5]]);
     if !matches!(ty, RTM_NEWLINK | RTM_SETLINK | RTM_NEWADDR | RTM_DELADDR) {
         return None;
@@ -2037,16 +2105,28 @@ pub(crate) fn configure(ns: &NetNs, cred: &Cred, req: &[u8]) -> Option<i32> {
             match (family, addr) {
                 (AF_INET, Some(a)) if a.len() == 4 && prefix <= 32 => {
                     let a: [u8; 4] = a.try_into().unwrap();
-                    let at = lo.v4.iter().position(|(x, _)| *x == a);
+                    let label = attrs
+                        .iter()
+                        .find(|(ty, _)| *ty == IFA_LABEL)
+                        .map(|(_, raw)| raw.split(|&c| c == 0).next().unwrap_or_default());
+                    if label.is_some_and(|l| l.len() >= IFNAMSIZ) {
+                        return Some(Errno::ERANGE.0);
+                    }
+                    let at = lo.v4.iter().position(|address| address.local == a);
                     match (ty, at) {
                         (RTM_NEWADDR, Some(_)) if excl => Errno::EEXIST.0,
                         (RTM_NEWADDR, Some(i)) => {
-                            lo.v4[i].1 = prefix;
+                            lo.v4[i].prefix = prefix;
+                            if let Some(label) = label {
+                                lo.v4[i].label = label.to_vec();
+                            }
                             0
                         }
                         (RTM_NEWADDR, None) => {
-                            lo.v4.push((a, prefix));
-                            0
+                            let label = label.unwrap_or(&lo.name).to_vec();
+                            let mut addr = Addr4::loopback(a, prefix, label);
+                            addr.scope = b[3];
+                            addr.insert(&mut lo.v4).err().map_or(0, |e| e.0)
                         }
                         (_, Some(i)) => {
                             lo.v4.remove(i);
@@ -2091,24 +2171,26 @@ pub(crate) fn interface_ioctl(
     const SIOCGIFNETMASK: u32 = 0x891b;
     const SIOCGIFMTU: u32 = 0x8921;
     const SIOCSIFMTU: u32 = 0x8922;
+    const SIOCSIFNAME: u32 = 0x8923;
     const SIOCGIFHWADDR: u32 = 0x8927;
     const SIOCGIFINDEX: u32 = 0x8933;
     const SIOCGIFTXQLEN: u32 = 0x8942;
     const ARPHRD_LOOPBACK: u16 = 772;
-    let name = ifr[..16].split(|&c| c == 0).next().unwrap_or_default();
     if request == SIOCGIFNAME {
         let index = i32::from_le_bytes(ifr[16..20].try_into().unwrap());
         if index != LO_INDEX as i32 {
             return Some(Err(Errno::ENODEV));
         }
         ifr[..16].fill(0);
-        ifr[..2].copy_from_slice(b"lo");
+        let lo = ns.lo.borrow();
+        ifr[..lo.name.len()].copy_from_slice(&lo.name);
         return Some(Ok(()));
     }
     let known = [
         SIOCGIFFLAGS,
         SIOCSIFFLAGS,
         SIOCSIFMTU,
+        SIOCSIFNAME,
         SIOCGIFADDR,
         SIOCGIFNETMASK,
         SIOCGIFMTU,
@@ -2119,14 +2201,23 @@ pub(crate) fn interface_ioctl(
     if !known.contains(&request) {
         return None;
     }
-    if name != b"lo" {
+    let (name, data) = ifr.split_at_mut(IFNAMSIZ);
+    let name = name.split(|&c| c == 0).next().unwrap_or_default();
+    let base = name.split(|&c| c == b':').next().unwrap_or_default();
+    if base != ns.lo.borrow().name {
         return Some(Err(Errno::ENODEV));
     }
     let lo_if = lo_interface(ns);
-    let data = &mut ifr[16..];
-    if matches!(request, SIOCSIFFLAGS | SIOCSIFMTU) {
+    if matches!(request, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFNAME) {
         if !cred.ns_capable(&ns.owner, cap::NET_ADMIN) {
             return Some(Err(Errno::EPERM));
+        }
+        if request == SIOCSIFNAME {
+            let new = data[..IFNAMSIZ - 1]
+                .split(|&c| c == 0)
+                .next()
+                .unwrap_or_default();
+            return Some(crate::netdev::rename_lo(ns, new));
         }
         let mut lo = ns.lo.borrow_mut();
         if request == SIOCSIFFLAGS {
@@ -2151,12 +2242,13 @@ pub(crate) fn interface_ioctl(
     match request {
         SIOCGIFFLAGS => data[..2].copy_from_slice(&(lo_if.flags as u16).to_le_bytes()),
         SIOCGIFADDR | SIOCGIFNETMASK => {
-            let Some(&(a, len)) = ns.lo.borrow().v4.first() else {
+            let lo = ns.lo.borrow();
+            let Some(a) = lo.v4.iter().find(|a| a.label == name) else {
                 return Some(Err(Errno::EADDRNOTAVAIL));
             };
-            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            let mask = u32::MAX.checked_shl(32 - u32::from(a.prefix)).unwrap_or(0);
             let value = if request == SIOCGIFADDR {
-                a
+                a.local
             } else {
                 mask.to_be_bytes()
             };
@@ -2176,13 +2268,13 @@ pub(crate) fn lo_interface(ns: &NetNs) -> Interface {
     let mut addrs: Vec<(i32, Vec<u8>, u8)> = lo
         .v4
         .iter()
-        .map(|(a, len)| (AF_INET, a.to_vec(), *len))
+        .map(|a| (AF_INET, a.local.to_vec(), a.prefix))
         .collect();
     if lo.v6 {
         addrs.push((AF_INET6, LOOPBACK6.to_vec(), 128));
     }
     Interface {
-        name: "lo".into(),
+        name: String::from_utf8_lossy(&lo.name).into_owned(),
         index: LO_INDEX,
         flags: if lo.up {
             IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP
@@ -2201,7 +2293,8 @@ pub(crate) fn lo_interface(ns: &NetNs) -> Interface {
 pub(crate) fn set_up(lo: &mut Loopback, up: bool) {
     if up && !lo.up {
         if lo.v4.is_empty() {
-            lo.v4.push(([127, 0, 0, 1], 8));
+            lo.v4
+                .push(Addr4::loopback([127, 0, 0, 1], 8, lo.name.clone()));
         }
         lo.v6 = true;
     } else if !up {
@@ -2215,11 +2308,11 @@ pub(crate) fn set_up(lo: &mut Loopback, up: bool) {
 pub(crate) fn ifconf(ns: &NetNs) -> Vec<u8> {
     let lo = ns.lo.borrow();
     let mut out = Vec::new();
-    for (a, _) in lo.v4.iter().filter(|_| lo.up) {
+    for a in lo.v4.iter().filter(|_| lo.up) {
         let mut r = [0u8; 40];
-        r[..2].copy_from_slice(b"lo");
+        r[..a.label.len()].copy_from_slice(&a.label);
         r[16..18].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-        r[20..24].copy_from_slice(a);
+        r[20..24].copy_from_slice(&a.local);
         out.extend_from_slice(&r);
     }
     out
@@ -2658,6 +2751,121 @@ mod tests {
         remove_binding(&n, id_u);
     }
 
+    #[test]
+    fn port_indexes_keep_insertion_order_and_device_priority_after_removal() {
+        let n = ns();
+        let ip = [127, 1, 2, 1];
+        let dst = v4([127, 0, 0, 1], 7000);
+        for (proto, reuseport) in [
+            (crate::net::IPPROTO_TCP, true),
+            (crate::net::IPPROTO_UDP, false),
+        ] {
+            let bind =
+                |guest, host| bind_listener(&n, proto, guest, BindAddr::AnyV4, false, ip, host);
+            let unrelated = bind(6999, 40999);
+            let older = bind(7000, 41000);
+            let newer = bind(7000, 41001);
+            remove_binding(&n, unrelated);
+            for id in [older, newer] {
+                set_reuse(&n, id, reuseport, true);
+            }
+            let req = BindReq {
+                proto,
+                guest_port: 7000,
+                addr: BindAddr::AnyV4,
+                v6only: false,
+                reuseport,
+                reuseaddr: !reuseport,
+                euid: 0,
+                bound_dev_if: 0,
+            };
+            assert_eq!(shared_host_port(&n, &req, ip), Some(41001));
+            assert_eq!(resolve_target(&n, proto, &dst), Some((ip, 41001)));
+            set_bound_dev(&n, older, LO_INDEX as i32);
+            assert_eq!(resolve_target(&n, proto, &dst), Some((ip, 41000)));
+            remove_binding(&n, older);
+            assert_eq!(resolve_target(&n, proto, &dst), Some((ip, 41001)));
+            remove_binding(&n, newer);
+            let b = n.listeners.borrow();
+            assert!(
+                b.by_guest_port.is_empty() && b.by_host_port.is_empty() && b.entries.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_lookup_prefers_live_exact_and_expires_linger_between_prunes() {
+        let n = ns();
+        let udp = crate::net::IPPROTO_UDP;
+        let ip = [127, 1, 2, 2];
+        let addr = BindAddr::V4([127, 0, 0, 2]);
+        let key = (udp, ip, 41000);
+        let older = bind_listener(&n, udp, 7000, addr, false, ip, 41000);
+        let newer = bind_listener(&n, udp, 7001, addr, false, ip, 41000);
+        assert!(n.listeners.borrow().unique_udp_host_ip(7000));
+        let wide = add_binding(
+            &n,
+            7000,
+            NewBinding {
+                proto: udp,
+                addr: BindAddr::AnyV4,
+                v6only: false,
+                reuseaddr: true,
+                reuseport: false,
+                euid: 0,
+                bound_dev_if: 0,
+                listening: true,
+                accepted: false,
+                host_ip: [0; 4],
+                host_port: 41000,
+                wide: true,
+            },
+        );
+        assert!(!n.listeners.borrow().unique_udp_host_ip(7000));
+        assert_eq!(lookup_host(&n, udp, ip, 41000), Some((7001, addr)));
+        remove_binding(&n, newer);
+        assert!(!n.listeners.borrow().linger.contains_key(&key));
+        assert_eq!(lookup_host(&n, udp, ip, 41000), Some((7000, addr)));
+        remove_binding(&n, older);
+        assert_eq!(
+            lookup_host(&n, udp, ip, 41000),
+            Some((7000, BindAddr::AnyV4))
+        );
+        remove_binding(&n, wide);
+        assert_eq!(lookup_host(&n, udp, ip, 41000), Some((7000, addr)));
+
+        {
+            let mut b = n.listeners.borrow_mut();
+            let first = b.released.front_mut().unwrap();
+            assert_eq!(first.1, key);
+            first.0 -= LINGER;
+            let expired = first.0;
+            b.linger.get_mut(&key).unwrap().released = expired;
+        }
+        assert_eq!(lookup_host(&n, udp, ip, 41000), None);
+        let other = bind_listener(&n, udp, 7002, addr, false, ip, 41002);
+        remove_binding(&n, other);
+        assert!(!n.listeners.borrow().linger.contains_key(&key));
+        assert_eq!(
+            lookup_host(&n, udp, ip, 41000),
+            Some((7000, BindAddr::AnyV4))
+        );
+
+        // An expired FIFO entry for a reused endpoint must not remove its new reverse mapping.
+        let rebound = bind_listener(&n, udp, 7000, addr, false, ip, 41002);
+        assert!(!n.listeners.borrow().unique_udp_host_ip(7000));
+        remove_binding(&n, rebound);
+        {
+            let mut b = n.listeners.borrow_mut();
+            for (time, _) in b.released.iter_mut().take(2) {
+                *time -= LINGER;
+            }
+        }
+        let last = bind_listener(&n, udp, 7003, addr, false, ip, 41003);
+        remove_binding(&n, last);
+        assert_eq!(lookup_host(&n, udp, ip, 41002), Some((7000, addr)));
+    }
+
     /// Ephemeral binds avoid aliasing explicit guest ports, block conflicting explicit binds until
     /// released, and reverse lookups preserve both guest port and bound virtual address across
     /// the 10 s linger window.
@@ -2860,7 +3068,10 @@ mod tests {
             Err(Errno::EADDRNOTAVAIL)
         );
         up(&ns);
-        assert_eq!(ns.lo.borrow().v4, [([127, 0, 0, 1], 8)]);
+        assert_eq!(
+            ns.lo.borrow().v4,
+            [Addr4::loopback([127, 0, 0, 1], 8, b"lo".to_vec())]
+        );
         assert_eq!(
             th(&ns, &v4([127, 0, 0, 1], 80), Use::Reach, false).unwrap(),
             v4([127, 1, 2, 1], 80)
@@ -2968,14 +3179,14 @@ mod tests {
             th(&ns, &v4([127, 0, 0, 253], 80), Use::Bind, false),
             Ok(v4([127, 1, 2, 253], 80))
         );
-        ns.lo.borrow_mut().v4 = vec![([127, 0, 0, 1], 24)];
+        ns.lo.borrow_mut().v4[0].prefix = 24;
         let outside = v4([127, 0, 1, 1], 80);
         assert!(th(&ns, &outside, Use::Bind, false).is_ok());
         assert_eq!(
             th(&ns, &outside, Use::Reach, false),
             Err(Errno::ENETUNREACH)
         );
-        ns.lo.borrow_mut().v4 = vec![([127, 0, 0, 1], 8)];
+        ns.lo.borrow_mut().v4[0].prefix = 8;
 
         let tcp = crate::net::IPPROTO_TCP;
         let listeners = [([127, 0, 1, 1], 49101), ([127, 1, 2, 3], 49102)];
@@ -3488,6 +3699,96 @@ mod tests {
             !to_host(&w2, &init, &v4([127, 0, 3, 1], 8080), Use::Reach, false)
                 .unwrap()
                 .isolated
+        );
+    }
+
+    #[test]
+    fn published_port_hairpin_clears_output_mark() {
+        use crate::nft::{HOOK_LOCAL_OUT, HOOK_PRE_ROUTING, Outcome, tests::*};
+
+        let mut kernel = crate::kernel::Kernel::new(crate::process::Tier::Interpreter);
+        let init = kernel.init_ns.net.clone();
+        let me = kernel.new_net_ns(crate::cred::UserNs::init()).unwrap();
+        let gateway = [10, 80, 0, 1];
+        let local = [10, 80, 0, 2];
+        crate::netdev::test_dev(&init, "br0", gateway, 24, None);
+        crate::netdev::test_dev(&me, "eth0", local, 24, Some(gateway));
+
+        let chain = |name, hook| chain_msg(2, b"t", name, Some((hook, 0, b"filter")));
+        let rule = |name, exprs: &[Vec<u8>]| rule_msg(2, b"t", name, exprs);
+        let marked_rule = |name, mark, then: &[Vec<u8>]| {
+            rule(name, &[match_mark(mark).as_slice(), then].concat())
+        };
+        for (ns, msgs) in [
+            (
+                &init,
+                vec![
+                    table_msg(2, b"t"),
+                    chain(b"pre", HOOK_PRE_ROUTING),
+                    marked_rule(b"pre", 7, &[drop_expr()]),
+                    rule(b"pre", &set_mark(9)),
+                    chain(b"fwd", HOOK_FORWARD),
+                    marked_rule(b"fwd", 0, &[drop_expr()]),
+                    chain_msg(2, b"t", b"nat", Some((HOOK_PRE_ROUTING, -100, b"nat"))),
+                    rule(b"nat", &dnat_to(local, 80)),
+                ],
+            ),
+            (
+                &me,
+                vec![
+                    table_msg(2, b"t"),
+                    chain(b"out", HOOK_LOCAL_OUT),
+                    rule(b"out", &set_mark(7)),
+                    chain(b"pre", HOOK_PRE_ROUTING),
+                    marked_rule(b"pre", 0, &set_mark(3)),
+                    chain(b"in", HOOK_LOCAL_IN),
+                    marked_rule(b"in", 3, &[reject_rst()]),
+                    marked_rule(b"in", 7, &[drop_expr()]),
+                ],
+            ),
+        ] {
+            assert!(crate::nft::handle(ns, &Cred::root(), &batch(&msgs), &peer()).is_empty());
+        }
+        let world = kernel.world();
+        let there = v4(local, 80);
+        let flow = Flow {
+            proto: 6,
+            vaddr: Some(local),
+            sport: 40000,
+            dst: &there,
+            bridge: None,
+            origs: &[],
+            there: &there,
+            uid: 0,
+            gid: 0,
+            established: false,
+            mark: 1,
+        };
+        for ip in [gateway, [192, 0, 2, 1]] {
+            let dst = v4(ip, 8080);
+            let mapped = to_host(&world, &me, &dst, Use::Reach, false).unwrap();
+            let entered = entering(&world, &me, &mapped, &dst).unwrap();
+            assert!(Rc::ptr_eq(&entered, &init));
+            let NatResult::Dnat(translated) =
+                prerouting_nat(&me, &entered, 6, 40000, &dst, None).unwrap()
+            else {
+                panic!("expected published-port DNAT");
+            };
+            assert_eq!(translated, there);
+            let hairpin = Flow {
+                dst: &dst,
+                there: &translated,
+                origs: &[(init.id, dst.clone())],
+                ..flow
+            };
+            assert_eq!(
+                path_filter(&world, &me, Some(&me), &hairpin),
+                (Outcome::Reject(Errno::ECONNREFUSED.0), false)
+            );
+        }
+        assert_eq!(
+            path_filter(&world, &me, Some(&me), &flow),
+            (Outcome::Drop, false)
         );
     }
 

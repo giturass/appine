@@ -187,12 +187,13 @@ pub(crate) struct NetNs {
 
 /// The state of lo in a new network namespace: initially down and without addresses (Linux's
 /// `loopback_net_init`).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Loopback {
+    pub name: Vec<u8>,
     /// `IFF_UP`.
     pub up: bool,
-    /// IPv4 addresses and prefix lengths.
-    pub v4: Vec<([u8; 4], u8)>,
+    /// IPv4 addresses and their interface labels.
+    pub v4: Vec<crate::netdev::Addr4>,
     /// Has ::1 (added automatically when lo comes up, Linux's addrconf).
     pub v6: bool,
     /// The MTU set (`SIOCSIFMTU`), 65536 by default.
@@ -201,6 +202,19 @@ pub(crate) struct Loopback {
     /// are bound there ([`crate::netns`]), and datagrams sent to these ports of the virtual
     /// addresses (replies to them) must be delivered there.
     pub self_udp: Vec<u16>,
+}
+
+impl Default for Loopback {
+    fn default() -> Self {
+        Self {
+            name: b"lo".to_vec(),
+            up: false,
+            v4: Vec::new(),
+            v6: false,
+            mtu: None,
+            self_udp: Vec::new(),
+        }
+    }
 }
 
 /// A namespace (Linux's `struct ns_common`). Open namespace files and namespace files bind-mounted

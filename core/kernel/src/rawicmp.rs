@@ -607,6 +607,7 @@ pub(crate) fn before_io(k: &Kernel, sock: &Rc<RefCell<Socket>>) -> Option<Rc<Ref
     let _ = tap.borrow_mut().add_source(sock, fd, family, true);
     if let Socket::Inet(s) = &mut *sock.borrow_mut() {
         s.udp_tap = Some(tap.clone());
+        s.sync_fast();
     }
     Some(tap)
 }
@@ -628,6 +629,7 @@ pub(crate) fn untap(sock: &Rc<RefCell<Socket>>) {
     let _ = appine_hal::net::setsockopt(fd, level, name, &i32::from(guest).to_le_bytes());
     if let Socket::Inet(s) = &mut *sock.borrow_mut() {
         s.udp_tap = None;
+        s.sync_fast();
     }
 }
 
@@ -1470,6 +1472,7 @@ mod tests {
         inet.raw = true;
         inet.proto = IPPROTO_ICMP;
         inet.icmp = Some(RawIcmp::new(AF_INET, tap.clone()));
+        inet.sync_fast();
         let sock = Rc::new(RefCell::new(Socket::Inet(inet)));
         register(&tap, &sock, fd, AF_INET);
         (tap, sock, fd)

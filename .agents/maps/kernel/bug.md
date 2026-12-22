@@ -1,9 +1,9 @@
 # kernel/bug Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/bug.md` for the paired decision history (not yet created; decisions from before the split are D29, D38, D56, and the bug-containment, watchdog and test-hook parts of D14, D18 and D53 in `.agents/decisions/kernel/process.md`).
+> See `.agents/decisions/kernel/bug.md` for the paired decision history (decisions from before the split are D29, D38, D56, and the bug-containment, watchdog and test-hook parts of D14, D18 and D53 in `.agents/decisions/kernel/process.md`).
 >
-> Verified: 2026-11-21 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
+> Verified: 2026-12-17 (full refresh: 12 claims independently verified — 11 confirmed, 1 partial patched, 0 refuted)
 
 ## Responsibilities
 
@@ -13,152 +13,149 @@ long holds of the big kernel lock:
 - panic containment (`bug::catch`, `bug::host_call`, panic hook) so a kernel-layer panic or engine
   `Exit::HostFault` ends only the affected guest process with `SIGSEGV` (or returns a host error)
   when containment is enabled;
-- kill reports (`Kernel::kills`, `Machine::take_kills`) recording both internal bugs (with panic
-  location, recent kernel log lines and top unimplemented paths) and OOM kills for the host app;
-- the BKL watchdog (`Watchdog`, `Hold`, `HoldSample`, `Entry`, `Doing`, `Machine::stall`) that
-  samples BKL holds without taking the BKL, reports stalls to stderr and the host, and drains
-  end-of-hold records into the kernel log in FIFO order;
+- kill reports (`Kernel::kills`, `Machine::take_kills`, `Machine::restore_kills`) recording both
+  internal bugs (with panic location, recent kernel log lines, and top unimplemented paths) and OOM
+  kills for the host app;
+- the BKL watchdog (`Watchdog`, `Hold`, `HoldInfo`, `HoldSample`, `Entry`, `Doing`,
+  `Machine::stall`) that samples BKL holds without taking the BKL, reports stalls to stderr and the
+  host, and drains end-of-hold records into the kernel log in FIFO order;
 - debug / `test-hooks` fault-injection syscall (`0xa991`) and test switches (`trap`, `fails`,
-  `host_refuses_tcp_filters`).
+  `host_call_armed`, `host_refuses_tcp_filters`).
 
-Root: `core/kernel/src/bug.rs`, `core/kernel/src/watchdog.rs`, `Hold`/`HoldSample`/`Entry`/
-`Doing`/`doing`/`done` in `core/kernel/src/kernel.rs`, `Machine::take_kills` and `Machine::stall`
-in `core/kernel/src/machine.rs`, and the `TEST_SYSCALL` (`0xa991`) dispatch arm in
-`core/kernel/src/syscall/mod.rs`.
+Root: `core/kernel/src/bug.rs`, `watchdog.rs`, `Hold`/`HoldInfo`/`HoldSample`/`Entry`/`Doing`/
+`doing`/`done` in `kernel.rs`, `Machine::take_kills`, `Machine::restore_kills`, and
+`Machine::stall` in `machine.rs`, and the `TEST_SYSCALL` (`0xa991`) dispatch arm in
+`syscall/mod.rs`.
 
-Outside the module: BKL acquisition/release, task/group exit, syscall dispatch and the run loop
+Outside the module: BKL acquisition/release, task/group exit, syscall dispatch, and the run loop
 (`kernel/process`); `Machine` lifecycle starting and stopping the watchdog (`kernel/boot`);
 engine fault guard producing `Exit::HostFault` (`engine`, `engine/dbt`); OOM victim selection
 calling `bug::record_kill` (`kernel/oom`); kernel log storage and `stub::top` (`kernel/signal`);
-host polling, in-tab messages and notifications (`android/service`, `android/reports`,
-`android/native`).
+lock-free console panic checks (`kernel/tty`); host polling, in-tab messages, and notifications
+(`android/service`, `android/reports`, `android/native`).
 
 ## Key types
 
-- `KillReport` / `KillReason` (`Bug`, `OutOfMemory`) — queued on `Kernel::kills` (at most 32,
-  oldest dropped), carrying pid, comm, controlling console number when on an app console, and the
-  reason payload.
-- `Hold` — one cache-line (`#[repr(C, align(64))]`) written by each holder on taking the BKL: the
-  `held` hint, wrapping acquisition `count`, holder's `host_tid`, and its guest thread's `Entry`
-  (`tid`, `tgid`, `comm`, `Doing`, `pc`); `HoldSample` — one lock-free read of it.
+- `KillReport` / `KillReason` (`Bug`, `OutOfMemory`) — queued on `Kernel::kills` (at most
+  `MAX_KILLS = 32`, oldest dropped), carrying `pid`, `comm`, optional `console`, and reason payload.
+- `Hold` (`#[repr(C, align(64))]`) & `HoldInfo` (`#[repr(C, align(64))]`) — `Hold::held:
+  AtomicBool` sits on its own 64-byte cache line away from `HoldInfo` (`count`, `host_tid`, `tid`,
+  `tgid`, `comm: [AtomicU64; 2]`, `doing: AtomicU64`, `pc: AtomicU64`) so BKL spinners polling
+  `held` do not false-share with `Hold::record` stores; `HoldSample` — one lock-free read of `Hold`.
 - `Entry` / `Doing` (`Nothing`, `Start`, `Syscall(u64)`, `Fault`, `Kick`, `Exception`, `Exit`) —
   thread-local record of what a guest thread entered the kernel for, updated by `kernel::doing` /
   `kernel::done`.
 - `watchdog::Watchdog` — owns the `bkl-watchdog` thread for one kernel, stopped and joined last in
   `Drop for Machine`.
-- `watchdog::Stall` — a hold reported as too long: monotonic `id` per kernel, elapsed `seconds`,
-  the report line, and the ended kernel-log record once the hold finishes.
-- `Trap` (debug / `test-hooks` only) — planted one-shot fault points armed by syscall `0xa991`.
+- `watchdog::Stall` — reported stall: monotonic `id` per kernel, elapsed `secs`, `report`, and
+  `ended: Option<String>` once finished.
+- `Trap` — 8 one-shot fault/failure points (`Start`, `Exit`, `Timers`, `HostCall`, `Finish`,
+  `Fast`, `FutexWait`, `ThreadStart`); `Trap` and `trap`/`trap_finish`/`fails`/`host_call_armed`/
+  `host_refuses_tcp_filters` compile unconditionally (no-op / `false` outside `debug_assertions` or
+  `feature = "test-hooks"`, where the backing statics and `test_hook` syscall handler are gated),
+  with `Trap::ThreadStart` acting as an `EAGAIN` error-injection point via `fails()` rather than a
+  panic fault point.
 
 ## Public entry points
 
-- **Containment and kills**: `bug::contain`, `bug::catch`, `bug::host_call`, `bug::kill`,
-  `bug::kill_process`, `bug::record_kill` (also called by `kernel/oom`), `bug::report`,
-  `bug::install_panic_hook`.
-- **BKL holder tracking and watchdog**: `kernel::doing`, `kernel::done`, `Hold::sample`,
-  `Watchdog::start` (called by `Machine::start`, `kernel/boot`).
-- **Host-facing** (`Machine`): `take_kills`, `stall` (returns latest `Stall` without taking the
-  BKL).
-- **Test hooks** (debug and `test-hooks` builds): syscall `0xa991` (`bug::TEST_SYSCALL` →
-  `bug::test_hook`), `bug::trap`, `bug::trap_finish`, `bug::fails`,
-  `bug::host_refuses_tcp_filters`.
+- Containment and kills: `bug::{contain, catch, host_call, kill, kill_process, record_kill,
+  report, install_panic_hook}`.
+- BKL holder tracking and watchdog: `kernel::{doing, done}`, `Hold::sample`, `Watchdog::start`
+  (called by `Machine::start_kernel`).
+- Host-facing (`Machine`): `take_kills`, `restore_kills`, `poll` (drains `kills` under BKL), and
+  `stall` (reads `Shared::stall` without the BKL).
+- Test hooks (debug and `test-hooks` builds; `false`/no-op otherwise): syscall `0xa991`
+  (`bug::TEST_SYSCALL` -> `bug::test_hook`), `bug::{trap, trap_finish, fails, host_call_armed,
+  host_refuses_tcp_filters}`.
 
 ## Data flow / lifecycle
 
 ### Kernel bugs and kill reports
 
-- Containment (`bug::contain`) is on with `APPINE_ON_BUG=kill`, off with `abort`, and otherwise on
-  in release builds and off in debug builds. `catch` runs kernel code under `catch_unwind`; with
-  containment off a panic aborts the host process (`appine: internal error, aborting`).
-- Where a panic is caught and what it ends: every entry of a guest thread into the kernel, thread
-  start and each step of thread exit end that thread's process (in `task::exit`'s first stage, a
-  second `bug::catch` salvages idempotent `vfork` completion and `remove_user` before the kill);
-  each step of process finish is only reported and the next step goes on; the timer thread's
-  handling of one process's timers ends that process, while a panic in the memory-limit check or
-  signal-driven I/O turns that feature off; `host_call` around `Machine` methods and the library's
-  other public functions makes the call return an error (a console's call also hangs up that
-  console). Taking the BKL after a caught panic ignores its poison flag (`Shared::lock`,
-  `kernel/process`). An engine host fault (`Exit::HostFault`) ends the process the same way.
-- `kill` (a thread's own bug) and `kill_process` (the timer thread's) write one report line to
-  stderr (pid, comm, the thread and its last guest pc for `kill`, what failed, and the panic's
-  message and location) and to the kernel log at `KERN_ERR`, one record per line, record a kill
-  report, and end the whole thread group with `SIGSEGV` (no core dump). The panic hook
-  (`install_panic_hook`, once per host process, chained to the previous hook) keeps each thread's
-  latest panic message (up to 1000 bytes) and location for that report.
-- Kill reports (`Kernel::kills`, at most 32, the oldest dropped) carry the pid, comm, the console
-  number when the process's controlling terminal is one of the app's consoles, and the reason:
-  `Bug` (the report, the 10 kernel log records before it plus itself, and the most-reached
-  unimplemented paths from `stub::top`) or `OutOfMemory` (from the OOM killer, `kernel/oom`). The
-  host takes them with `Machine::take_kills` (`android/service`, `android/reports`).
-- Test hooks exist only in debug builds and with the `test-hooks` feature, and answer `ENOSYS`
-  unless `APPINE_TEST_HOOKS=1`. Syscall `0xa991` with `what` 1 to 14 panics at once, points a page
-  at an inaccessible host page so the engine faults on the host, or plants a panic that fires once
-  (`trap`) at the thread's exit, the next thread start, the next timer handling, the next host
-  call, a step of process finish, right after releasing the BKL, the next no-BKL syscall or a futex
-  wait; it can also act as if the host's wall clock jumped, hold the BKL for `addr` milliseconds
-  for the watchdog's tests, make the next host thread for a guest thread fail to be created
-  (`fails`: `task::start` returns `EAGAIN` for a clone or a host spawn), or, until turned off again
-  (`addr` 0), act as a host that refuses `SO_ATTACH_FILTER` on TCP sockets
-  (`host_refuses_tcp_filters`, read by `kernel/net`). Any other `what` is `EINVAL`.
+- `bug::contain` is enabled by `APPINE_ON_BUG=kill`, disabled by `abort`, and defaults to `!cfg!
+  (debug_assertions)`. `bug::catch` runs closures under `catch_unwind`; when containment is off, a
+  panic calls `std::process::abort()` (`appine: internal error, aborting`).
+- Panic isolation by caller: guest kernel entries, thread start, and each `task::exit` stage end
+  the offending process (in `task::exit`'s first stage, a nested `bug::catch` salvages `vfork`
+  completion and `remove_user` before killing); `process::finish_group` stages and `Bkl::drop`
+  hooks (hangup, IPC collect, wakeup flush) report only and continue; `machine::timers` kills only
+  the owning process on per-group timer panics while disabling `oom.limit`, `fasync`, `ex_gates`,
+  or `aio_polls` on global-step panics; `bug::host_call` around `Machine` methods and store-host
+  APIs returns `None`/error (`on_console` and `on_console_unlocked` also close the console on panic,
+  sending `SIGHUP`). `Shared::lock` ignores mutex poisoning (`PoisonError::into_inner`). Engine
+  `Exit::HostFault` ends the process via `bug::kill`.
+- `kill` (on-thread, sets `task.killed`) and `kill_process` (off-thread, e.g. timers) format one
+  report line (with `LAST_PANIC` truncated to `PANIC_MESSAGE_MAX = 1000` plus `file:line` from
+  `install_panic_hook`), print to stderr, write each line at `KERN_ERR` into `k.klog`, collect
+  `LOG_BEFORE = 10` preceding klog lines + the report and `stub::top(k)`, record a `KillReason::Bug`
+  in `k.kills` (using `try_borrow`/`try_borrow_mut` on `group`, `klog`, and `kills`), and end the
+  process via `signal::group_exit` with `SIGSEGV` (`core_dumped: false`).
+- `Machine::take_kills` and `Machine::poll` drain `k.kills`; `Machine::restore_kills` prepends
+  drained reports back to `k.kills` if JNI marshalling fails.
+- Test hooks (`debug` or `test-hooks` feature; `ENOSYS` unless `APPINE_TEST_HOOKS=1`): `what` 1–14
+  injects immediate panic (1), inaccessible page mapping (`mm.break_page` + `tlb_flush`, 2),
+  one-shot `Trap::{Exit, Start, Timers, HostCall, Finish(addr != 0), Fast, FutexWait, ThreadStart}`
+  (3–7, 9–10, 13; case 6 also calls `request_wake()` and `wake_all_consoles()` so lock-free
+  `TtyOutput::read_blocking` callers observe `host_call_armed()`), panic inside `Cx::unlocked`
+  with a `MustHoldBkl` abort check on unwind (8), synthetic `clock_jumped` (11), BKL sleep for
+  `addr` ms (12), and persistent `REFUSE_TCP_FILTERS` toggle (14). Other `what` values (including
+  `what == 7 && addr == 0`) return `EINVAL`.
 
 ### BKL watchdog
 
-- A guest thread records what it is in the kernel for in a thread-local `Entry` (`kernel::doing`):
-  starting, a syscall number (low 56 bits of x8), a memory fault, a kick, another exception, or
-  ending; with its tid, tgid, comm and pc at that entry. It is set before each BKL-path entry (and
-  before the fast path's panic kill), kept across the BKL re-takes inside that entry, and cleared
-  when the host thread finishes the guest thread (`kernel::done`). Threads running no guest thread
-  (the timer thread, host calls, the watchdog) record none.
-- `Machine::start` (`kernel/boot`) starts a host thread `bkl-watchdog` that never takes the BKL to
-  look: every fifth of the threshold (10 s; `APPINE_BKL_WATCHDOG` in seconds, 0 turns it off) it
-  samples `Hold`; the same sample (count, host tid, entry) seen for the threshold is one hold that
-  lasted too long. A sample torn by a new holder differs and only looks like another hold.
-- On reaching the threshold, without the BKL: one line on stderr naming the guest process (pid and
-  comm), thread, what it entered for and its pc, or else the host thread, plus the holder's host
-  thread name and activity (running, in host syscall n, or its scheduler state); the same line
-  becomes the latest `Stall` (ids count from 1 per kernel; seconds updated at each look).
-- When a later look sees the lock free or another hold: at once a line naming the holder and the
-  total seconds on stderr and in the `Stall`, and the same line queued for a single on-demand
-  thread (`bkl-watchdog-log`) that drains queued records as `KERN_ERR` entries in FIFO order once
-  it gets the BKL, so the watchdog goes on looking, and reports the next hold, while that holder
-  keeps it (a panic writing it is only reported; when the thread cannot start the queued records
-  are dropped). Durations count from the first look, so they are right to within one look. Nothing
-  is ended.
-- `Machine::stall` returns the latest `Stall` without the BKL; the watchdog is stopped and joined
-  last in `Drop for Machine` (`kernel/boot`).
+- Guest threads record `Entry { tid, tgid, comm, doing, pc }` in TLS `DOING` via `kernel::doing`
+  before BKL entries (and fast-path panic kills) and clear it via `kernel::done` on thread exit.
+  `Hold::record` caches `HOST_TID` in TLS and stores `HoldInfo` fields followed by wrapping `count`
+  with `Ordering::Relaxed` on each BKL acquisition. Non-guest threads record `Entry::NONE`.
+- `Watchdog::start` spawns `bkl-watchdog` (threshold `10 s`, or `APPINE_BKL_WATCHDOG` seconds; `0`
+  disables), polling every `threshold / 5` (`park_timeout`): if `Hold::sample()` returns the same
+  `(count, host_tid, entry)` for `>= threshold`, it formats a stall line using
+  `appine_hal::thread_activity(host_tid)` without taking the BKL, prints to stderr, and stores
+  `Stall` (`id` starting at 1) in `Shared::stall`. Torn samples across holder changes differ and
+  reset tracking.
+- When `Hold::sample()` later sees the lock free or a different hold, `Watchdog` prints the total
+  duration, updates `Stall::{secs, ended}`, and enqueues the line onto `PendingLog`, spawning an
+  on-demand `bkl-watchdog-log` thread (if none is running) to drain lines into `k.klog` at
+  `KERN_ERR` in FIFO order under the BKL (`bug::catch`ed; clears queue if thread spawn fails).
+- `Machine::stall` reads `Shared::stall` without taking the BKL; `Drop for Machine` stops and joins
+  the watchdog last (`Watchdog::stop`).
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/process` (BKL acquisition writes `Hold`, task run loop / exit / `finish_group` call
-  `doing`/`done` and `bug::catch`/`kill`/`fails`, syscall dispatch routes `0xa991`).
-- `kernel/boot` (`Machine::start` starts `Watchdog`, `Drop for Machine` stops it last,
-  `bug::host_call` wraps host calls).
-- `kernel/time` (timer thread uses `bug::catch` and `bug::kill_process`), `kernel/oom`
-  (`bug::record_kill`), `kernel/store` (`bug::catch`), `kernel/net` (`host_refuses_tcp_filters`).
+- `kernel/process`: BKL acquisition calls `Hold::record`; run loop, exit, and `finish_group` call
+  `doing`/`done` and `bug::{catch, kill, fails, trap_finish}`; syscall dispatch routes `0xa991`.
+- `kernel/boot`: `Machine::start_kernel` installs panic hook and starts `Watchdog`; `Drop for
+  Machine` stops it last; `bug::host_call` wraps host calls.
+- `kernel/time`: `machine::timers` uses `bug::{catch, kill_process, report, trap}`.
+- `kernel/oom`: `bug::record_kill`; `kernel/store-host`: `bug::host_call`; `kernel/tty`:
+  `bug::host_call_armed` and `trap(Trap::HostCall, HOST)`; `kernel/net`: `host_refuses_tcp_filters`.
 - Hosts (`android/native`, `android/service`, `android/reports`, `harness/cli`): `take_kills`,
-  `stall`, `install_panic_hook`.
+  `restore_kills`, `poll`, `stall`.
 
 ### Outbound
 
-- `kernel/process` (`Shared::lock`, `Kernel`, `ThreadGroup`, `Task`, `force_fatal` via
-  `kernel/signal`).
-- `kernel/signal` (`klog::printk`, `stub::top`, `force_fatal`).
-- `appine_hal`: host thread activity and name for watchdog reports; `std::panic::catch_unwind`,
-  `std::thread`.
+- `kernel/process`: `Shared::{lock, hold, stall, wake_all_consoles}`, `Kernel`, `ThreadGroup`,
+  `Task`, `bkl_held`, `request_wake`.
+- `kernel/signal`: `klog::printk`, `stub::top`, `signal::group_exit`.
+- `kernel/time`: `itimer::clock_jumped` (test hook 11); `kernel/procfs`: `pseudo::comm_str`.
+- `hal` / `std`: `appine_hal::{gettid, thread_activity}`, `std::panic`, `std::thread`.
 
 ## Invariants and gotchas
 
-- `Hold` is written on every BKL acquisition (`kernel/process`): anything added to it must stay on
-  its cache line and cost a plain relaxed store, or every syscall pays. A thread that takes the
-  BKL outside an entry after running guest code (the run loop's translator re-attach) is attributed
-  to its previous entry.
-- `Machine::stall` and the `bkl-watchdog` sampling loop must never take the BKL, so they remain
-  responsive while a hold is stuck; end-of-hold kernel logging runs asynchronously on the single
-  `bkl-watchdog-log` drainer thread.
-- Test hooks such as `REFUSE_TCP_FILTERS` (`what = 14`) persist process-wide until explicitly
-  turned off (`addr = 0`), so tests must reset them before later sockets in the same run.
+- `Hold::held` must remain on a separate 64-byte cache line from `HoldInfo` (`offset_of!(Hold, info)
+  >= 64`, `size_of::<HoldInfo>() <= 64`), and `Hold::record` must use plain relaxed stores so BKL
+  acquisition and spinning stay fast. A BKL taken outside an entry after guest execution (e.g.
+  run-loop translator re-attach) retains the thread's previous `DOING` entry.
+- `Machine::stall` and `bkl-watchdog` must never acquire the BKL; end-of-hold klog writes run
+  asynchronously on `bkl-watchdog-log`.
+- `test_hook` case 14 (`REFUSE_TCP_FILTERS`) persists process-wide until cleared (`addr = 0`), and
+  case 8 (`Cx::unlocked` panic) aborts the host process if unwinding exits `unlocked` without
+  re-acquiring the BKL.
+- `Machine::kill_all` / `Machine::on_console_unlocked` and `kernel/tty`'s `TtyOutput::read_blocking`
+  rely on `test_hook` case 6 calling `wake_all_consoles()` so parked lock-free console readers wake
+  to observe `host_call_armed()`.
 
 ## Open questions
 

@@ -333,6 +333,35 @@ fn host_calls_survive_kernel_bugs() {
             "{tier:?}"
         );
         assert_eq!(read_all(&machine, id).1, Err(Errno::ENOENT), "{tier:?}");
+        // Same for the run-state reader when it is already parked before the hook fires
+        let id = machine.open_console(24, 80).unwrap();
+        let (pid, run_read) = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut buf = [0u8; 256];
+                machine.read_console_run_state(id, &mut buf, None)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let pid = machine
+                .spawn(
+                    &path(&program),
+                    &argv("host-call-then-read"),
+                    &[],
+                    Stdio::Console(id),
+                )
+                .unwrap();
+            let res = reader.join().unwrap();
+            (pid, res)
+        });
+        assert_eq!(run_read, Err(Errno::EIO), "{tier:?}");
+        assert!(
+            matches!(machine.wait(pid), ExitStatus::Signaled { signal, .. } if signal.number() == 1),
+            "{tier:?}"
+        );
+        assert_eq!(
+            machine.read_console_run_state(id, &mut [0u8; 16], None),
+            Err(Errno::ENOENT),
+            "{tier:?}"
+        );
         // Usable as usual afterwards
         let id = machine.open_console(24, 80).unwrap();
         let pid = machine

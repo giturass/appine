@@ -15,8 +15,9 @@
 //! Threads: Kotlin's pump thread runs [`pump`]'s loop (read the console, feed the terminal, write
 //! the terminal's replies back) until the session ends; the main thread takes frames and the
 //! pixels of the images they place, resizes, scrolls, encodes keys, mouse and focus events and
-//! pastes, selects, searches and copies, and reads the title and transcript; the service's worker
-//! takes snapshots for saving tabs and compresses every tab's scrollback when memory is trimmed;
+//! pastes, selects, searches and copies, and reads the title; the service's worker takes
+//! transcripts and snapshots for saving tabs and compresses every tab's scrollback when memory is
+//! trimmed;
 //! the `vt-compress` thread compresses idle tabs' scrollback ([`compressor`]). The terminal is not
 //! thread-safe, so every terminal call into vt.c holds the tab's terminal lock (`term`); frames
 //! hold a separate render lock (`render`, always acquired before `term`), taking `term` only for
@@ -29,12 +30,12 @@
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use appine_kernel::{ConsoleForeground, Machine};
+use appine_kernel::{ConsoleForeground, ConsoleForegroundKey, Machine};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jfloat, jint, jintArray, jlong, jobject, jstring};
@@ -109,10 +110,29 @@ const FG_PROBE_DELAYS: [Duration; 3] = [
 const COMPRESS_IDLE: Duration = Duration::from_millis(250);
 const COMPRESS_STEP_GAP: Duration = Duration::from_millis(1);
 
+/// Gentler pause between incremental compression steps while a tab is still actively receiving
+/// console output (after [`COMPRESS_MAX_WAIT`]), so background compression does not hammer the
+/// terminal lock against `vt-pump` and UI frame captures every millisecond.
+const COMPRESS_ACTIVE_STEP_GAP: Duration = Duration::from_millis(25);
+
 /// How long a scheduled pass waits for the terminal to be idle before it runs anyway (Ghostty
 /// waits for good): output that never pauses would otherwise keep a tab's scrollback, and what a
 /// transcript restored of it, uncompressed.
 const COMPRESS_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Maximum foreground byte slice fed to `appine_vt_feed` before checking whether the UI thread is
+/// waiting to capture a frame, bounding main-thread lock latency during high-throughput output.
+const PUMP_FEED_CHUNK: usize = 8 * 1024;
+
+/// Upper bound on how long `vt-pump` waits on `Tab::frame_gate` while yielding to a waiting frame.
+const FRAME_YIELD_TIMEOUT: Duration = Duration::from_millis(8);
+
+/// Process-wide monotonic milliseconds (always `>= 1` so `0` means "never").
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    u64::try_from(elapsed).unwrap_or(u64::MAX).saturating_add(1)
+}
 
 // vt.c
 unsafe extern "C" {
@@ -126,6 +146,7 @@ unsafe extern "C" {
         cell_height: u32,
     ) -> *mut AppineVt;
     fn appine_vt_set_cursor(vt: *mut AppineVt, style: i32, blink: bool);
+    fn appine_vt_set_theme(vt: *mut AppineVt, light: bool);
     fn appine_vt_free(vt: *mut AppineVt);
     fn appine_vt_feed(vt: *mut AppineVt, data: *const u8, len: usize, background: bool);
     fn appine_vt_take_replies(vt: *mut AppineVt, len: *mut usize) -> *const u8;
@@ -175,6 +196,7 @@ unsafe extern "C" {
         out: *mut u8,
         cap: usize,
     ) -> isize;
+    fn appine_vt_mouse_shift_capture(vt: *mut AppineVt) -> bool;
     fn appine_vt_focus(vt: *mut AppineVt, gained: bool, out: *mut u8, cap: usize) -> isize;
     fn appine_vt_gesture_press(
         vt: *mut AppineVt,
@@ -228,7 +250,13 @@ unsafe extern "C" {
     fn appine_vt_title(vt: *mut AppineVt, len: *mut usize) -> *const u8;
     fn appine_vt_message(vt: *mut AppineVt, text: *const u8, len: usize) -> bool;
     fn appine_vt_transcript(vt: *mut AppineVt, len: *mut usize) -> *const u8;
-    fn appine_vt_snapshot(vt: *mut AppineVt, out: *mut *mut u8, len: *mut usize) -> i32;
+    fn appine_vt_snapshot(
+        vt: *mut AppineVt,
+        out: *mut *mut u8,
+        len: *mut usize,
+        seq: *mut u64,
+    ) -> i32;
+    fn appine_vt_snapshot_committed(vt: *mut AppineVt, seq: u64);
     fn appine_vt_free_snapshot(data: *mut u8, len: usize);
     fn appine_vt_version(len: *mut usize) -> *const u8;
     fn appine_vt_compress_wanted(vt: *mut AppineVt) -> bool;
@@ -595,11 +623,28 @@ struct Tab {
     console: u32,
     term: Mutex<Term>,
     /// Separate from `term` so row encoding and deferred style work run without holding the
-    /// terminal lock. Lock order: `render` before `term` before `COMPRESS`.
+    /// terminal lock. Lock order: `render` before `term` before `COMPRESS` / `frame_gate`.
     render: Mutex<Render>,
     /// Output changed the terminal since the last frame. The pump tells the view only when it sets
     /// this, so a burst of output asks for one frame; `frame` clears it before capturing.
     dirty: AtomicBool,
+    /// Terminal or viewport state changed since the last frame capture, or a pending hold/search/
+    /// animation requires another capture. Checked lock-free by incremental `VtNative.frame` calls
+    /// so pure UI redraws (cursor blink, pixel scroll, preedit) avoid locking `render` and `term`.
+    frame_dirty: AtomicBool,
+    /// Set by `frame` on the UI thread while waiting for `term`, so `vt-pump` and `vt-compress`
+    /// yield instead of re-acquiring `term` ahead of the frame on an unfair mutex.
+    frame_waiting: AtomicBool,
+    /// Leaf condition variable that wakes `vt-pump` as soon as `frame` acquires `term`. Never
+    /// acquired while holding `COMPRESS`, and never held while locking `term` or `render`.
+    frame_gate: (Mutex<()>, Condvar),
+    /// Monotonic millisecond timestamp (`monotonic_ms()`) of the last console output run fed on this
+    /// tab, or `0` before any output.
+    last_output_ms: AtomicU64,
+    /// Bumped under `term` whenever `VtNative.reset` clears `Term.1` outside `vt-pump`, so
+    /// `vt-pump` can cache the last synchronized fallback title and skip re-locking `term` on
+    /// unchanged steady-state output.
+    title_reset_epoch: AtomicU64,
 }
 
 impl Tab {
@@ -624,21 +669,145 @@ impl Tab {
         }
     }
 
+    /// Yields `vt-pump` briefly when the UI thread is waiting to acquire `term` for a frame,
+    /// avoiding unfair mutex barging during continuous high-throughput output. Must be called with
+    /// no locks held.
+    fn yield_for_frame(&self) {
+        if !self.frame_waiting.load(Ordering::Acquire) {
+            return;
+        }
+        let mut g = self
+            .frame_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while self.frame_waiting.load(Ordering::Acquire) {
+            let (next, res) = self
+                .frame_gate
+                .1
+                .wait_timeout(g, FRAME_YIELD_TIMEOUT)
+                .unwrap_or_else(PoisonError::into_inner);
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    /// Records that console output arrived on this tab right now.
+    fn note_output(&self) {
+        self.last_output_ms.store(monotonic_ms(), Ordering::Release);
+    }
+
+    /// Marks that terminal or viewport state changed so the next incremental `frame` runs.
+    fn mark_frame_dirty(&self) {
+        self.frame_dirty.store(true, Ordering::Release);
+    }
+
+    /// Whether console output arrived on this tab within the last `within_ms` milliseconds.
+    fn recently_active(&self, within_ms: u64) -> bool {
+        let last = self.last_output_ms.load(Ordering::Acquire);
+        last != 0 && monotonic_ms().saturating_sub(last) <= within_ms
+    }
+
     /// The kernel, for the duration of one call; None once it is stopped.
     fn machine(&self) -> Option<Arc<Machine>> {
         machine(self.machine)
     }
 
+    /// Feeds a non-empty console output run into the terminal. Foreground runs feed in
+    /// [`PUMP_FEED_CHUNK`] slices under one lock acquisition while no frame is waiting, releasing
+    /// `term` and yielding on `frame_gate` between slices as soon as `frame` sets `frame_waiting`.
+    /// Replies are drained before every unlock so `paste`/`resize`/`promptClick` see an empty
+    /// buffer.
+    fn feed_run(
+        &self,
+        data: &[u8],
+        background: bool,
+        password_input: bool,
+    ) -> (Vec<u8>, bool, Effects, PromptState) {
+        debug_assert!(!data.is_empty());
+        self.note_output();
+        let mut off = 0;
+        let mut replies = Vec::new();
+        loop {
+            self.yield_for_frame();
+            let mut term = self.term();
+            if off == 0 {
+                unsafe { appine_vt_set_password_input(term.0, password_input) };
+            }
+            loop {
+                let end = if background {
+                    data.len()
+                } else {
+                    (off + PUMP_FEED_CHUNK).min(data.len())
+                };
+                let chunk_replies = term.feed(&data[off..end], background);
+                self.mark_frame_dirty();
+                if !chunk_replies.is_empty() {
+                    if replies.is_empty() {
+                        replies = chunk_replies;
+                    } else {
+                        replies.extend_from_slice(&chunk_replies);
+                    }
+                }
+                off = end;
+                if off >= data.len() || self.frame_waiting.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if off >= data.len() {
+                let titled = unsafe { appine_vt_take_title_changed(term.0) };
+                let effects = term.take_effects();
+                let prompt = term.prompt_state();
+                return (replies, titled, effects, prompt);
+            }
+        }
+    }
+
     /// One step of this tab's scheduled compression pass, which `may_wait` for the terminal to be
     /// idle: the delay before the next one, None once the pass is over.
     fn compress_step(&self, may_wait: bool) -> Option<Duration> {
+        if self.frame_waiting.load(Ordering::Acquire) {
+            return Some(COMPRESS_STEP_GAP);
+        }
         // Not through term(), whose guard would schedule this very pass
         let term = self.term.lock().unwrap_or_else(PoisonError::into_inner);
         match unsafe { appine_vt_compress_step(term.0, may_wait) } {
-            COMPRESS_STEP => Some(COMPRESS_STEP_GAP),
+            COMPRESS_STEP => {
+                if self.recently_active(COMPRESS_IDLE.as_millis() as u64) {
+                    Some(COMPRESS_ACTIVE_STEP_GAP)
+                } else {
+                    Some(COMPRESS_STEP_GAP)
+                }
+            }
             COMPRESS_WAIT => Some(COMPRESS_IDLE),
             _ => None,
         }
+    }
+}
+
+/// Sets [`Tab::frame_waiting`] on entry and clears it (waking any yielding `vt-pump`) once `frame`
+/// acquires `term` or unwinds.
+struct FrameWait<'a>(&'a Tab);
+
+impl<'a> FrameWait<'a> {
+    fn enter(tab: &'a Tab) -> Self {
+        tab.frame_waiting.store(true, Ordering::Release);
+        Self(tab)
+    }
+}
+
+impl Drop for FrameWait<'_> {
+    fn drop(&mut self) {
+        self.0.frame_waiting.store(false, Ordering::Release);
+        let _g = self
+            .0
+            .frame_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.0.frame_gate.1.notify_all();
     }
 }
 
@@ -758,6 +927,11 @@ fn register(machine: jlong, console: jint, raw: *mut AppineVt) -> Option<jlong> 
         term: Mutex::new(term),
         render: Mutex::new(Render(render_raw)),
         dirty: AtomicBool::new(false),
+        frame_dirty: AtomicBool::new(true),
+        frame_waiting: AtomicBool::new(false),
+        frame_gate: (Mutex::new(()), Condvar::new()),
+        last_output_ms: AtomicU64::new(0),
+        title_reset_epoch: AtomicU64::new(0),
     };
     TABS.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -777,8 +951,35 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_setCursor<'l>(
 ) {
     guarded!("VtNative.setCursor", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_set_cursor(tab.term().0, style, blink != 0) };
+            let term = tab.term();
+            unsafe { appine_vt_set_cursor(term.0, style, blink != 0) };
+            tab.mark_frame_dirty();
         }
+    })
+}
+
+/// Applies the terminal's light or dark theme: default colours and palette, the answer to colour
+/// scheme queries, and any mode 2031 report for a program that enabled it. Returns queued terminal
+/// replies (empty when none, null when the tab is gone) so the caller can write them to the
+/// console at once rather than waiting for the pump's next read.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_VtNative_setTheme<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    light: jboolean,
+) -> jbyteArray {
+    guarded!("VtNative.setTheme", std::ptr::null_mut(), {
+        let Some(tab) = tab(handle) else {
+            return std::ptr::null_mut();
+        };
+        let replies = {
+            let mut term = tab.term();
+            unsafe { appine_vt_set_theme(term.0, light != 0) };
+            tab.mark_frame_dirty();
+            term.take_replies()
+        };
+        bytes_array(&mut env, &replies)
     })
 }
 
@@ -798,6 +999,7 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_print<'l>(
         };
         let mut term = tab.term();
         term.feed(&data, false);
+        tab.mark_frame_dirty();
         // The app's own text asks nothing of it
         term.take_effects();
     })
@@ -937,6 +1139,95 @@ impl FallbackTracker {
     }
 }
 
+/// Caches the console's [`ConsoleForeground`] by its lightweight [`ConsoleForegroundKey`] across
+/// pump reads so steady-state output skips repeated BKL acquisitions and guest `mm.args` reads.
+struct FgCache {
+    cached: Option<(ConsoleForegroundKey, ConsoleForeground)>,
+    transient: Option<ConsoleForeground>,
+}
+
+impl FgCache {
+    fn new() -> Self {
+        Self {
+            cached: None,
+            transient: None,
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        m: &Machine,
+        console: u32,
+        need_fg: bool,
+        timeout: bool,
+        fg_key: Option<ConsoleForegroundKey>,
+    ) -> Option<&ConsoleForeground> {
+        self.transient = None;
+        if !need_fg {
+            return None;
+        }
+        if timeout {
+            self.cached = None;
+            self.transient = m.console_foreground_process(console).ok();
+            return self.transient.as_ref();
+        }
+        let Some(key) = fg_key else {
+            self.cached = None;
+            return None;
+        };
+        if self.cached.as_ref().is_some_and(|(k, _)| *k == key) {
+            return self.cached.as_ref().map(|(_, f)| f);
+        }
+        let Ok(fresh) = m.console_foreground_process(console) else {
+            self.cached = None;
+            return None;
+        };
+        if fresh.pgid == key.pgid
+            && fresh.pid == key.pid
+            && fresh.canonical_input == key.canonical_input
+        {
+            self.cached = Some((key, fresh));
+            self.cached.as_ref().map(|(_, f)| f)
+        } else {
+            self.cached = None;
+            self.transient = Some(fresh);
+            self.transient.as_ref()
+        }
+    }
+}
+
+/// Caches the last fallback title synchronized into `Term.1` alongside `Tab::title_reset_epoch`,
+/// so `vt-pump` skips re-locking `Tab::term` on steady-state chunks when the title is unchanged.
+struct TitleSync {
+    last: Option<Option<String>>,
+    reset_epoch: u64,
+}
+
+impl TitleSync {
+    fn new(tab: &Tab) -> Self {
+        Self {
+            last: None,
+            reset_epoch: tab.title_reset_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// Synchronizes `next` into `tab.term().1`, returning whether `Term.1` changed.
+    fn sync(&mut self, tab: &Tab, next: Option<String>) -> bool {
+        let epoch = tab.title_reset_epoch.load(Ordering::Acquire);
+        if epoch == self.reset_epoch && self.last.as_ref() == Some(&next) {
+            return false;
+        }
+        let mut term = tab.term();
+        let changed = term.1 != next;
+        if changed {
+            term.1 = next.clone();
+        }
+        self.last = Some(next);
+        self.reset_epoch = tab.title_reset_epoch.load(Ordering::Acquire);
+        changed
+    }
+}
+
 /// Moves the console's output into the terminal until the session ends or the console is closed;
 /// calls `session.onOutput()` whenever the screen changed after the last frame was taken,
 /// `session.onTitle()` when a program or foreground-process fallback changed the title, `onBell`,
@@ -963,47 +1254,55 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_pump<'l>(
         // report lasts.
         let mut reporter = None;
         let mut fallback = FallbackTracker::new();
+        let mut fg_cache = FgCache::new();
+        let mut title_sync = TitleSync::new(&tab);
         loop {
             // Looked up again for every read, so the kernel is not kept once the service stops it.
             let Some(m) = tab.machine() else { break };
             let timeout = FG_PROBE_DELAYS.get(fallback.probe_step).copied();
-            let read = match m.read_console_run_timeout(tab.console, &mut buf, timeout) {
-                Ok(Some((0, _))) | Err(_) => break,
-                Ok(Some((n, background))) => {
-                    // Sample the password cursor before locking the terminal. Feed the run and
-                    // take its effects and prompt state together, then unlock before writing replies.
-                    let password = m.console_password_input(tab.console).unwrap_or(false);
-                    let (replies, titled, effects, prompt) = {
-                        let mut term = tab.term();
-                        unsafe { appine_vt_set_password_input(term.0, password) };
-                        let replies = term.feed(&buf[..n], background);
-                        let titled = unsafe { appine_vt_take_title_changed(term.0) };
-                        let effects = term.take_effects();
-                        (replies, titled, effects, term.prompt_state())
-                    };
-                    if !replies.is_empty() && !tab.write(&m, &replies) {
-                        break;
+            let (read, fg_pgrp, fg_key) =
+                match m.read_console_run_state(tab.console, &mut buf, timeout) {
+                    Ok(Some(r)) if r.len == 0 => break,
+                    Err(_) => break,
+                    Ok(Some(r)) => {
+                        // Password input, foreground group and foreground identity were sampled
+                        // under the same BKL acquisition as the read. Feed the run, then unlock
+                        // before writing replies.
+                        let (replies, titled, effects, prompt) =
+                            tab.feed_run(&buf[..r.len], r.background, r.password_input);
+                        if !replies.is_empty() && !tab.write(&m, &replies) {
+                            break;
+                        }
+                        (
+                            PumpRead {
+                                prompt,
+                                effects: Some(effects),
+                                titled,
+                                foreground_newline: !r.background && buf[..r.len].contains(&b'\n'),
+                            },
+                            r.fg_pgrp,
+                            r.fg_key,
+                        )
                     }
-                    PumpRead {
-                        prompt,
-                        effects: Some(effects),
-                        titled,
-                        foreground_newline: !background && buf[..n].contains(&b'\n'),
-                    }
-                }
-                Ok(None) => PumpRead {
-                    prompt: tab.term().prompt_state(),
-                    effects: None,
-                    titled: false,
-                    foreground_newline: false,
-                },
-            };
-            let fg = m.console_foreground_process(tab.console).ok();
+                    Ok(None) => (
+                        PumpRead {
+                            prompt: tab.term().prompt_state(),
+                            effects: None,
+                            titled: false,
+                            foreground_newline: false,
+                        },
+                        None,
+                        None,
+                    ),
+                };
+
+            let need_fg = !(read.prompt.at_prompt || read.prompt.mode == PROMPT_FULL);
+            let fg = fg_cache.resolve(&m, tab.console, need_fg, read.effects.is_none(), fg_key);
             drop(m);
 
             let mut gave_back = false;
             if let Some(effects) = &read.effects {
-                let pgid = fg.as_ref().map(|f| f.pgid);
+                let pgid = fg.map(|f| f.pgid).or(fg_pgrp);
                 if effects.reported() {
                     reporter = pgid;
                 } else if reporter.is_some() && reporter != pgid {
@@ -1011,14 +1310,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_pump<'l>(
                     gave_back = true;
                 }
             }
-            let update = fallback.update(&read, fg.as_ref());
+            let update = fallback.update(&read, fg);
             let mut title_notify = read.titled;
-            if let Some(next_title) = update.title {
-                let mut term = tab.term();
-                if term.1 != next_title {
-                    term.1 = next_title;
-                    title_notify = true;
-                }
+            if let Some(next_title) = update.title
+                && title_sync.sync(&tab, next_title)
+            {
+                title_notify = true;
             }
 
             let output = read.effects.is_some() && !tab.dirty.swap(true, Ordering::AcqRel);
@@ -1118,25 +1415,47 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_frame<'l>(
         let Some(tab) = tab(handle) else {
             return std::ptr::null_mut();
         };
+        let was_dirty = tab.frame_dirty.swap(false, Ordering::AcqRel);
+        if full == 0 && !was_dirty {
+            return std::ptr::null_mut();
+        }
         tab.dirty.store(false, Ordering::Release);
         let render = tab.render.lock().unwrap_or_else(PoisonError::into_inner);
         let ok = {
+            let wait = FrameWait::enter(&tab);
             let term = tab.term();
+            drop(wait);
             unsafe { appine_vt_frame_begin(term.0, render.0, full != 0) }
         };
         if !ok {
+            tab.mark_frame_dirty();
             return std::ptr::null_mut();
         }
         let mut len = 0;
         let p = unsafe { appine_vt_frame_end(render.0, &mut len) };
+        if !p.is_null() && len >= 64 {
+            // SAFETY: vt.c writes a 64-byte frame header at `p` while `render` is held.
+            let hdr = unsafe { std::slice::from_raw_parts(p, 64) };
+            let flags = hdr[27];
+            let animation_ms = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
+            // Keep frame_dirty armed while search catch-up, resize settling, synchronized output
+            // hold, or Kitty animations require subsequent frame captures.
+            if (flags & 0xc0) != 0 || animation_ms > 0 {
+                tab.mark_frame_dirty();
+            }
+        }
         drop(render);
         if p.is_null() {
+            tab.mark_frame_dirty();
             return std::ptr::null_mut();
         }
         // SAFETY: vt.c keeps the frame until the next appine_vt_frame_end call (above)
         match unsafe { env.new_direct_byte_buffer(p as *mut u8, len) } {
             Ok(b) => b.into_raw(),
-            Err(_) => std::ptr::null_mut(),
+            Err(_) => {
+                tab.mark_frame_dirty();
+                std::ptr::null_mut()
+            }
         }
     })
 }
@@ -1212,7 +1531,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_passwordInput<'l>(
         let password = tab
             .machine()
             .is_some_and(|m| m.console_password_input(tab.console).unwrap_or(false));
-        unsafe { appine_vt_set_password_input(tab.term().0, password) };
+        let term = tab.term();
+        unsafe { appine_vt_set_password_input(term.0, password) };
+        tab.mark_frame_dirty();
         password as jboolean
     })
 }
@@ -1239,6 +1560,7 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_resize<'l>(
         let replies = {
             let mut term = tab.term();
             unsafe { appine_vt_resize(term.0, cols, rows, cw, ch) };
+            tab.mark_frame_dirty();
             term.take_replies()
         };
         if let Some(m) = tab.machine() {
@@ -1373,6 +1695,20 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_mouse<'l>(
     })
 }
 
+/// Whether the program wants mouse events with Shift held, as set by XTSHIFTESCAPE (`CSI > Ps s`).
+/// False when the tab is gone or the program has not requested it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_VtNative_mouseShiftCapture<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jboolean {
+    guarded!("VtNative.mouseShiftCapture", 0, {
+        tab(handle).is_some_and(|tab| unsafe { appine_vt_mouse_shift_capture(tab.term().0) })
+            as jboolean
+    })
+}
+
 /// Encodes focus gained or lost; empty when the program did not ask for focus events.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_VtNative_focus<'l>(
@@ -1414,7 +1750,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_scroll<'l>(
 ) {
     guarded!("VtNative.scroll", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_scroll(tab.term().0, delta) };
+            let term = tab.term();
+            unsafe { appine_vt_scroll(term.0, delta) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -1430,7 +1768,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_jumpPrompt<'l>(
 ) {
     guarded!("VtNative.jumpPrompt", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_jump_prompt(tab.term().0, delta) };
+            let term = tab.term();
+            unsafe { appine_vt_jump_prompt(term.0, delta) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -1450,15 +1790,13 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_gesturePress<'l>(
     py: jfloat,
 ) -> jboolean {
     guarded!("VtNative.gesturePress", 0, {
-        tab(handle).is_some_and(|tab| unsafe {
-            appine_vt_gesture_press(
-                tab.term().0,
-                behavior,
-                cell(x),
-                cell(y),
-                px.into(),
-                py.into(),
-            )
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe {
+                appine_vt_gesture_press(term.0, behavior, cell(x), cell(y), px.into(), py.into())
+            };
+            tab.mark_frame_dirty();
+            ok
         }) as jboolean
     })
 }
@@ -1476,8 +1814,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_gestureDrag<'l>(
     py: jfloat,
 ) -> jboolean {
     guarded!("VtNative.gestureDrag", 0, {
-        tab(handle).is_some_and(|tab| unsafe {
-            appine_vt_gesture_drag(tab.term().0, cell(x), cell(y), px.into(), py.into())
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok =
+                unsafe { appine_vt_gesture_drag(term.0, cell(x), cell(y), px.into(), py.into()) };
+            tab.mark_frame_dirty();
+            ok
         }) as jboolean
     })
 }
@@ -1491,7 +1833,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_gestureEnd<'l>(
 ) {
     guarded!("VtNative.gestureEnd", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_gesture_end(tab.term().0) };
+            let term = tab.term();
+            unsafe { appine_vt_gesture_end(term.0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -1513,17 +1857,22 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_mousePress<'l>(
     output: jboolean,
 ) -> jint {
     guarded!("VtNative.mousePress", 0, {
-        tab(handle).map_or(0, |tab| unsafe {
-            appine_vt_mouse_press(
-                tab.term().0,
-                cell(x),
-                cell(y),
-                px.into(),
-                py.into(),
-                time_ns.max(0) as u64,
-                interval_ns.max(0) as u64,
-                output != 0,
-            )
+        tab(handle).map_or(0, |tab| {
+            let term = tab.term();
+            let n = unsafe {
+                appine_vt_mouse_press(
+                    term.0,
+                    cell(x),
+                    cell(y),
+                    px.into(),
+                    py.into(),
+                    time_ns.max(0) as u64,
+                    interval_ns.max(0) as u64,
+                    output != 0,
+                )
+            };
+            tab.mark_frame_dirty();
+            n
         })
     })
 }
@@ -1542,15 +1891,20 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_mouseDrag<'l>(
     rectangle: jboolean,
 ) -> jint {
     guarded!("VtNative.mouseDrag", -1, {
-        tab(handle).map_or(-1, |tab| unsafe {
-            appine_vt_mouse_drag(
-                tab.term().0,
-                cell(x),
-                cell(y),
-                px.into(),
-                py.into(),
-                rectangle != 0,
-            )
+        tab(handle).map_or(-1, |tab| {
+            let term = tab.term();
+            let n = unsafe {
+                appine_vt_mouse_drag(
+                    term.0,
+                    cell(x),
+                    cell(y),
+                    px.into(),
+                    py.into(),
+                    rectangle != 0,
+                )
+            };
+            tab.mark_frame_dirty();
+            n
         })
     })
 }
@@ -1566,8 +1920,11 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_mouseRelease<'l>(
     y: jint,
 ) -> jint {
     guarded!("VtNative.mouseRelease", 0, {
-        tab(handle).map_or(0, |tab| unsafe {
-            appine_vt_mouse_release(tab.term().0, x, y)
+        tab(handle).map_or(0, |tab| {
+            let term = tab.term();
+            let n = unsafe { appine_vt_mouse_release(term.0, x, y) };
+            tab.mark_frame_dirty();
+            n
         })
     })
 }
@@ -1583,9 +1940,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectContext<'l>(
     y: jint,
 ) -> jboolean {
     guarded!("VtNative.selectContext", 0, {
-        tab(handle)
-            .is_some_and(|tab| unsafe { appine_vt_select_context(tab.term().0, cell(x), cell(y)) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_context(term.0, cell(x), cell(y)) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1599,8 +1959,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectGrab<'l>(
     end: jboolean,
 ) -> jboolean {
     guarded!("VtNative.selectGrab", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_grab(tab.term().0, end != 0) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_grab(term.0, end != 0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1614,9 +1978,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectTo<'l>(
     y: jint,
 ) -> jboolean {
     guarded!("VtNative.selectTo", 0, {
-        tab(handle)
-            .is_some_and(|tab| unsafe { appine_vt_select_to(tab.term().0, cell(x), cell(y)) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_to(term.0, cell(x), cell(y)) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1630,8 +1997,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectAdjust<'l>(
     adjustment: jint,
 ) -> jboolean {
     guarded!("VtNative.selectAdjust", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_adjust(tab.term().0, adjustment) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_adjust(term.0, adjustment) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1650,8 +2021,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectRectangle<'l>(
     on: jboolean,
 ) -> jboolean {
     guarded!("VtNative.selectRectangle", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_rectangle(tab.term().0, on != 0) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_rectangle(term.0, on != 0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1663,7 +2038,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectAll<'l>(
     handle: jlong,
 ) -> jboolean {
     guarded!("VtNative.selectAll", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_all(tab.term().0) }) as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_all(term.0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1697,7 +2077,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectOutput<'l>(
     handle: jlong,
 ) -> jboolean {
     guarded!("VtNative.selectOutput", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_output(tab.term().0) }) as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_output(term.0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1710,7 +2095,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectClear<'l>(
 ) {
     guarded!("VtNative.selectClear", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_select_clear(tab.term().0) };
+            let term = tab.term();
+            unsafe { appine_vt_select_clear(term.0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -1796,7 +2183,10 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_search<'l>(
         let (Some(tab), Some(needle)) = (tab(handle), string(&mut env, &needle)) else {
             return 0;
         };
-        (unsafe { appine_vt_search(tab.term().0, needle.as_ptr(), needle.len()) }) as jboolean
+        let term = tab.term();
+        let ok = unsafe { appine_vt_search(term.0, needle.as_ptr(), needle.len()) };
+        tab.mark_frame_dirty();
+        ok as jboolean
     })
 }
 
@@ -1810,8 +2200,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_searchSelect<'l>(
     older: jboolean,
 ) -> jboolean {
     guarded!("VtNative.searchSelect", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_search_select(tab.term().0, older != 0) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_search_select(term.0, older != 0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1862,7 +2256,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_searchEnd<'l>(
 ) {
     guarded!("VtNative.searchEnd", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_search_end(tab.term().0) };
+            let term = tab.term();
+            unsafe { appine_vt_search_end(term.0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -1877,7 +2273,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_clear<'l>(
     handle: jlong,
 ) -> jint {
     guarded!("VtNative.clear", -1, {
-        tab(handle).map_or(-1, |tab| unsafe { appine_vt_clear(tab.term().0) })
+        tab(handle).map_or(-1, |tab| {
+            let term = tab.term();
+            let r = unsafe { appine_vt_clear(term.0) };
+            tab.mark_frame_dirty();
+            r
+        })
     })
 }
 
@@ -1893,8 +2294,10 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_reset<'l>(
         let Some(tab) = tab(handle) else { return 0 };
         let mut term = tab.term();
         term.1 = None;
+        tab.title_reset_epoch.fetch_add(1, Ordering::Release);
         let mut generation = 0;
         let prompt = unsafe { appine_vt_reset(term.0, &mut generation) };
+        tab.mark_frame_dirty();
         let generation = clipboard_generation(generation).max(1);
         if prompt { generation } else { -generation }
     })
@@ -1912,7 +2315,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_message<'l>(
         let (Some(tab), Some(text)) = (tab(handle), string(&mut env, &text)) else {
             return 0;
         };
-        (unsafe { appine_vt_message(tab.term().0, text.as_ptr(), text.len()) }) as jboolean
+        let term = tab.term();
+        let ok = unsafe { appine_vt_message(term.0, text.as_ptr(), text.len()) };
+        if ok {
+            tab.mark_frame_dirty();
+        }
+        ok as jboolean
     })
 }
 
@@ -1953,13 +2361,17 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_snapshot<'l>(
         };
         let mut data = std::ptr::null_mut();
         let mut len = 0;
-        let taken = unsafe { appine_vt_snapshot(tab.term().0, &mut data, &mut len) };
+        let mut seq = 0;
+        let taken = unsafe { appine_vt_snapshot(tab.term().0, &mut data, &mut len, &mut seq) };
         match taken {
             0 => std::ptr::null_mut(),
             1 => {
                 // SAFETY: vt.c returned len bytes at data, ours until freed below
                 let array = bytes_array(&mut env, unsafe { std::slice::from_raw_parts(data, len) });
                 unsafe { appine_vt_free_snapshot(data, len) };
+                if !array.is_null() {
+                    unsafe { appine_vt_snapshot_committed(tab.term().0, seq) };
+                }
                 array
             }
             _ => bytes_array(&mut env, &[]),
@@ -1989,18 +2401,36 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_version<'l>(
     })
 }
 
+/// Whether console output arrived on `handle` within the last `within_ms` milliseconds (lock-free,
+/// without touching `Tab.term` or the kernel BKL); false for a missing handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_VtNative_recentlyActive<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    within_ms: jlong,
+) -> jboolean {
+    guarded!("VtNative.recentlyActive", 0, {
+        let within = u64::try_from(within_ms).unwrap_or(0);
+        tab(handle).is_some_and(|tab| tab.recently_active(within)) as jboolean
+    })
+}
+
 /// Compresses the cold scrollback of every tab at once, idle or not (the app trimming its memory),
-/// so a tab whose output never pauses is compressed too.
+/// skipping `exclude` when nonzero so foreground memory pressure does not freeze an active visible
+/// tab (whose cold pages stay covered by incremental `vt-compress`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_VtNative_compressAll<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
+    exclude: jlong,
 ) {
     guarded!("VtNative.compressAll", (), {
         let tabs: Vec<Arc<Tab>> = TABS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
+            .filter(|tab| exclude == 0 || tab.id != exclude)
             .cloned()
             .collect();
         for tab in tabs {
@@ -2021,7 +2451,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_dropImages<'l>(
 ) {
     guarded!("VtNative.dropImages", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_drop_images(tab.term().0) };
+            let term = tab.term();
+            unsafe { appine_vt_drop_images(term.0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -2052,7 +2484,7 @@ fn tab(handle: jlong) -> Option<Arc<Tab>> {
 /// Tabs with a compression pass scheduled, by handle.
 static COMPRESS: Mutex<BTreeMap<jlong, Due>> = Mutex::new(BTreeMap::new());
 static COMPRESS_WAKE: Condvar = Condvar::new();
-static COMPRESSOR: Once = Once::new();
+static COMPRESSOR: Mutex<bool> = Mutex::new(false);
 
 /// A scheduled compression pass: when [`compressor`] looks at it next, and when it was scheduled.
 #[derive(Clone, Copy)]
@@ -2061,17 +2493,22 @@ struct Due {
     since: Instant,
 }
 
-/// Schedules tab `id`'s compression pass an idle interval from now; the first call starts the
-/// `vt-compress` thread. vt.c has marked the pass scheduled, so this comes once per pass.
+/// Schedules tab `id`'s compression pass an idle interval from now; starts the `vt-compress`
+/// thread on demand and retries if a previous spawn failed. vt.c has marked the pass scheduled, so
+/// this comes once per pass.
 fn compress_later(id: jlong) {
-    COMPRESSOR.call_once(|| {
-        if let Err(e) = thread::Builder::new()
-            .name("vt-compress".into())
-            .spawn(compressor)
-        {
-            eprintln!("appine: cannot start the scrollback compressor: {e}");
+    {
+        let mut started = COMPRESSOR.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*started {
+            match thread::Builder::new()
+                .name("vt-compress".into())
+                .spawn(compressor)
+            {
+                Ok(_) => *started = true,
+                Err(e) => eprintln!("appine: cannot start the scrollback compressor: {e}"),
+            }
         }
-    });
+    }
     let now = Instant::now();
     let due = Due {
         at: now + COMPRESS_IDLE,

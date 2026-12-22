@@ -53,6 +53,15 @@
     <string name="tab_ended">%1$s（終了）</string>
     <string name="close_tab_description">タブ%1$dを閉じる：%2$s</string>
 
+    <!-- Port mappings -->
+    <string name="port_mappings">ポートマッピング</string>
+    <string name="port_mappings_loading">ポートマッピングを読み込み中…</string>
+    <string name="port_mappings_empty">現在、ポートマッピングはありません。</string>
+    <string name="port_mappings_unavailable">ポートマッピングを読み込めません。</string>
+    <string name="port_mapping_row">%1$s · Linux %3$d → 端末 %2$d</string>
+    <string name="phone_lan_ip">端末の LAN IP アドレス：%1$s</string>
+    <string name="copy_ip">IP をコピー</string>
+
     <!-- Search -->
     <string name="find">検索</string>
     <string name="find_previous">前の一致</string>
@@ -115,6 +124,18 @@
     <string name="download_failed">%1$sをダウンロードできません：%2$s</string>
     <string name="switch_failed">%1$sを準備できません：%2$s\n\n代わりに%3$sを使用します。</string>
 
+    <string name="settings_package_source">パッケージの取得元</string>
+    <string name="mirror_official">公式ミラー</string>
+    <string name="mirror_tuna">清華大学 TUNA</string>
+    <string name="mirror_ustc">中国科学技術大学</string>
+    <string name="mirror_aliyun">Alibaba Cloud</string>
+    <string name="mirror_custom">カスタム設定</string>
+    <string name="mirror_read_failed">取得元を読み取れません。タップして再試行してください。</string>
+    <string name="mirror_replace">カスタム設定を置き換えますか？</string>
+    <string name="mirror_replace_message">%1$s を「%2$s」の設定で置き換えますか？</string>
+    <string name="mirror_changed">設定が変更されました。取得元を選び直してください。</string>
+    <string name="mirror_write_failed">取得元の設定を書き込めませんでした</string>
+
     <string name="settings_reset">rootfsをリセット</string>
     <string name="reset_summary">すべてのファイルを削除してrootfsを再初期化</string>
     <string name="reset_title">rootfsをリセットしますか？</string>
@@ -125,11 +146,43 @@
     <string name="login_missing">%1$s（見つからないため、新しいタブではrootでログイン）</string>
     <string name="login_changed">新しいタブでは%1$sでログインします</string>
 
+    <string name="settings_export_backup">バックアップをエクスポート</string>
+    <string name="export_backup_summary">Linuxシステムを.tar.gzアーカイブとして保存</string>
+    <string name="export_backup_title">バックアップをエクスポートしますか？</string>
+    <string name="export_backup_message">エクスポート中はすべてのセッションが終了し、完了後にシステムが再起動します。バックアップは暗号化されず、SSH鍵やパスワードなどの機密データが含まれます。</string>
+    <string name="export_backup_confirm">エクスポート</string>
+    <string name="settings_import_backup">バックアップをインポート</string>
+    <string name="import_backup_summary">.tar.gzアーカイブからLinuxシステムを置き換え</string>
+    <string name="import_backup_title">バックアップをインポートしますか？</string>
+    <string name="import_backup_message">すべてのセッションが終了し、現在のシステムとすべてのファイルが置き換えられます。インポートに失敗またはキャンセルされた場合、現在のシステムは変更されません。</string>
+    <string name="import_backup_confirm">インポート</string>
+    <string name="backup_exporting">バックアップをエクスポート中…</string>
+    <string name="backup_exporting_progress">バックアップをエクスポート中… %1$d%%（%2$s）</string>
+    <string name="backup_importing">バックアップをインポート中…</string>
+    <string name="backup_importing_progress">バックアップをインポート中… %1$d%%</string>
+    <string name="backup_importing_bytes">バックアップをインポート中… %1$s</string>
+    <string name="backup_finalizing">バックアップを完了中…</string>
+    <string name="backup_cancelling">バックアップをキャンセル中…</string>
+    <string name="backup_cancel">キャンセル</string>
+    <string name="backup_export_done">バックアップをエクスポートしました</string>
+    <string name="backup_export_cancelled">バックアップのエクスポートをキャンセルしました</string>
+    <string name="backup_export_failed">バックアップをエクスポートできません：%1$s</string>
+    <string name="backup_import_done">バックアップをインポートしました（%1$s）</string>
+    <string name="backup_import_cancelled">バックアップのインポートをキャンセルしました。以前のシステムは保持されます。</string>
+    <string name="backup_import_failed">バックアップをインポートできません：%1$s</string>
+    <string name="backup_picker_missing">ファイル選択アプリがありません</string>
+    <string name="backup_error_no_space">空き容量が不足しています</string>
+    <string name="backup_error_unsupported_distro">Alpine LinuxとDebianのバックアップのみ対応しています</string>
+    <string name="backup_error_wrong_arch">このバックアップは64ビットARM（aarch64）向けではありません</string>
+    <string name="backup_error_invalid_archive">有効なLinux rootfsバックアップアーカイブではありません</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">通知を有効にする</string>
     <string name="settings_notifications_summary">バックグラウンドの動作を確認</string>
     <string name="settings_battery_usage">アプリのバッテリー使用量</string>
+    <string name="settings_local_network">ローカルネットワークへのアクセス</string>
+    <string name="settings_local_network_summary">LAN 内の端末に接続</string>
 
     <string name="settings_run_policy">画面オフ時の動作</string>
     <string name="allow_sleep">スリープを許可</string>
@@ -171,6 +224,11 @@
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">ターミナル</string>
 
+    <string name="settings_theme">テーマ</string>
+    <string name="theme_system">システムに従う</string>
+    <string name="theme_dark">ダーク</string>
+    <string name="theme_light">ライト</string>
+
     <string name="settings_fill_wide">CJK文字を拡大</string>
     <string name="fill_wide_on">縦横比を保って2セル幅に拡大</string>
     <string name="fill_wide_off">元のサイズで2セル内の中央に表示</string>
@@ -192,6 +250,10 @@
     <string name="tab_list_on">タブバーの左側に表示</string>
     <string name="tab_list_off">タブバーに表示しない</string>
 
+    <string name="settings_english_keyboard">英語キーボードを既定にする</string>
+    <string name="english_keyboard_on">キーボード表示時に英語配列を要求（キーボードにより挙動が異なります）</string>
+    <string name="english_keyboard_off">キーボードの現在の言語を維持</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">デバッグ</string>
 
@@ -208,6 +270,24 @@
     <string name="gpu_unavailable">この端末では利用できません</string>
     <string name="gpu_enable_message">すべてのセッションが終了し、実験的な Vulkan GPU を有効にしてシステムが再起動します。対応状況は端末によって異なり、エラーが発生する場合があります。</string>
     <string name="gpu_disable_message">すべてのセッションが終了し、Vulkan GPU を無効にしてシステムが再起動します。</string>
+
+    <string name="settings_gui">グラフィカル表示</string>
+    <string name="gui_summary">実験的機能です。Wayland アプリを実行します</string>
+    <string name="gui_enable_message">すべてのセッションが終了し、実験的な Wayland グラフィカル表示を有効にしてシステムが再起動します。</string>
+    <string name="gui_disable_message">すべてのセッションが終了し、グラフィカル表示を無効にしてシステムが再起動します。</string>
+
+    <string name="open_display">グラフィカル表示を開く</string>
+    <string name="display_title">グラフィカル表示</string>
+    <string name="display_switch_terminal">ターミナルに切り替え</string>
+    <string name="display_close_window">ウィンドウを閉じる</string>
+    <string name="display_toolbar_toggle">表示ツールバーを表示または非表示</string>
+    <string name="display_mode_touchpad">タッチパッドモード</string>
+    <string name="display_mode_direct_touch">直接タッチモード</string>
+    <string name="display_toggle_keyboard">キーボードを表示または非表示</string>
+    <string name="display_windows">ウィンドウ一覧</string>
+    <string name="display_window_untitled">ウィンドウ %1$d</string>
+    <string name="display_scale">表示スケール</string>
+    <string name="display_scale_auto">自動</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">診断ログをエクスポート</string>
@@ -241,6 +321,8 @@
     <string name="notification_prompt_dismiss">通知の案内を閉じる</string>
     <string name="battery_prompt">バックグラウンドのバッテリー使用を制限しない</string>
     <string name="battery_prompt_dismiss">バッテリー使用量の案内を閉じる</string>
+    <string name="local_network_prompt">LAN 接続のためローカルネットワークを許可</string>
+    <string name="local_network_prompt_dismiss">ローカルネットワークの案内を閉じる</string>
 
     <string name="channel_sessions">ターミナルセッション</string>
     <plurals name="sessions_running">
@@ -254,8 +336,11 @@
 
     <string name="channel_network">ネットワークサービス</string>
     <string name="listening_title">%1$sがポート%2$dで待ち受け中</string>
-    <string name="listening_mapped">他の端末はポート%1$dに接続してください。このスマートフォンのアプリはポート%2$dを使用できないため、Appineが接続先を変更しました。</string>
-    <string name="listening_direct">同じネットワーク上の他の端末から接続できます</string>
+    <string name="listening_endpoint">%1$s に接続してください</string>
+    <string name="listening_port">この端末のローカル IP アドレスとポート %1$d を使って接続してください</string>
+    <string name="listening_mapped">%1$s（ポート %2$d はこの端末のポート %3$d に割り当てられています）</string>
+    <string name="copy_address">アドレスをコピー</string>
+    <string name="address_copied">アドレスをコピーしました</string>
 
     <string name="channel_problems">プロセスとサービス</string>
 

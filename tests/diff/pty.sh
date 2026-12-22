@@ -443,13 +443,8 @@ os.waitpid(pid, 0)
 print("leader gone: master pgrp", ask(m, TIOCGPGRP), "sid", ask(m, TIOCGSID))
 PY
 
-# TIOCSTI fakes input: only on the caller's controlling terminal, or with CAP_SYS_ADMIN (Linux's
-# tiocsti), so a process holding a terminal fd it got some other way (inherited after setsid or
-# su -c, passed over a socket) cannot type commands into the shell reading it. On a master the
-# byte goes to the master's own input (what master reads return), and a master is never the
-# controlling terminal. Since 6.2 dev.tty.legacy_tiocsti off (as distribution kernels ship it)
-# refuses everyone without CAP_SYS_ADMIN with EIO before 6.1's EPERM, so both count as refused, and
-# typing into one's own controlling terminal is tested only in Appine (tests/guest/tiocsti.c)
+# With legacy_tiocsti disabled, Linux 6.12 refuses unprivileged injection on either end
+# with EIO, even after the slave becomes the caller's controlling terminal.
 python3 - <<'PY'
 import errno, fcntl, functools, os, select
 
@@ -463,7 +458,7 @@ def sti(fd, text):
             fcntl.ioctl(fd, TIOCSTI, c.encode())
         return "ok"
     except OSError as e:
-        return "refused" if e.errno in (errno.EPERM, errno.EIO) else errno.errorcode[e.errno]
+        return errno.errorcode[e.errno]
 
 
 def pending(fd):
@@ -473,6 +468,8 @@ def pending(fd):
     return out
 
 
+with open("/proc/sys/dev/tty/legacy_tiocsti") as setting:
+    print("legacy_tiocsti:", setting.read().strip())
 m, s = os.openpty()
 print("CAP_SYS_ADMIN on a slave that is not the ctty:", sti(s, "ab\n"), "slave reads", pending(s),
       "master reads the echo", pending(m))
@@ -489,12 +486,13 @@ if pid == 0:
     os.setsid()
     fcntl.ioctl(s, TIOCSCTTY, 0)
     out.append("unprivileged, master of its ctty: " + sti(m, "y"))
+    out.append("unprivileged, own ctty: " + sti(s, "y\n"))
     os.write(w, "\n".join(out).encode())
     os._exit(0)
 os.close(w)
 print(os.read(r, 1000).decode())
 os.waitpid(pid, 0)
-print("nothing typed: slave reads", pending(s), "master reads", pending(m))
+print("after child: slave reads", pending(s), "master reads", pending(m))
 PY
 
 # Echoes that found the output full wait until the slave's next write, which sends them ahead of

@@ -1,193 +1,158 @@
 # android/native Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/native.md` for the paired decision history, including pre-split decisions for android/build and android/tests.
+> See `.agents/decisions/android/native.md` for the paired decision history, including pre-split decisions for `android/build` and `android/tests`.
 >
-> Verified: 2026-11-10 (full mapping: 3 research concerns; 16 claims checked by 2 independent verifiers — 14 confirmed and 2 partial, corrected below; bugs and debts recorded)
+> Verified: 2026-12-16 (full mapping, 15 claims independently verified; 3 confirmed bugs, 3 hardware/device residuals)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: upstream's browse JNI errno-to-exception mapping alongside the retained four-argument start contract with pre-registration shared-storage mounting)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored shared-storage startup while retaining GPU, audio and Wayland)
 
 ## Responsibilities
 
-`android/native` connects the Kotlin app to the Rust kernel: the kernel handle table, JNI
-entry points, error and panic handling, stderr to logcat, the guest browser client and the Venus renderer.
-
-Root: `hosts/android/src/lib.rs`, `hosts/android/open-url.c`,
-`hosts/android/src/gpu.rs`, the native sources, Android buffer patch and Venus teardown patch in `hosts/android/gpu/`, and the Kotlin
-files `Native.kt`, `GpuService.kt` and `MainApplication.kt`.
-
-The build, manifests, assets and release packaging are `android/build`; instrumentation is
-`android/tests`. `Machine` lifecycle belongs to `kernel/boot`, process API to `kernel/process`
-and store calls to `kernel/store`. Terminal shim/JNI ownership remains `android/vtcore`,
-with view, gesture and rendering portions in `android/vtview`, `android/vtgestures` and
-`android/vtrender`.
+Runtime JNI, app startup, Venus GPU bridge, in-process AAudio playback, lazy EGL/GLES 3.0 Wayland display rendering, and the guest browser client: `Native.kt`, `GpuService.kt`, `MainApplication.kt`, `hosts/android/src/{lib,gpu,audio,display}.rs`, `hosts/android/open-url.c`, and C sources/headers/patches in `hosts/android/gpu/`. GPU `CMakeLists.txt`, manifests, Gradle packaging, and generated assets belong to `android/build`; guest shell scripts to `android/setup`; terminal fonts to `android/vtrender`; instrumentation to `android/tests`; terminal shim/JNI to `android/vtcore`, `android/vtview`, `android/vtgestures`, `android/vtrender`.
 
 ## Key types
 
-- `MACHINES` — a mutex-protected map from handle (`jlong`, from `NEXT_HANDLE`, counting up from 1
-  and never reused in a process) to `RegisteredMachine` (`Arc<Machine>` plus `has_gpu: bool`); a poisoned lock is recovered. `vt.rs` looks
-  kernels up in the same table through `machine(handle)`.
-- `Native` — `internal object` with 41 `@JvmStatic external` functions, 19 of them
-  `@Throws(IOException::class)`; its initialiser loads the library and calls the private
-  `init(BuildConfig.DEBUG)`.
-- `guarded!` — the macro every JNI body runs in: `(name, fallback, body)`, or
-  `(name, throws env, fallback, body)` for the functions Kotlin declares `@Throws`.
+- `MACHINES` (`Mutex<BTreeMap<jlong, RegisteredMachine>>`) — holds `Arc<Machine>`, `has_gpu`, and `display: Option<Arc<AndroidDisplay>>`; `NEXT_HANDLE` starts at 1 (`Relaxed`), `machines()` recovers poisoned locks, `machine()`/`display_of()` clone outside the guard.
+- `CANCEL_FLAGS` (`Mutex<BTreeMap<jlong, Arc<AtomicBool>>>`) — backup cancel handles (`NEXT_CANCEL_FLAG` starts at 1; handle 0 is uncancellable, missing nonzero is canceled).
+- `STORE_SESSIONS` / `StoreSessionGuard` — thread-local `RefCell<BTreeMap<jlong, ActiveStoreSession>>` scoping synchronous `withStore` callbacks against re-entrancy (`in_use`) and cross-thread/closed use (`EBADF`).
+- `AndroidRenderer` / `Channel` / `ProbeRoute` / `AndroidContext` / `AndroidMapping` / `CpuExports` (`gpu.rs`) — Venus IPC channel (`GpuConnection`), forward/reverse `GpuRoute` probe result, refcounted Vulkan/AHB/SHM `Backing`, and reverse allocation queue.
+- `AndroidAudioBackend` / `AndroidAudioStream` / `ReconnectQueue` (`audio.rs`) — NDK `libaaudio` playback backend implementing `appine_kernel::audio::{AudioBackend, AudioStream}` with RT `SharedRing` callback and background `"audio-reconnect"` worker.
+- `AndroidDisplay` / `DisplayShared` / `AndroidDisplaySink` / `GlRenderer` / `SurfaceTex` / `PresentedScene` (`display.rs`) — `DisplayBackend` wrapping `Arc<appine_wayland::Compositor>` with a lazy `"appine-gles"` EGL 1.4 / GLES 3.0 render thread.
+- `Native.{DisplayWindow, DisplayListener, BackupProgress, PortMapping, PollBatch}` — Kotlin JNI data/callback types preserved in `proguard-rules.pro`.
 
 ## Public entry points
 
-- Init: `init(verbose)` (private; stderr redirect, debug log).
-- Store: `importRootfs`, `syncRootfs`, `writeFile`, `readFile` (null on `ENOENT`).
-- Browse: `browseStat`, `browseList`, `browseOpen`, `browseSniff`, `browseSearch`, `browseGenerations` (read);
-  `browseImport`, `browseCreate`, `browseRemove`, `browseRename`, `browseMove`, `browseOpenWrite`, `browseWritten`
-  (through the store's change path; `browseWritten` is not `@Throws` and ignores every error).
-- Kernel: `start(store, tier, gpu, sharedStorage)` (GPU probing defaults to false; the nullable
-  fourth argument defaults to `Environment.getExternalStorageDirectory().absolutePath`,
-  and null disables mounting for isolated callers; 1 = Tier 1, else Tier 0; `gpu = true`
-  probes `:venus` and attaches its renderer when supported; false avoids binding; the kernel starts with
-  `debug.exception-trace` at 1, so guest crashes reach the kernel log and with it the bug reports;
-  0 and an `IOException("cannot start: …")` on failure), `hasGpu(machine)` (whether the registered handle has a host GPU renderer; false if stopped or panicked; does not take the BKL), `boot`, `setRoutes`, `takeListens`,
-  `takeKills`, `bklStall` (the latest too-long hold of the BKL as
-  `<id>\t<seconds>\t<report>\t<end record or empty>`, tabs and line breaks in the last two turned
-  into spaces, or null; it does not take the BKL), `takePower`, `processes`, `guestCpuTime`
-  (live-plus-exited guest CPU nanoseconds under the BKL; −1 for a stopped handle or caught panic), `loginRuleInputs` (inode, size, mtime and ctime of the five rule inputs under one BKL hold; four zeros for a missing path), `takeChangedDirs`,
-  `trimMemory`, `shutdown`, `stop`.
-- Consoles and processes: `openConsole`, `spawn` (negative console = the app's stdio), `read`,
-  `write` (until all bytes are written), `resize`, `closeConsole`, `waitFor`, `consoleCwd`. The app
-  itself no longer calls `read` or `resize` (the terminal's pump and resizes go through `vt.rs`);
-  `MachineTest` does.
+All 74 `@JvmStatic external` methods in `Native.kt` map 1:1 to `Java_io_github_mthli_appine_Native_…` in `hosts/android/src/lib.rs` (3 private, 25 `@Throws(IOException::class)`). Omitted return types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately.
+
+### Initialization and rootfs
+
+| Signature | Contract |
+| --- | --- |
+| `private init(verbose: Boolean)` | Loads `appine`; redirects stderr once if `verbose`; sets `APPINE_LOG=1`. |
+| `importRootfs(store: String, tarball: String)` | Imports tar.gz into a new store in an empty dir. |
+| `syncRootfs(store: String)` | Syncs store host filesystem before rename. |
+| `newCancelFlag(): Long` / `cancelFlag(Long)` / `freeCancelFlag(Long)` | Allocates, signals, and frees a `CANCEL_FLAGS` handle. |
+| `exportRootfs(store, fd, cancel, onProgress?)` / `importRootfsFd(...)` | Dups `fd` (`F_DUPFD_CLOEXEC`), streams PAX `.tar.gz`, maps cancel/nospace/malformed errnos to `backup:*` `IOException`s. |
+| `validateBackupStore(store: String): String` | Returns `"alpine"` or `"debian"`, else `backup:unsupported_distro` / `wrong_architecture` / `invalid_archive`. |
+| `withStore(store: String, action: LongConsumer)` | Opens short-lived `Store` without reaper, binds thread-local handle, preserves Java exceptions. |
+| `storeWriteFile(session, path, data, mode, overwrite, uid=0, gid=0)` | Writes on active `withStore` session without WAL sync; rejects negative `uid`/`gid`; preserves owner/mode on rewrite. |
+| `storeReadFile(session, path): ByteArray?` | Reads regular file on active `withStore` session (`null` on `ENOENT`, `IOException` on `EBADF`/errors). |
+| `writeFile(store, path, data, mode, overwrite, uid=0, gid=0)` / `readFile(store, path)` | One-shot config I/O sharing `storeWriteFile`'s `u32` `uid`/`gid` validation and overwrite semantics. |
+
+### Document browsing and mutation
+
+Paths encode `%`, controls, and invalid UTF-8 as `%XX`; new names are literal UTF-8. Stat fields are tab-separated `d|f`, bytes, ms mtime, decimal `mode & 07777`.
+
+| Signature | Contract |
+| --- | --- |
+| `browseStat` / `browseGenerations` / `browseList` | Follows symlinks for stat; snapshots ordered path generations; lists encoded child name + stat. |
+| `browseOpen` / `browseOpenWrite(store, top, path, truncate, append)` | Transfers adopted regular-file fd (read-only or home-confined read/write). |
+| `browseSniff(store, paths): BooleanArray` | Checks first 1,000 paths (4 KiB UTF-8/no-NUL, allowing truncated final char); remainder false. |
+| `browseSearch(store, dir, query, limit): Array<String>` | BFS case-insensitive substring search (`SEARCH_BUDGET = 50,000`). |
+| `browseImport` / `browseCreate` / `browseRemove` / `browseRename` / `browseMove` / `browseWritten` | Home-confined mutations validating `uid`/`gid` (`u32::try_from`), collision-safe create/import, and post-close guest inotify replay. |
+
+### Machine, consoles and display
+
+| Signature | Contract |
+| --- | --- |
+| `start(store, tier, gpu=false, gui=false, sharedStorage=Android shared directory): Long` | Starts Tier 1 (`tier==1`) or interpreter with unconditional audio and optional GPU/Wayland display, then mounts shared storage before handle registration; `null` disables storage for isolated tests; throws `IOException` on failure. |
+| `hasGpu(machine)` / `hasGui(machine)` | Lock-free capability availability flags at machine registration. |
+| `displaySetListener` / `displayAttachSurface` / `displayDetachSurface` / `displayVsync` / `displaySetScale` | Registers global-ref `DisplayListener`; attaches/detaches `ANativeWindow` (`appine-gles` join); drives VSync and scale overrides (`0f` = Auto). |
+| `displayWindows` / `readDisplayWindows` / `displayActivateWindow` / `displayCloseWindow` | Snapshots toplevel metadata (`id`, `title`, `appId`, `active`) and activates/closes toplevels. |
+| `displayPointerMotion` / `Delta` / `Button` / `Axis` / `AxisStop` / `SetCursorVisible` | Translates physical pixels/deltas to logical coords, injects pointer motion/buttons, atomic X/Y `wl_pointer.frame`/`axis_stop`, and cursor visibility. |
+| `displayTouch` / `displayKey` / `displayImePreedit` / `ImeCommit` / `ImeDeleteSurrounding` / `displaySetClipboard` | Injects `wl_touch`, evdev keycodes + XKB mods, `zwp_text_input_v3` IME (with `wl_keyboard` fallback), and `wl_data_device` clipboard. |
+| `boot` / `setRoutes` / `openConsole` / `spawn` / `read` / `write` / `resize` / `closeConsole` / `waitFor` / `consoleCwd` | Boots inittab; installs host routes; manages PTY consoles (`1..65535` clamp, `0` on empty read, `-1` failure). |
+| `readPortMappings` / `trimMemory` / `shutdown` / `stop` | Decodes private `portMappings` snapshot; trims DBT/file/VFS caches; orderly `shutdown` vs immediate `stop` (`kill_all`). |
+
+### Service poll records
+
+| Signature | Result |
+| --- | --- |
+| `takeListens` / `takeKills` / `bklStall` / `takePower` / `processes` / `guestCpuTime` | Individual drains/samples for binds, bug/OOM kills (`restore_kills` rollback on JNI null), watchdog stalls, power, group count, and saturated CPU ns. |
+| `loginRuleInputs` / `setTrackChangedDirs` / `takeChangedDirs` | Samples `/etc`, `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/var/lib/appine/admins`; enables/drains changed store dirs. |
+| `poll(machine, trackChangedDirs, sampleLoginRules): PollBatch?` | Wraps private `pollBatch` under one BKL hold (`[power, processes, cpuTime]` + `[listens, kills, changedDirs, loginRuleInputs]`); rolls back kills on JNI error; `null` if stopped. |
 
 ## Data flow / lifecycle
 
-### Handles
+### Process entry and stderr
 
-- When `Native.start` receives `gpu = true`, the nonexported `:venus` service probes the hardware under the app UID. `GpuService.connect` binds with `BIND_AUTO_CREATE | BIND_IMPORTANT`, transfers the socket descriptor at most once via an `AtomicReference`, awaits up to 3 s for `onServiceConnected` when OEM schedulers (such as Samsung `FreecessController` during activity switches) return false from `bindService` while delivering the binding asynchronously, and calls `close()` (including `unbindService`) on failure. On success
-  `Native.start` supplies an Android renderer to the machine and records `has_gpu = true`; when `gpu = false`, `:venus` is not bound and `has_gpu` is false. Each DRM context uses a seqpacket
-  connection to a service thread. The application normally imports coherent Android Hardware Buffers on its
-  mapping device. If that probe fails, a second two-device copy tests CPU export. On success the machine
-  process maps the original coherent allocation and sends its AHB to the service on a per-context allocation
-  socket. The decoder exposes the probed GPU with the CPU mapping flags at the GPU import index.
-  Pending exports are keyed by Venus memory ID until DRM blob creation takes the mapping, Vulkan frees it,
-  or the context disconnects. A retirement thread holds submitted buffers through their fence and handles
-  memory release and Binder unbinding. Context teardown waits for the GPU in the service process.
+`MainApplication.onCreate()` returns early in `"$packageName:venus"`; otherwise sets `GpuService.app`, calls `Privacy.install` then `Diagnostics.install`. `Native.init` runs `redirect_stderr()` once (`pipe` -> `"stderr-log"` -> `dup2(write_end, 2)` -> close `write_end`; pipe/spawn error leaves fd 2 untouched; logs LF lines without NUL under `"appine"`) and sets `APPINE_LOG=1` when `verbose`.
 
-- `start` parses the nullable shared-storage path inside `guarded!`, builds `MachineOptions`
-  (tier, exception trace), starts a renderer-aware `Machine`, mounts the supplied path at `/storage/emulated/0`
-  and `/sdcard`, then registers it. A mount configuration error throws `IOException` and returns
-  0 before registration; missing host access is deferred to guest operations. GPU probing defaults to false; calls without an explicit
-  shared-storage path use the default path; the native descriptor is `(Ljava/lang/String;IZLjava/lang/String;)J`.
-  Every call clones the `Arc` under the table lock and releases the lock before working, so a
-  blocked call keeps its kernel alive across a concurrent `stop`.
-- `stop` removes the handle and then kills everything; `shutdown` runs the inittab shutdown
-  (poweroff, 30 s) while the handle is still registered and then removes it. Both drop the removed
-  `Arc` only after the table lock is released, since the last reference's drop (`kill_all`, sync,
-  joining the timer thread, stopping the watchdog) can take long. Whichever thread finishes the
-  last call on a removed kernel runs that drop.
-- After the kernel is gone: `read` and `write` return −1, `waitFor` −9, `openConsole` and `spawn`
-  throw "the machine is stopped", `takeListens`, `takeKills` and `takeChangedDirs` return empty
-  arrays, `bklStall`, `loginRuleInputs` and `consoleCwd` null, `takePower` and `processes` 0, `guestCpuTime` −1, and the rest
-  (`boot`, `setRoutes`, `resize`, `closeConsole`, `trimMemory`, `shutdown`, `stop`) do nothing.
-- `browseImport` calls an `IntConsumer` synchronously with a borrowed staging fd, returns the
-  encoded name after publication, and propagates any exception thrown by the writer. All throwing
-  browse calls (`browseStat`, `browseGenerations`, `browseList`, `browseOpen`, `browseSniff`,
-  `browseSearch`, `browseImport`, `browseCreate`, `browseRemove`, `browseRename`, `browseMove`,
-  `browseOpenWrite`) map store/browse errnos via `browse_error`: `ENOENT`/`ENOTDIR` to
-  `FileNotFoundException`, `EEXIST` to `FileAlreadyExistsException`, `EACCES` to
-  `AccessDeniedException`, and all other errnos (`ENOSPC`, `EISDIR`, `EINVAL`, `ENAMETOOLONG`,
-  `ELOOP`, `EIO`, etc.) to `IOException`. Other runtime calls use `IOException` or sentinel values.
-  `openConsole` and `resize` clamp rows and columns to 1–65535.
-- `setRoutes` parses lines of `<hex destination>/<prefix> <hex gateway or -> <interface>` (later
-  fields ignored); hex fields must be ASCII and even, the destination 4 or 16 bytes and the gateway
-  the same length; the metric is 0 for IPv4, and for IPv6 1024 for a default route, else 256.
-  Malformed lines are dropped silently.
+### Machine lifetime and locking
 
-### Callers
+`start` passes `exception_trace = true`, optional `gpu::renderer`, `AndroidAudioBackend::new()`, and optional `AndroidDisplay::new` to `Machine::start_with_devices`; unavailable GPU yields `None` without failing start. `shutdown` clones `Arc<Machine>`, runs `Machine::shutdown(Power::PowerOff, SHUTDOWN_TIMEOUT)` (30 s inittab + SIGTERM + 1 s grace + `kill_all`), then removes from `MACHINES`; `stop` removes first then calls `kill_all`.
 
-- GPU context setup attaches its caller to the JVM to bind the service. The retirement thread attaches
-  to release the binding. Other runtime JNI callers include the main thread (`bklStall`, and `openConsole`/`spawn` from a tab's
-  start), `appine-start` (`start`, OpenRC setup's `spawn`/`waitFor` and `boot` when setup installs it), the service's worker (the poll's calls, `setRoutes`,
-  `consoleCwd`, `trimMemory`, `stop`, `shutdown`, the rules refresh's `spawn`), `appine-login-rules` (the refresh's `waitFor`), `appine-boot`
-  (`spawn`, `waitFor`, `boot` only when setup did not already boot), each tab's `vt-writer` (`write`) and `vt-waiter` (`waitFor`),
-  the provider's binder threads (browse functions, `readFile`), and each tab's `vt-pump`, which reads
-  the console through `Machine::read_console_run_timeout` in `vt.rs` and calls back into Java from inside
-  `pump`.
+Missing handle returns: `openConsole`/`spawn` throw `"the machine is stopped"`; `read`/`write`/`guestCpuTime` return `-1`; `waitFor` `-9`; `hasGpu`/`hasGui` `false`; `takePower`/`processes` `0`; `takeListens`/`takeKills`/`takeChangedDirs` empty `String[]`; `consoleCwd`/`bklStall`/`portMappings`/`loginRuleInputs`/`displayWindows`/`pollBatch` `null`; void calls no-op.
 
-### stderr and panics
+### Store transactions and error propagation
 
-- `init` redirects stderr once: creates a pipe, spawns the `stderr-log` thread first (writing each
-  line to logcat with tag `appine`, priority INFO; lines containing NUL are dropped), and only then
-  redirects fd 2 via `dup2` (closing `write_end` if `write_end != 2`). A failing `pipe` or thread
-  spawn closes any open pipe ends without touching fd 2; a failing `dup2` closes `write_end` so the
-  reader exits cleanly while fd 2 stays as it was. `verbose` sets `APPINE_LOG=1`.
-- Panics are contained at two layers. The kernel wraps most `Machine` methods in `host_call`,
-  which turns a panic into an error of the call when containment is on (`APPINE_ON_BUG=kill`, or
-  by default whenever debug assertions are off, which is always on Android) and aborts the process
-  otherwise. Everything else is caught by `guarded!`: `Machine::wait`, `processes`, `cpu_time_ns`, `take_power`,
-  `stall`, `sync_store`, the Tier 1 pool trim, the wait loops of console reads and writes, the
-  unwrapped parts of `boot`, `shutdown`, `kill_all` and `Machine`'s drop (their wait loops, flags,
-  inittab plan parsing and thread joins; their signals, inittab reads, spawns and syncs run in
-  `host_call`), and the JNI code itself, `vt.rs` included. `guarded!` runs the body in
-  `catch_unwind`: the panic message reaches logcat through the panic hook's stderr, a
-  line names the function, and the call returns its fallback (−1 for console reads and writes,
-  `openConsole`, `spawn`, `browseOpen` and `browseOpenWrite`; 0 for `start`, `takePower` and
-  `processes`; −9 from `waitFor`; null for objects; nothing for unit). The `@Throws` functions
-  also throw `IOException("internal error in …")` unless an exception is already pending. Kernel
-  state a panic left half changed (a poisoned lock, a held BKL) is not repaired, so later calls
-  may fail or wait.
+Browse opens a fresh `Store` per call (live kernels commit on open and suspend deferral until close), confines mutations by real path, and calls `browse_changing` (which calls `machine::store_changed` after closing its `Store` even on error). `browseImport` commits detached staging before calling `IntConsumer.accept(int)`, syncs, verifies home inode, and publishes by collision-safe rename; Java exceptions in the writer leave `EIO` cleanup and propagate pending. `browse_error` maps `ENOENT`/`ENOTDIR` -> `FileNotFoundException`, `EEXIST` -> `FileAlreadyExistsException`, `EACCES` -> `AccessDeniedException`, others -> `IOException`.
 
-### Application startup
+### Route translation
 
-- `MainApplication.onCreate` skips app-wide setup in `:venus`. The main process registers the GPU
-  application context and installs `Privacy` (`android/privacy`) and `Diagnostics`
-  (`android/reports`). Manifest registration and provider configuration are in `android/build`.
+`parse_route` reads `<hex dst>/<prefix> <hex gw|-> <iface>`, requiring even-length ASCII hex and matching 4/16-byte dst/gw; metrics are 0 (IPv4), 1024 (IPv6 `/0`), or 256 (other IPv6). Empty input installs empty routes; null restores host synthesis; array-conversion errors keep prior routes.
 
-### Guest browser client
+### Renderer binding and capability probe (`gpu.rs`, `GpuService.kt`, `hosts/android/gpu/`)
 
-- `android/build` packages `hosts/android/open-url.c` as the static `appine-open-url` asset
-  for either distro; no guest package is needed.
-- The client rereads `/etc/appine/browser`, connects to IPv4 loopback, sends token and URL lines
-  and waits up to 5 s total for an `OK` reply. Invalid arguments/configuration, connection failures,
-  refusal or a missing reply print an error and exit 1; URLs and tokens are never logged.
-  Only HTTP(S) URLs up to 8192 bytes are accepted; the service performs strict UTF-8/URI checks.
-  A timeout means no acknowledgment: it cannot prove no launch occurred or cancel buffered TCP requests.
+- `Service::connect` creates a `SOCK_SEQPACKET | SOCK_CLOEXEC` pair (10 s timeouts on app end), passes worker fd to `GpuService.connect` (direct executor, `BIND_AUTO_CREATE | BIND_IMPORTANT`, 3 s wait on `false`, one-way `FIRST_CALL_TRANSACTION` via `AtomicReference.getAndSet(null)` to `"appine-venus"` -> `runWorker`), and issues `GPU_OPEN`.
+- `worker.c` runs `appine_gpu_probe_forward` (`ANDROID_BLOB`), falling back to `appine_gpu_probe_reverse` (`CPU_EXPORT_BLOB` for Mali) on `probe.c`'s two-device non-dedicated AHB copy test (5 s fence wait). `gpu.rs` passes `mapper_route` (`Forward` or `Reverse`) to `appine_mapper_create` (verifying UUID and `coherent_types` pre-`vkCreateDevice`), keeps `reverse = None` in forward mode (`CpuExports` runs only in reverse mode), and reads `vkr_get_capset`.
+
+### Commands, shared memory, fences and teardown (`gpu.rs`, `hosts/android/gpu/`)
+
+- Contexts open off-BKL (`VIRTGPU_CONTEXT_INIT`) with a service thread, seqpacket stream, context mutex, `SIGPIPE` blocked, and threaded virglrenderer callbacks. `GPU_SUBMIT` accepts up to 1 MiB in 16 KiB chunks (rings 0–63). `GPU_REVERSE_ALLOCATOR` (5 s timeouts, `"venus-allocate"` thread) allocates coherent pages by Venus memory ID.
+- `mapper.c` verifies `F_SEAL_SHRINK | F_SEAL_GROW` for `SHM` and passes gralloc handles over an auxiliary Unix stream socket with a 2 s `SO_RCVTIMEO` (`appine_gpu_map`); `android-blob.patch` exports page-rounded AHB blobs (`<= UINT32_MAX - page_size`); `android_blob.c` performs single-layer height-1 AHB checks; `gpu.rs` verifies a 4096-aligned `backing.base` and `size <= backing.size`. Reverse clears host-visible/coherent/cached flags on all types and assigns the CPU type's bits to the GPU import index.
+- `"venus-retire"` polls fence pipe writers indefinitely (`EINTR` retried), sending `GPU_RELEASE` under context lock on mapping drop. Context drop shuts command IPC immediately and queues `Deferred::Disconnect`; `venus-teardown.patch` finalizes `ring_monitor` before ring teardown and preserves `dev->object_mutex`.
+
+### In-process AAudio playback (`audio.rs`)
+
+`open_playback` lazily spawns `"audio-reconnect"` and eagerly opens `NativeStream` (`SHARED`, `USAGE_MEDIA`, `CONTENT_TYPE_MUSIC`, float preferred with `i16` fallback, adaptive `NONE`/`LOW_LATENCY`); `start()` opens only if `slot.native` is `None`. RT `data_callback` estimates delay and renders from `SharedRing` lock-free; `error_callback` / `AAUDIO_ERROR_DISCONNECTED` retry 5 times (`20..200 ms`, `Condvar`-interruptible) before marking `DISCONNECTED`. `shutdown` joins `"audio-reconnect"` and stops/closes all weak-upgraded streams before freeing `CallbackCtx`.
+
+### Lazy EGL/GLES 3.0 Wayland display (`display.rs`)
+
+- `AndroidDisplay::new` wraps `Arc<appine_wayland::Compositor>`. `attach_surface` acquires `ANativeWindow`, computes output scale (Auto snaps `density.clamp(1.0, (min_edge / 540).max(1.0))` down by `0.25`; manual `1.0..=4.0`), and lazily spawns `"appine-gles"`; `detach_surface` / `shutdown` synchronously joins `"appine-gles"` so `EGLSurface`/`ANativeWindow` release before `surfaceDestroyed` returns.
+- `AndroidDisplaySink` coalesces `onFrameRequested()` (`frame_requested` `AtomicBool`); `request_frame` wakes `"appine-gles"` immediately for eager pre-VSync `prepare_snapshot` upload (`finish_frame_upload`), while `request_vsync` schedules Choreographer without `dirty` (direct `compositor.on_vsync` when idle).
+- `GlRenderer` uses `eglSwapInterval(0)`, skips redundant swaps when `last_presented == Some(scene)`, culls via `draw_plan_with`, uses `glInvalidateFramebuffer` on opaque fullscreen, ping-pongs `>= 75%`-area updates across two texture slots (`SurfaceTex.slots`), uploads `upload_damage_rects` (`>= 75%`-width tight rows zero-copy else `scratch`, with `pread` fallback), swizzles BGRA->RGBA, and draws a 16×16 arrow cursor when clients omit one. Input methods convert physical pixels/deltas via `px_to_logical` and forward pointer/axis/touch/key/IME/clipboard events.
+
+### Guest browser client (`open-url.c`)
+
+Validates `http://` or `https://` URL `<= 8192` B (excluding `<= 0x20` and `0x7f`) before reading `/etc/appine/browser` (base-10 port `1..65535`, LF, 36-char lowercase UUID, LF, EOF), connects nonblocking IPv4 loopback under one 5 s monotonic deadline, sends `<token>\n<url>\n` (`MSG_NOSIGNAL`), half-closes writes, and reads up to 159 B (`OK\n` -> 0; `ERROR <printable>\n` -> 1; timeout cannot cancel delivered requests).
+
+### Shared-storage startup
+
+Shared storage is appended after `gui` in both Kotlin and JNI; its directory is obtained from
+Android by default. Attachment runs after `Machine::start_with_devices` and before registering
+the handle. A mount failure throws without publishing a partially initialized machine.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `TerminalService`, `VtSession`, `ConsolePty`, `Rootfs`, `Documents` and `android/tests`
-  call `Native`; `vt.rs` uses `guarded!`, `machine`, `string`, `throw` and the handle table.
-- `android/build` compiles and packages this bridge and the guest browser client.
+- `TerminalService` (`start`, `hasGpu`, `hasGui`, `boot`, `poll`, `bklStall`, `readPortMappings`, `takeKills`, `setRoutes`, `setTrackChangedDirs`, `consoleCwd`, `trimMemory`, `shutdown`, `stop`, `displaySetListener`, cancel flags); `Rootfs`, `Documents`, `ConsolePty`, `VtSession`, `DisplayActivity`/`DisplayInputView`; `android/vtcore` (`guarded!`, `machine`, `string`, `throw`); `kernel/files` & `kernel/hostmem`; `android/setup` (packages `open-url.c`); `android/tests`.
 
 ### Outbound
 
-- `appine_kernel` (`Machine`, `MachineOptions`, routes, store and browse functions), `jni` 0.21,
-  `libc` and Android `liblog`; terminal JNI also uses `libjnigraphics`.
-- `MainApplication` installs `android/privacy` and `android/reports` diagnostic capture.
-- `android/service` receives the guest browser client's requests; `android/build` supplies its asset.
+- `appine_kernel` (`Machine`, `vfs::browse`, `Store`, `audio`, `gpu`, `display`, `bug::host_call`, `SHUTDOWN_TIMEOUT`); `appine_wayland` (`Compositor`, `DisplaySink`, `OutputConfig`, `SceneSnapshot`, `ShmError`); `jni`, `libc`, NDK (`liblog`, `libandroid`, `libEGL`, `libGLESv3`, `libaaudio`, Vulkan/AHB), patched `virglrenderer`; `MainApplication` calls `android/privacy` and `android/reports`; `open-url.c` calls `BrowserBridge` (`android/service`).
 
 ## Invariants and gotchas
 
-- JNI symbol names hard-code `io.github.mthli.appine.Native` (and `VtNative` for the libghostty-vt
-  terminal's functions); each `external fun` has exactly one `Java_…` function.
-- `Native.start`'s default path and JNI GPU and storage parameters must stay in sync; Settings owns Android's
-  all-files grant flow, while the kernel performs host access under the app's credentials.
-- The crate is `#![cfg(target_os = "android")]`, so it is empty on other hosts, where `build.rs`
-  only prints its rerun lines.
-- Every JNI function's body goes in `guarded!` (with `throws env` exactly when Kotlin declares
-  `@Throws`); the macro is defined before `mod vt` so `vt.rs` can use it, and its closure moves the
-  parameters, so a `return` inside returns from the body only.
+### Panic boundaries and JNI refs
+
+- `bug::host_call` catches kernel panics (`APPINE_ON_BUG=kill`, or `!cfg!(debug_assertions)` — true in both APK builds); `guarded!` catches JNI panics (throwing `IOException` only on `throws env` calls without a pending exception, returning `-1`/`-9`/`0`/`false`/`null`/`Unit` otherwise). `"venus-allocate"` runs outside `guarded!`.
+- `strings`/`string_array`/`set_raw_object_slot` delete temporary local refs; `DisplayShared::with_listener` attaches under `GlobalRef` and clears exceptions; void methods like `writeFile` return silently if arg conversion fails without a pending Java exception.
 
 ## Confirmed bugs / technical debt
 
-- A failed string conversion with no pending exception makes void calls return silently
-  (unreachable from the non-null Kotlin signatures).
+- `browseSearch` clamps nonpositive limits to 0, but `browse::search` checks the limit after pushing a match (0 yields 1 row; `Documents` passes 200).
+- Socket timeouts do not bound fence retirement or driver idle; an unsignaled fence retains mappings and delays disconnect/unbind, and probe cleanup can outlive its client.
+- Void JNI methods (e.g. `writeFile`) return silently if arg conversion fails without a pending Java exception.
 
 ## Open questions
 
-- Successful hardware-backed 16 KiB-page operation still awaits a device test. Both tested AHB paths use one physical device.
+None.
 
 ## To verify
 
-- Real-device shared-storage grant/revoke behavior and vendor restrictions; source-level JNI and
-  Kotlin signature checks and both-tier host tests do not establish Android permission UI behavior.
-- The static browser launcher on Debian and a 16 KB-page device; current bridge tests use Alpine on API 34.
+- Both AHB routes, guest `mmap`, and teardown on physical 16 KiB-page hardware (incl. driver stalls and OEM-delayed binds).
+- Packaged browser client on Debian and 16 KiB-page Android; AAudio route-change reconnect, background playback, and Debian audio on 16 KiB-page hardware.
+- `AndroidDisplay` / `appine-gles` on Mali GPUs, physical 16 KiB-page devices, and physical-device scroll/fling feel.

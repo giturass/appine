@@ -3,7 +3,9 @@
 //!
 //! cgroup v2 has no v1 `devices.allow`; runc and crun attach an eBPF program to each container's
 //! cgroup, and the kernel uses it to decide whether to allow a process to open a device node or
-//! mknod. This is the only program type here: the verifier ([`verify`]) checks programs as Linux
+//! mknod. Device filters are the only attachable program type here (`BPF_PROG_TYPE_CGROUP_SKB`
+//! also loads without context access so callers such as cilium/ebpf can probe `BPF_PROG_ATTACH`);
+//! the verifier ([`verify`]) checks programs as Linux
 //! 6.1's `do_check` does, with the same error codes, and the interpreter ([`run`]) executes them;
 //! they are attached to cgroups ([`crate::cgroup`]), and opening a device or mknod runs the
 //! effective programs of that cgroup ([`check_device`]).
@@ -20,8 +22,15 @@ use std::rc::{Rc, Weak};
 use crate::errno::Errno;
 use crate::kernel::Kernel;
 
+/// `BPF_PROG_TYPE_CGROUP_SKB` (accepted on load so callers such as cilium/ebpf can probe
+/// `BPF_PROG_ATTACH` support, but not attachable).
+pub(crate) const PROG_TYPE_CGROUP_SKB: u32 = 8;
 /// `BPF_PROG_TYPE_CGROUP_DEVICE`.
 pub(crate) const PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+/// `BPF_CGROUP_INET_INGRESS` / `BPF_CGROUP_INET_EGRESS` (valid `expected_attach_type` values for
+/// `BPF_PROG_TYPE_CGROUP_SKB`).
+pub(crate) const ATTACH_CGROUP_INET_INGRESS: u32 = 0;
+pub(crate) const ATTACH_CGROUP_INET_EGRESS: u32 = 1;
 /// `BPF_CGROUP_DEVICE` (the attach type).
 pub(crate) const ATTACH_CGROUP_DEVICE: u32 = 6;
 /// Attach flags: child cgroups may attach their own (overriding it), several may be attached, one
@@ -83,6 +92,7 @@ impl Insn {
 /// [`Registry`] records it by id (`BPF_PROG_GET_FD_BY_ID`).
 pub(crate) struct Prog {
     pub id: u32,
+    pub prog_type: u32,
     pub insns: Vec<Insn>,
     pub name: [u8; 16],
     /// The first 8 bytes of the SHA-1 of the instructions (Linux's `bpf_prog_calc_tag`).
@@ -281,8 +291,10 @@ mod op {
 const HELPERS: [i32; 7] = [5, 7, 8, 15, 42, 80, 125];
 
 /// Verifies a program (Linux's `bpf_check`: first the control flow, then each instruction in
-/// program order). Returns the number of instructions processed.
-pub(crate) fn verify(insns: &[Insn]) -> Result<u32, Reject> {
+/// program order). Returns the number of instructions processed. Only
+/// [`PROG_TYPE_CGROUP_DEVICE`] exposes a context layout; [`PROG_TYPE_CGROUP_SKB`] rejects context
+/// reads while still accepting self-contained probe programs.
+pub(crate) fn verify(prog_type: u32, insns: &[Insn]) -> Result<u32, Reject> {
     let n = insns.len();
     // LD_IMM64 takes two slots, and the second one is not an instruction
     let mut second = vec![false; n];
@@ -372,7 +384,7 @@ pub(crate) fn verify(insns: &[Insn]) -> Result<u32, Reject> {
                 flow(pc + 1, r);
             }
             op::LDX => {
-                ldx(&mut r, &i)?;
+                ldx(prog_type, &mut r, &i)?;
                 flow(pc + 1, r);
             }
             op::ST | op::STX => {
@@ -547,7 +559,7 @@ fn alu(r: &mut Regs, i: &Insn) -> Result<(), Reject> {
     write_reg(r, i.dst, t)
 }
 
-fn ldx(r: &mut Regs, i: &Insn) -> Result<(), Reject> {
+fn ldx(prog_type: u32, r: &mut Regs, i: &Insn) -> Result<(), Reject> {
     if i.code & 0xe0 != op::MEM {
         return reject(Errno::EINVAL, format!("unknown opcode {:02x}", i.code));
     }
@@ -562,7 +574,8 @@ fn ldx(r: &mut Regs, i: &Insn) -> Result<(), Reject> {
         (1 << (size * 8)) - 1
     };
     match base {
-        Ty::Ctx { off: 0 } if ctx_access(i.off as i64, size) => {}
+        Ty::Ctx { off: 0 }
+            if prog_type == PROG_TYPE_CGROUP_DEVICE && ctx_access(i.off as i64, size) => {}
         Ty::Ctx { off: 0 } => {
             return reject(
                 Errno::EACCES,
@@ -1050,6 +1063,7 @@ mod tests {
     fn prog(insns: Vec<Insn>) -> Prog {
         Prog {
             id: 1,
+            prog_type: PROG_TYPE_CGROUP_DEVICE,
             insns,
             name: [0; 16],
             tag: [0; 8],
@@ -1069,7 +1083,7 @@ mod tests {
     #[test]
     fn runs_a_device_filter() {
         let insns = device_prog();
-        assert!(verify(&insns).is_ok());
+        assert!(verify(PROG_TYPE_CGROUP_DEVICE, &insns).is_ok());
         let p = prog(insns);
         let ask = |ty: u32, acc: u32, major, minor| run(&p, [acc << 16 | ty, major, minor], &ENV);
         assert_eq!(ask(DEV_CHAR, ACC_READ | ACC_WRITE, 1, 3), 1);
@@ -1081,7 +1095,11 @@ mod tests {
 
     #[test]
     fn rejects_like_linux() {
-        let errno = |insns: Vec<Insn>| verify(&insns).err().map(|r| r.errno);
+        let errno = |insns: Vec<Insn>| {
+            verify(PROG_TYPE_CGROUP_DEVICE, &insns)
+                .err()
+                .map(|r| r.errno)
+        };
         let exit = insn(0x95, 0, 0, 0, 0);
         let mov1 = insn(0xb7, 0, 0, 0, 1);
         assert_eq!(
@@ -1146,7 +1164,7 @@ mod tests {
             insn(0x57, 0, 0, 0, 1),
             insn(0x95, 0, 0, 0, 0),
         ];
-        assert!(verify(&insns).is_ok());
+        assert!(verify(PROG_TYPE_CGROUP_DEVICE, &insns).is_ok());
         assert_eq!(run(&prog(insns), [0; 3], &ENV), 1);
         // After a call r1 can no longer be read
         let bad = vec![
@@ -1154,7 +1172,28 @@ mod tests {
             insn(0x61, 0, 1, 0, 0),
             insn(0x95, 0, 0, 0, 0),
         ];
-        assert_eq!(verify(&bad).err().map(|r| r.errno), Some(Errno::EACCES));
+        assert_eq!(
+            verify(PROG_TYPE_CGROUP_DEVICE, &bad).err().map(|r| r.errno),
+            Some(Errno::EACCES)
+        );
+    }
+
+    #[test]
+    fn cgroup_skb_probe_verifies_without_ctx() {
+        let probe = vec![insn(0xb7, 0, 0, 0, 0), insn(0x95, 0, 0, 0, 0)];
+        assert_eq!(verify(PROG_TYPE_CGROUP_SKB, &probe), Ok(2));
+        let ctx_read = vec![
+            insn(0x61, 0, 1, 0, 0),
+            insn(0x57, 0, 0, 0, 1),
+            insn(0x95, 0, 0, 0, 0),
+        ];
+        assert!(verify(PROG_TYPE_CGROUP_DEVICE, &ctx_read).is_ok());
+        assert_eq!(
+            verify(PROG_TYPE_CGROUP_SKB, &ctx_read)
+                .err()
+                .map(|r| r.errno),
+            Some(Errno::EACCES)
+        );
     }
 
     #[test]

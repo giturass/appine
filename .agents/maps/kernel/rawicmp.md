@@ -1,143 +1,56 @@
 # kernel/rawicmp Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/rawicmp.md` for the paired decision history (not yet created; decisions from before the split are D2, D22 and the raw-ICMP parts of D9, D12, D18 and D19 in `.agents/decisions/kernel/net.md`).
+> See `.agents/decisions/kernel/rawicmp.md` for the paired decision history (decisions from before the split are D2, D22 and the raw-ICMP parts of D9, D12, D18 and D19 in `.agents/decisions/kernel/net.md`).
 >
-> Verified: 2026-11-22 (split out of the kernel/net full mapping of 2026-11-11; the boundary was checked against the source at the split)
->
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: raw ICMP receive queue honors `SO_RCVBUF`, and rebinding to another address atomically replaces the host ping socket with copied options)
+> Verified: 2026-12-16 (full mapping, 10 claims independently verified; 6 confirmed, 3 partial + 1 refuted patched)
 
 ## Responsibilities
 
-`kernel/rawicmp` emulates guest raw ICMP and ICMPv6 sockets on unprivileged host ping sockets,
-including traceroute's ICMP errors:
-
-- per-socket raw ICMP state (`ICMP_FILTER`, guest `IP_RECVTTL`/`IP_PKTINFO`/`IP_RECVERR`/
-  `IPV6_CHECKSUM`);
-- per-namespace aggregation points (`Tap`) on a host epoll watching ping sockets and TTL-limited
-  UDP probe sockets, tracking guest echo ids and sequences;
-- rebuilding full ICMP error messages, restoring guest echo ids, synthesizing IPv4 headers and
-  fanning messages out to every matching raw socket in the namespace;
-- the raw-ICMP receive and error-draining paths (`raw_recv`, `take_errors`).
-
-Root: `core/kernel/src/rawicmp.rs`, and `raw_recv` and `take_errors` in
-`core/kernel/src/syscall/net.rs`.
-
-Outside the module: socket creation, bind/getsockname/option/send/recv/readiness dispatch and
-`InetSocket` fields (`kernel/net`); namespace address translation (`kernel/netns`); the timer
-thread's periodic tap polling (`kernel/time`); poll/epoll readiness plumbing (`kernel/poll`); host
-socket and epoll `Watch` wrappers (`hal`).
+Emulates guest `SOCK_RAW` `IPPROTO_ICMP` and `IPPROTO_ICMPV6` sockets over unprivileged host `SOCK_DGRAM` ping sockets in `core/kernel/src/rawicmp.rs` + `raw_recv`/`take_errors` in `syscall/net.rs`: socket options (`ICMP_FILTER`/`ICMPV6_FILTER`, `IP_RECVTTL`, `IP_PKTINFO`, `IP_RECVERR`/`IPV6_RECVERR`, `IPV6_CHECKSUM`, `SO_RCVBUF` cap), per-netns `Tap` epoll aggregation, wire echo sequence rewriting (`Echoes`) and guest ID/seq/checksum restoration, lazy TTL-UDP probe tapping (`before_io`/`untap`), full ICMP/ICMPv6 error packet reassembly and fan-out, and blocking/error-queue receives.
 
 ## Key types
 
-- `RawIcmp` — per raw socket: family, `ICMP_FILTER`, guest `IP_RECVTTL`,
-  `IP_PKTINFO` and `IP_RECVERR`, `IPV6_CHECKSUM`, cached `SO_RCVBUF` byte limit (`rcvbuf`), and
-  its `Tap`.
-- `Tap` — per-namespace aggregation point on a host epoll: sources and receivers; held weakly in
-  `Kernel::icmp_taps`. Its `Echoes` history matches wire sequences to successful requests.
-- `Source` — one host fd watched by a `Tap` (a raw socket's ping socket, or an error-only UDP
-  socket that set a TTL).
-- `Receiver` — per raw socket delivery state: data queue, byte count, arrivals and error queue
-  (`Item` / `ErrItem`).
+- `rawicmp::RawIcmp` — per-raw-socket options (`family`, `filter: [u8; 32]`, `recvttl`, `pktinfo`, `recverr`, `checksum` default 2, `rcvbuf` default `212_992`, `tap: Rc<RefCell<Tap>>`).
+- `rawicmp::Tap` — per-`NetNs` `Watch` epoll (`Kernel::icmp_taps` weak refs), `echoes: Echoes`, `sources: Vec<Source>`, `receivers: Vec<Receiver>`.
+- `rawicmp::{Source, Receiver, Item, ErrItem, Arrival}` — host fd watch (`udp` watches errors only), queued reply/error rings (`errors` max 64), and traffic accounting record.
+- `rawicmp::Echoes` — 65,536-entry ring mapping wire sequences back to `(family, host_id, guest_id, guest_seq)`.
 
 ## Public entry points
 
-- `rawicmp::{tap_for, register, replace_source, udp_setsockopt, before_io, untap, dispatch, check_taps}` and
-  `RawIcmp::{send, setsockopt, getsockopt, sync_rcvbuf, rcvbuf, present}`.
-- `raw_recv` and `take_errors` in `core/kernel/src/syscall/net.rs` (called from `kernel/net`'s
-  socket receive and send/option paths).
+- `rawicmp`: `tap_for`, `register`, `replace_source`, `udp_setsockopt`, `udp_getsockopt`, `before_io`, `untap`, `take_error`, `from_icmp`, `take_err`, `take`, `fit_control`, `has_errors`, `queued`, `check_taps`, `account`, `dispatch`, plus `RawIcmp` methods.
+- `syscall::net`: `raw_recv`, `take_errors` (used by `socket`, `bind_raw`, `setsockopt`, `getsockopt`, `send`, `recv`, `readiness`, `arrivals`).
 
 ## Data flow / lifecycle
 
-### Creation, binding and options
+### Creation, rebind, options and UDP probe tapping
 
-- `kernel/net`'s `socket` creates a raw ICMP (`AF_INET`, `IPPROTO_ICMP`) or raw ICMPv6 (`AF_INET6`,
-  `IPPROTO_ICMPV6`) socket when the caller has `CAP_NET_RAW` over the network namespace's owner: it
-  opens a host ping socket (host `SOCK_DGRAM`) with host `IP_RECVTTL`, `IP_PKTINFO` and
-  `IP_RECVERR` (or `IPV6_RECVERR`), and registers it with its namespace's `Tap` (created on demand;
-  the timer thread waits on every `Tap`'s epoll fd and dispatches them all on each wake).
-- Binding drops the port. A connected raw socket (`peer.is_some()`) refuses rebind with `EINVAL`
-  as in Linux's `raw_bind`/`rawv6_bind`; an already-bound unconnected raw socket bound again to the
-  same host address succeeds without replacing the host fd (updating `any`/`vaddr` in new
-  namespaces), while binding to a different host address atomically creates and binds a replacement
-  host ping socket with host options copied (`SO_RCVBUF`/`SO_SNDBUF` halved to compensate for Linux
-  doubling, socket/IP/IPv6 options, `SO_BINDTODEVICE`, classic BPF filter and lock), drains `old_fd`
-  outside the socket borrow, swaps the source fd in `Tap` (`replace_source`, keeping the receiver
-  queue intact), and closes `old_fd`. getsockname reports the protocol number; `SO_TYPE` reports
-  `SOCK_RAW`. nftables nat and filters do not apply to raw ICMP sockets; namespace address
-  translation does.
-- Raw ICMP options (`RawIcmp::setsockopt`/`getsockopt`): `ICMP_FILTER`, `IP_RECVTTL`, `IP_PKTINFO`,
-  `IP_RECVERR`/`IPV6_RECVERR`, `IPV6_CHECKSUM` (recorded only); other `SOL_RAW` names are
-  `ENOPROTOOPT`. `SO_ERROR` reports pending ICMP errors first.
+- `socket` opens host `SOCK_DGRAM` ping fd (netns `CAP_NET_RAW`), applies `RawIcmp::host_options`, registers `Tap`, syncs `rcvbuf` and `s.sync_fast()`, wakes timer. `bind_raw` rejects connected raw (`EINVAL`), zeroes port, rebinds in place or allocates/binds a replacement ping fd (copying socket/IP opts), drains errors, calls `replace_source`, swaps `s.fd` + `s.fast.replace_fd`, syncs `rcvbuf`.
+- `RawIcmp` handles `ICMP{,V6}_FILTER`, `IP_RECVTTL`, `IP_PKTINFO`, `IP{,V6}_RECVERR`, `IPV6_CHECKSUM` (`SOL_RAW` set only; `EINVAL` on `SOL_IPV6`), `SO_RCVBUF`/`FORCE` sync, `SO_ERROR` (`before_io` + `take_errors`, consuming `icmp_err` first).
+- `RawIcmp::send` rewrites echo sequences and pushes to `Echoes` only on send success. TTL-setting UDP sockets (`udp_setsockopt`) lazily attach to `Tap` on `before_io` while `has_receivers(family)` and `!guest_recverr` (enabling host `RECVERR`, calling `sync_fast()`), and `untap` when raw sockets disappear or guest enables `RECVERR`. Host `from_icmp` send/recv errors drain `take_errors` and retry once.
 
-### Sending and UDP probe tapping
+### Dispatch, error reassembly and receiving
 
-- `RawIcmp::send` gives each echo request a sequence on the wire. The host supplies its ping
-  socket id and checksum. Each successful send records the family, host id, guest id and guest
-  sequence in the namespace's tap before another thread can receive the reply. An ICMP error already
-  recorded for the socket fails the send; a host error that ICMP can cause makes `kernel/net` drain
-  the socket (`take_errors`) and retry once.
-- On UDP sockets, `IP_TTL`/`IPV6_UNICAST_HOPS` is recorded for the taps (still passed to the host),
-  and `IP_RECVERR`/`IPV6_RECVERR` is intercepted while a tap watches the socket (`udp_setsockopt`).
-- UDP sockets that set a TTL are tapped lazily at their next send, recv or `SO_ERROR` (`before_io`)
-  when a raw socket of the same family exists in the namespace and the guest has not enabled
-  `IP_RECVERR` itself: host `IP_RECVERR` is turned on and the fd becomes an error-only source;
-  connected UDP sockets sending elsewhere are reconnected on the host; the tap is removed (`untap`)
-  when the guest turns `IP_RECVERR` on, or at the next I/O once no raw socket is left.
-
-### Dispatch and receiving
-
-- `dispatch` drains error queues (skipping non-ICMP entries) and rebuilds whole ICMP error messages
-  (quoted IP header, quoted UDP header or echo request with the guest id restored, checksums),
-  applies Linux's `sk_err`/`IP_RECVERR` rules (with `IP_RECVERR` every error is queued, at most
-  64; without it only hard errors from the connected peer set the socket error), then drains echo
-  replies. The wire sequence, family and host ping ident select the guest id and sequence for
-  replies, quoted echo requests and original datagrams returned by `MSG_ERRQUEUE`.
-  Every live raw socket of the same family whose `ICMP_FILTER` passes gets a copy of replies and
-  errors (queue capped by the socket's `SO_RCVBUF`, synced from the host ping socket on create,
-  `SO_RCVBUF`/`SO_RCVBUFFORCE`, and rebind; an empty queue always admits one packet, and overflow
-  is dropped silently).
-- `raw_recv` / `RawIcmp::present` prepends a synthesized IPv4 header (TTL from the host, protocol
-  1, translated source, `IP_PKTINFO` destination, checksum) or returns ICMPv6 as is;
-  `IP_PKTINFO`/`IP_TTL` control messages only when enabled, other control messages only for what
-  reached the socket's own ping socket; `MSG_TRUNC`/`MSG_CTRUNC` as Linux; `MSG_ERRQUEUE` returns
-  the socket's own errors (`EAGAIN` at once when there are none).
-- Readiness comes from the receiver queues (`POLLOUT` always, `POLLIN | POLLRDNORM` when queued or
-  `rd_shut` is set, `POLLERR` while errors are pending). On `SHUT_RD`, `shutdown` wakes waiting
-  receivers and a blocking `raw_recv` with an empty queue returns 0 at once (nonblocking stays
-  `EAGAIN`).
+- `dispatch` (with no `Socket` borrowed) drains `MSG_ERRQUEUE` (`SO_EE_ORIGIN_ICMP{,6}` only), restores echo ID/seq/checksum in quoted requests, and rebuilds full ICMP/ICMPv6 error packets (`error_v4`/`error_v6`, resolving wildcard source via `hal::net::source_for`). Pushes to `rx.errors` (max 64) when `RawIcmp::recverr` is true; sets `s.icmp_err` on `recverr` (or UDP `guest_recverr`) or `hard(...)` from `same_peer`. For non-UDP sources, drains replies, restores echoes (`0xffff` handling), records `Arrival`, and fans out to matching `Receiver`s passing `ICMP_FILTER` and `rcvbuf` (empty queue admits one).
+- `raw_recv`: `MSG_ERRQUEUE` is nonblocking (`EAGAIN` empty, `err_control` strips host `IP_TTL`/`IP_PKTINFO`, `netns::from_host` peer translation); normal recv runs `dispatch` + `account` at the top of every loop iteration before checking `take_error`, consumes `Item` (prepending 20 B IPv4 header + cmsgs via `present`), or blocks on `tap.fd()` (`rd_shut` -> 0). `InetSocket::fast_no_poll()` keeps raw ICMP and `udp_tap` sockets off `syscall::fast`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/net`: socket creation, bind, getsockname, options (`ICMP_*`/`SOL_RAW`, `SO_ERROR`,
-  `SO_TYPE`, UDP TTL/`IP_RECVERR` hooks), send (`before_io`, `RawIcmp::send`, `take_errors`), recv
-  (`raw_recv`), readiness and `InetSocket` drop cleanup (`untap`).
-- `kernel/time`: the timer thread watches every `Tap`'s epoll fd and calls `check_taps`.
+- `kernel/net` (`syscall::net`, `InetSocket`, `readiness`, `arrivals`), `kernel/time` (timer thread `check_taps`), `kernel/poll`.
 
 ### Outbound
 
-- `appine_hal::net` (host socket calls and epoll `Watch`).
-- `kernel/net`: `InetSocket` fields, message/msghdr helpers, waits and wake objects.
-- `kernel/netns`: address translation (`from_host`).
+- `appine_hal` (`Watch`, `appine_hal::net`), `kernel/{net,netns,ns,process}`.
 
 ## Invariants and gotchas
 
-- A tap keeps the latest 65,536 successful echoes across its sockets. Duplicate and reordered
-  replies use the same mapping. A reply delayed past reuse of its 16-bit wire sequence can no
-  longer be distinguished from a newer request with the same family and host ping ident.
-- `dispatch` of the raw ICMP taps must run with no socket borrowed.
-
-## Confirmed bugs / technical debt
-
-- None currently recorded. (Host-level privileged options such as `SO_PRIORITY > 6` or
-  `IP_TRANSPARENT` are still subject to host-socket passthrough semantics; see `kernel/net`.)
+- Never hold any `Socket` `RefCell` borrow across `rawicmp::dispatch` (`deliver` borrows all receivers).
+- `Echoes` is one 65,536-entry ring per `Tap`; delayed replies past 65,536 subsequent sends across that tap overwrite and wrap on `(family, host_id)`.
+- `InetSocket::drop` does not call `untap`; `Tap` prunes dead `Weak` sockets, while `before_io` and `setsockopt` detach live UDP probes (`fast_no_poll()` + `sync_fast()` keep tapped sockets off `syscall::fast`).
+- `replace_source` adds `new_fd` to `Watch` before removing `old_fd` so failure keeps the old watch.
 
 ## Open questions
 
-- None.
-
-## To verify
-
-- That the host ping socket rewrites the id, rejects non-echo types and refuses a second bind.
+None.

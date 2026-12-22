@@ -32,10 +32,11 @@ const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_NOTE: u32 = 4;
 const PT_GNU_PROPERTY: u32 = 0x6474_e553;
+/// The type of the GNU build ID note (`.note.gnu.build-id`), with name "GNU".
+const NT_GNU_BUILD_ID: u32 = 3;
 /// The type of the build ID note written by Go's linker (`.note.go.buildid`), with name "Go".
 const NT_GO_BUILDID: u32 = 4;
-/// The most bytes of `PT_NOTE` read when looking for the Go note (Go programs have only about a
-/// hundred).
+/// The most bytes of `PT_NOTE` read when looking for Go or GNU build ID notes.
 const MAX_NOTES: u64 = 4096;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -64,7 +65,11 @@ const AT_EXECFN: u64 = 31;
 const AT_SYSINFO_EHDR: u64 = 33;
 const AT_MINSIGSTKSZ: u64 = 51;
 
-/// The initial stack top (exclusive), that is the upper bound of the 47-bit address space.
+/// The initial stack top (exclusive) and ceiling of the 47-bit default map window inside the
+/// 48-bit `TASK_SIZE` (`1 << VA_BITS`): keeping the main stack and non-fixed `mmap` allocations
+/// below `1 << 47` preserves compatibility with 47-bit NaN-boxing / pointer-tagging runtimes
+/// (such as LuaJIT GC64, SpiderMonkey and JavaScriptCore), analogous to arm64 Linux's
+/// `DEFAULT_MAP_WINDOW_64` vs `TASK_SIZE_64` split, while fixed mappings can still use `[0, 1 << 48)`.
 pub const STACK_TOP: u64 = 1 << 47;
 /// The default stack size limit (the default soft limit of `RLIMIT_STACK`, Linux's `_STK_LIM`),
 /// which is also the most host memory reserved below the stack at load time.
@@ -75,8 +80,8 @@ const STACK_EXPAND: u64 = 128 << 10;
 /// However small the stack size limit, the arguments may take at least this much (Linux's
 /// `ARG_MAX`, 32 pages).
 const ARG_MAX: u64 = 32 * PAGE_SIZE;
-/// Load base of a position-independent main program: 2/3 of the address space, chosen the same
-/// way as arm64 Linux's `ELF_ET_DYN_BASE`.
+/// Load base of a position-independent main program: 2/3 of the 47-bit default map window
+/// (`STACK_TOP`).
 const ET_DYN_BASE: u64 = 0x5555_5555_0000;
 /// The maximum length of the interpreter path (`PATH_MAX`).
 const MAX_INTERP_PATH: u64 = 4096;
@@ -203,6 +208,9 @@ pub struct Executable {
     /// The size of the file.
     len: usize,
     file: Option<Arc<File>>,
+    /// Backed by ephemeral storage (tmpfs or a FUSE program snapshot): never persisted in the
+    /// store's on-disk DBT cache.
+    ephemeral: bool,
 }
 
 impl Executable {
@@ -220,7 +228,15 @@ impl Executable {
             head: head.into(),
             len,
             file: Some(Arc::new(file)),
+            ephemeral: false,
         })
+    }
+
+    /// Marks this executable as ephemeral (tmpfs or FUSE snapshot) so its segments skip persistent
+    /// DBT disk-cache tracking.
+    pub(crate) fn ephemeral(mut self) -> Self {
+        self.ephemeral = true;
+        self
     }
 
     /// Another handle to the same file ([`ExeCache`]).
@@ -229,6 +245,7 @@ impl Executable {
             head: self.head.clone(),
             len: self.len,
             file: self.file.clone(),
+            ephemeral: self.ephemeral,
         }
     }
 
@@ -239,6 +256,7 @@ impl Executable {
             len: data.len(),
             head: data.into(),
             file: None,
+            ephemeral: true,
         }
     }
 
@@ -370,6 +388,9 @@ struct Elf<'a> {
     segments: Vec<Segment>,
     /// A program built by Go (with Go's build ID note).
     go: bool,
+    /// The interpreter's GNU build ID note, used to place `ET_DYN` interpreters in a canonical
+    /// virtual-address slot independent of `RLIMIT_STACK` and vDSO size.
+    build_id: Option<Vec<u8>>,
     /// Mapping it fails as Linux's would after the point of no return ([`Image::doomed`]).
     doomed: bool,
 }
@@ -413,6 +434,7 @@ impl<'a> Elf<'a> {
             interp: None,
             segments: Vec::new(),
             go: false,
+            build_id: None,
             doomed: interpreter && e_type != ET_EXEC && e_type != ET_DYN,
         };
         if phoff.checked_add(phnum * PHDR_SIZE).is_none() {
@@ -455,11 +477,24 @@ impl<'a> Elf<'a> {
                     // parse_elf_properties reads the selected image's last property header.
                     property_read = (1..=1024).contains(&filesz) && offset < exe.len as u64;
                 }
-                // Only selects Tier 1's register allocation (load_prepared); if it cannot be read,
-                // treat the program as not Go
-                PT_NOTE if !elf.go && filesz <= MAX_NOTES => {
-                    elf.go =
-                        matches!(exe.read(offset, filesz), Ok(Some(notes)) if has_go_note(&notes));
+                // Main programs check for Go's build ID (Tier 1 register allocation); interpreters
+                // extract GNU's build ID for canonical VA placement. Unreadable notes are ignored.
+                PT_NOTE
+                    if filesz <= MAX_NOTES
+                        && ((!interpreter && !elf.go)
+                            || (interpreter && elf.build_id.is_none())) =>
+                {
+                    if let Ok(Some(notes)) = exe.read(offset, filesz) {
+                        if !interpreter && !elf.go && has_go_note(&notes) {
+                            elf.go = true;
+                        }
+                        if interpreter
+                            && elf.build_id.is_none()
+                            && let Some(id) = gnu_build_id(&notes)
+                        {
+                            elf.build_id = Some(id.to_vec());
+                        }
+                    }
                 }
                 PT_LOAD => {
                     if offset <= phoff && phoff - offset < filesz {
@@ -572,8 +607,19 @@ impl<'a> Elf<'a> {
             match self.fd {
                 Some(fd) => {
                     let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
-                    mm.mmap(start, len, seg.prot, fixed, Some((fd, offset, false)))
-                        .map_err(LoadError::Memory)?;
+                    let source = self
+                        .exe
+                        .ephemeral
+                        .then_some(crate::mm::FileSource::Ephemeral);
+                    mm.map(
+                        start,
+                        len,
+                        seg.prot,
+                        fixed,
+                        Some((fd, offset, false)),
+                        source,
+                    )
+                    .map_err(LoadError::Memory)?;
                 }
                 None => {
                     mm.munmap(start, len).map_err(LoadError::Memory)?;
@@ -782,10 +828,23 @@ fn map_programs(mm: &mut Mm, prepared: &Prepared<'_>, execfn: &[u8]) -> Option<M
         if interp.doomed {
             return None;
         }
-        // An ET_EXEC interpreter loads where it says, with a base of 0
+        // An ET_EXEC interpreter loads where it says, with a base of 0. Position-independent
+        // interpreters (`ld-musl`, `ld-linux`) prefer their canonical Build-ID slot so their Tier 1
+        // `.dbt` templates stay valid regardless of `RLIMIT_STACK` or vDSO size.
         let (lo, hi) = interp.span();
         let bias = match interp.e_type {
-            ET_DYN => mm.find_free(hi - lo)?.checked_sub(lo)?,
+            ET_DYN => {
+                let len = hi - lo;
+                let key = canonical_slot_key(
+                    interp.build_id.as_deref(),
+                    interp.exe.len as u64,
+                    interp.exe.head(),
+                );
+                mm.find_canonical_free(key, len)
+                    .filter(|&addr| addr >= lo)
+                    .or_else(|| mm.find_free(len))?
+                    .checked_sub(lo)?
+            }
             _ => 0,
         };
         let loaded = interp.map(mm, bias).ok()?;
@@ -921,23 +980,43 @@ pub fn arg_limit(stack_limit: u64) -> usize {
     (STACK_SIZE / 4 * 3).min(stack_limit / 4).max(ARG_MAX) as usize
 }
 
+/// Pops the next 4-byte-aligned ELF note `(type, name, desc)` from `notes`, returning `None` on
+/// end of slice or malformed/overflowing header lengths.
+fn next_note<'a>(notes: &mut &'a [u8]) -> Option<(u32, &'a [u8], &'a [u8])> {
+    let namesz = u32_at(notes, 0).ok()? as usize;
+    let descsz = u32_at(notes, 4).ok()? as usize;
+    let kind = u32_at(notes, 8).ok()?;
+    let name_end = 12usize.checked_add(namesz)?;
+    let desc_start = 12usize.checked_add(namesz.checked_next_multiple_of(4)?)?;
+    let desc_end = desc_start.checked_add(descsz)?;
+    let next = desc_start.checked_add(descsz.checked_next_multiple_of(4)?)?;
+    if next > notes.len() {
+        return None;
+    }
+    let name = &notes[12..name_end];
+    let desc = &notes[desc_start..desc_end];
+    *notes = &notes[next..];
+    Some((kind, name, desc))
+}
+
 /// Whether a `PT_NOTE` contains Go's build ID note.
 fn has_go_note(mut notes: &[u8]) -> bool {
-    while let (Ok(namesz), Ok(descsz), Ok(kind)) =
-        (u32_at(notes, 0), u32_at(notes, 4), u32_at(notes, 8))
-    {
-        let name = notes.get(12..12 + namesz as usize);
-        if kind == NT_GO_BUILDID && name.is_some_and(|n| n.starts_with(b"Go\0")) {
+    while let Some((kind, name, _)) = next_note(&mut notes) {
+        if kind == NT_GO_BUILDID && name.starts_with(b"Go\0") {
             return true;
         }
-        let end =
-            12 + (namesz as usize).next_multiple_of(4) + (descsz as usize).next_multiple_of(4);
-        let Some(rest) = notes.get(end..) else {
-            return false;
-        };
-        notes = rest;
     }
     false
+}
+
+/// Extracts the descriptor bytes of an `NT_GNU_BUILD_ID` note from a `PT_NOTE` slice.
+fn gnu_build_id(mut notes: &[u8]) -> Option<&[u8]> {
+    while let Some((kind, name, desc)) = next_note(&mut notes) {
+        if kind == NT_GNU_BUILD_ID && name == b"GNU\0" && (1..=64).contains(&desc.len()) {
+            return Some(desc);
+        }
+    }
+    None
 }
 
 fn to_prot(flags: u32) -> u32 {
@@ -1021,6 +1100,8 @@ fn memop_kind_for(name: &[u8], bind: u8) -> u32 {
         b"memcmp" => appine_engine::MEMOP_MEMCMP,
         b"memchr" => appine_engine::MEMOP_MEMCHR,
         b"strncmp" => appine_engine::MEMOP_STRNCMP,
+        b"strlen" => appine_engine::MEMOP_STRLEN,
+        b"strcmp" => appine_engine::MEMOP_STRCMP,
         _ => 0,
     }
 }
@@ -1217,6 +1298,151 @@ fn fd_read_exact(fd: i32, off: u64, len: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn fd_read_prefix(fd: i32, buf: &mut [u8]) -> Option<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = appine_hal::pread(fd, &mut buf[done..], done as u64).ok()?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Some(done)
+}
+
+/// Stable 64-bit slot key for an `ET_DYN` shared library or dynamic linker, derived from its
+/// `NT_GNU_BUILD_ID` when present or `(file_size, header_prefix)` for stripped Build-ID-less ELFs.
+fn canonical_slot_key(build_id: Option<&[u8]>, file_size: u64, head: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if let Some(id) = build_id {
+        mix(b"gnu-build-id\0");
+        mix(id);
+    } else {
+        mix(b"elf-header\0");
+        mix(&file_size.to_le_bytes());
+        mix(&head[..head.len().min(PAGE_SIZE as usize)]);
+    }
+    // SplitMix64 finalizer so consecutive or short Build-IDs spread uniformly across slots.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[derive(Clone, Copy)]
+struct CanonicalElf {
+    key: u64,
+    span: u64,
+}
+
+type CanonicalCacheKey = (u64, u64, u64, u64, u64);
+type CanonicalCache = Mutex<std::collections::HashMap<CanonicalCacheKey, Option<CanonicalElf>>>;
+const CANONICAL_CACHE_MAX: usize = 1024;
+const MAX_CANONICAL_PHDRS: usize = 256;
+
+fn canonical_elf_cache() -> &'static CanonicalCache {
+    static CACHE: OnceLock<CanonicalCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn parse_canonical_elf(fd: i32, head: &[u8], file_size: u64) -> Option<CanonicalElf> {
+    if head.len() < ELF64_EHDR_SIZE
+        || &head[..6] != b"\x7fELF\x02\x01"
+        || u16_at(head, 16).ok()? != ET_DYN
+        || u16_at(head, 18).ok()? != EM_AARCH64
+    {
+        return None;
+    }
+    let phoff = u64_at(head, 32).ok()?;
+    let phentsize = u16_at(head, 54).ok()? as usize;
+    let phnum = u16_at(head, 56).ok()? as usize;
+    if phentsize != PHDR_SIZE as usize || phnum == 0 || phnum > MAX_CANONICAL_PHDRS {
+        return None;
+    }
+    let ph_bytes = phnum.checked_mul(phentsize)?;
+    let ph_end = phoff.checked_add(ph_bytes as u64)?;
+    let owned_phdrs;
+    let phdrs: &[u8] = if ph_end <= head.len() as u64 {
+        &head[phoff as usize..ph_end as usize]
+    } else {
+        owned_phdrs = fd_read_exact(fd, phoff, ph_bytes)?;
+        &owned_phdrs
+    };
+
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    let mut has_exec = false;
+    let mut build_id: Option<Vec<u8>> = None;
+    for i in 0..phnum {
+        let off = i * phentsize;
+        let p_type = u32_at(phdrs, off).ok()?;
+        let p_flags = u32_at(phdrs, off + 4).ok()?;
+        let p_offset = u64_at(phdrs, off + 8).ok()?;
+        let p_vaddr = u64_at(phdrs, off + 16).ok()?;
+        let p_filesz = u64_at(phdrs, off + 32).ok()?;
+        let p_memsz = u64_at(phdrs, off + 40).ok()?;
+        match p_type {
+            PT_LOAD if p_memsz > 0 => {
+                let seg_lo = p_vaddr & !(PAGE_SIZE - 1);
+                let seg_hi =
+                    p_vaddr.checked_add(p_memsz)?.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+                lo = lo.min(seg_lo);
+                hi = hi.max(seg_hi);
+                has_exec |= (p_flags & PF_X) != 0;
+            }
+            PT_NOTE if build_id.is_none() && p_filesz > 0 && p_filesz <= MAX_NOTES => {
+                if let Some(note_end) = p_offset.checked_add(p_filesz) {
+                    if note_end <= head.len() as u64 {
+                        build_id = gnu_build_id(&head[p_offset as usize..note_end as usize])
+                            .map(<[u8]>::to_vec);
+                    } else if let Some(notes) = fd_read_exact(fd, p_offset, p_filesz as usize) {
+                        build_id = gnu_build_id(&notes).map(<[u8]>::to_vec);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_exec || lo >= hi {
+        return None;
+    }
+    Some(CanonicalElf {
+        key: canonical_slot_key(build_id.as_deref(), file_size, head),
+        span: hi - lo,
+    })
+}
+
+/// Returns the canonical virtual-address slot key for an `mmap(NULL, map_len, ..., MAP_PRIVATE,
+/// fd, 0)` call that maps a position-independent AArch64 shared library's full `PT_LOAD` span
+/// (including `-z separate-code` libraries whose initial `mmap` is `PROT_READ`-only).
+pub(crate) fn canonical_library_key(
+    fd: i32,
+    version: CanonicalCacheKey,
+    map_len: u64,
+) -> Option<u64> {
+    if version.4 < ELF64_EHDR_SIZE as u64 {
+        return None;
+    }
+    if let Some(&cached) = canonical_elf_cache().lock().unwrap().get(&version) {
+        return cached.filter(|e| e.span == map_len).map(|e| e.key);
+    }
+    let mut buf = [0u8; PAGE_SIZE as usize];
+    let n = fd_read_prefix(fd, &mut buf)?;
+    let parsed = parse_canonical_elf(fd, &buf[..n], version.4);
+    let mut cache = canonical_elf_cache().lock().unwrap();
+    if cache.len() >= CANONICAL_CACHE_MAX {
+        cache.clear();
+    }
+    cache.insert(version, parsed);
+    parsed.filter(|e| e.span == map_len).map(|e| e.key)
+}
+
 /// FIPS 180-4 SHA-256 for one-time bundled libc verification without adding crypto crates.
 fn sha256(data: &[u8]) -> [u8; 32] {
     #[rustfmt::skip]
@@ -1336,14 +1562,14 @@ impl BundledLibc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::uaccess::UserSlice;
 
     /// Builds a minimal ELF with a single PT_LOAD segment, with code at 0x400000 + 0x78.
-    fn tiny_elf(e_type: u16, code: &[u8]) -> Vec<u8> {
+    pub(crate) fn tiny_elf(e_type: u16, code: &[u8]) -> Vec<u8> {
         let mut f = vec![0u8; 0x78];
         f[..4].copy_from_slice(b"\x7fELF");
         f[4] = 2;
@@ -1759,6 +1985,8 @@ mod tests {
         let s_memset = add_str(b"memset");
         let s_memmove_ifunc = add_str(b"memmove");
         let s_strlen = add_str(b"strlen");
+        let s_strcmp = add_str(b"strcmp");
+        let s_strcpy = add_str(b"strcpy");
 
         let mut symtab = vec![0u8; 24]; // STN_UNDEF
         let mut add_sym = |name: u32, bind: u8, typ: u8, value: u64| {
@@ -1777,8 +2005,12 @@ mod tests {
         add_sym(s_memset, STB_WEAK, STT_FUNC, p_vaddr + 0x300);
         // Global STT_GNU_IFUNC (10) memmove -> must be ignored.
         add_sym(s_memmove_ifunc, STB_GLOBAL, 10, p_vaddr + 0x400);
-        // Global strlen -> not in the length-gated memop set, must be ignored.
+        // Global STT_FUNC strlen -> accepted at file offset 0x1500.
         add_sym(s_strlen, STB_GLOBAL, STT_FUNC, p_vaddr + 0x500);
+        // Global STT_FUNC strcmp -> accepted at file offset 0x1600.
+        add_sym(s_strcmp, STB_GLOBAL, STT_FUNC, p_vaddr + 0x600);
+        // Global strcpy -> not in the supported memop set, must be ignored.
+        add_sym(s_strcpy, STB_GLOBAL, STT_FUNC, p_vaddr + 0x700);
 
         let sym_off: u64 = 0x2000;
         let str_off: u64 = 0x2400;
@@ -1854,6 +2086,16 @@ mod tests {
                     p_offset + 0x300,
                     appine_engine::MEMOP_MEMSET
                 ),
+                (
+                    p_vaddr + 0x500,
+                    p_offset + 0x500,
+                    appine_engine::MEMOP_STRLEN
+                ),
+                (
+                    p_vaddr + 0x600,
+                    p_offset + 0x600,
+                    appine_engine::MEMOP_STRCMP
+                ),
             ]
         );
 
@@ -1882,7 +2124,7 @@ mod tests {
         assert_ne!(image.entry, 0);
         assert!(mm.memops.is_empty());
         let dbt = mm
-            .code_space(&Default::default())
+            .code_space(&Default::default(), None)
             .and_then(|cs| appine_engine::Dbt::attach(&cs.space, cs.tag));
         // SAFETY: the address space outlives the CPU.
         let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
@@ -1984,5 +2226,112 @@ mod tests {
             load(&mut Mm::new(), &exe(&elf), &args_too_big, &mut no_interp),
             Err(LoadError::ArgumentsTooLong)
         );
+    }
+
+    fn append_note(buf: &mut Vec<u8>, kind: u32, name: &[u8], desc: &[u8]) {
+        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&kind.to_le_bytes());
+        buf.extend_from_slice(name);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        buf.extend_from_slice(desc);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+
+    /// Appends a `PT_NOTE` holding an `NT_GNU_BUILD_ID` note to a minimal `tiny_elf` image.
+    fn with_gnu_build_id(mut elf: Vec<u8>, build_id: &[u8]) -> Vec<u8> {
+        let phnum = u16_at(&elf, 56).unwrap();
+        let phoff = u64_at(&elf, 32).unwrap() as usize;
+        let ph_end = phoff + (phnum as usize) * (PHDR_SIZE as usize);
+        let note_off = elf.len() + PHDR_SIZE as usize;
+        // Splice a new PT_NOTE phdr after existing phdrs and append the note payload at EOF.
+        elf.splice(ph_end..ph_end, [0u8; PHDR_SIZE as usize]);
+        elf[56..58].copy_from_slice(&(phnum + 1).to_le_bytes());
+        let mut note = Vec::new();
+        append_note(&mut note, NT_GNU_BUILD_ID, b"GNU\0", build_id);
+        assert_eq!(elf.len(), note_off);
+        elf.extend_from_slice(&note);
+        // Shift entry past the spliced phdr and widen PT_LOAD[0] to cover the appended note.
+        let entry = u64_at(&elf, 24).unwrap() + PHDR_SIZE;
+        elf[24..32].copy_from_slice(&entry.to_le_bytes());
+        let total = elf.len() as u64;
+        elf[phoff + 32..phoff + 40].copy_from_slice(&total.to_le_bytes());
+        elf[phoff + 40..phoff + 48].copy_from_slice(&total.to_le_bytes());
+        let mut ph = [0u8; PHDR_SIZE as usize];
+        ph[0..4].copy_from_slice(&PT_NOTE.to_le_bytes());
+        ph[4..8].copy_from_slice(&PF_R.to_le_bytes());
+        ph[8..16].copy_from_slice(&(note_off as u64).to_le_bytes());
+        ph[16..24].copy_from_slice(&(0x400000 + note_off as u64).to_le_bytes());
+        ph[32..40].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        ph[40..48].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        ph[48..56].copy_from_slice(&4u64.to_le_bytes());
+        elf[ph_end..ph_end + PHDR_SIZE as usize].copy_from_slice(&ph);
+        elf
+    }
+
+    #[test]
+    fn gnu_build_id_extracts_note_and_rejects_malformed() {
+        let want = [0xab; 20];
+        let mut notes = Vec::new();
+        // Leading unrelated note (NT_GO_BUILDID) followed by NT_GNU_BUILD_ID.
+        append_note(&mut notes, NT_GO_BUILDID, b"Go\0", b"ab");
+        append_note(&mut notes, NT_GNU_BUILD_ID, b"GNU\0", &want);
+        assert_eq!(gnu_build_id(&notes), Some(want.as_slice()));
+
+        // Malformed cases: truncated, zero-length, oversized (> 64), overflowing sizes.
+        assert_eq!(gnu_build_id(&notes[..notes.len() - 1]), None);
+        let mut empty = Vec::new();
+        append_note(&mut empty, NT_GNU_BUILD_ID, b"GNU\0", &[]);
+        assert_eq!(gnu_build_id(&empty), None);
+        let mut huge = Vec::new();
+        append_note(&mut huge, NT_GNU_BUILD_ID, b"GNU\0", &[1u8; 65]);
+        assert_eq!(gnu_build_id(&huge), None);
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow.extend_from_slice(&20u32.to_le_bytes());
+        overflow.extend_from_slice(&NT_GNU_BUILD_ID.to_le_bytes());
+        assert_eq!(gnu_build_id(&overflow), None);
+    }
+
+    #[test]
+    fn interpreter_places_at_canonical_slot_across_stack_limits() {
+        use crate::mm::{CANONICAL_LIB_END, CANONICAL_LIB_START};
+
+        let code = 0xd503201fu32.to_le_bytes();
+        let main = with_interp(tiny_elf(ET_DYN, &code), b"/lib/ld.so");
+        let ld = with_gnu_build_id(tiny_elf(ET_DYN, &code), &[0x42; 20]);
+
+        let load_with_stack = |stack_limit: u64| {
+            let mut mm = Mm::new();
+            let args = Args {
+                argv: &[b"prog".to_vec()],
+                envp: &[],
+                execfn: b"prog",
+                ids: [0; 4],
+                secure: false,
+                stack_limit,
+                arg_limit: arg_limit(stack_limit),
+            };
+            let image = load(&mut mm, &exe(&main), &args, &mut |_| Ok(exe(&ld))).unwrap();
+            assert!(!image.doomed);
+            image.interp.unwrap().1
+        };
+
+        // Different RLIMIT_STACK values (8 MiB vs 64 MiB) shift mmap_top, yet the interpreter
+        // must land at the exact same 2 MiB-aligned canonical slot in [96 TiB, 126 TiB).
+        let base_8m = load_with_stack(STACK_SIZE);
+        let base_64m = load_with_stack(64 << 20);
+        assert_eq!(base_8m, base_64m);
+        assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&base_8m));
+        assert_eq!(base_8m % (2 << 20), 0);
+
+        // Unlimited stack drops mmap_top below 96 TiB: must fall back cleanly to find_free.
+        let base_unlim = load_with_stack(u64::MAX);
+        assert!(base_unlim < CANONICAL_LIB_START);
+        assert_ne!(base_unlim, 0);
     }
 }

@@ -54,6 +54,18 @@ struct gpu_mapper *appine_mapper_create(const struct gpu_route *route) {
                 continue;
             if (route && memcmp(id.deviceUUID, route->uuid, sizeof(id.deviceUUID)))
                 continue;
+            VkPhysicalDeviceMemoryProperties mem;
+            vkGetPhysicalDeviceMemoryProperties(gpus[i], &mem);
+            VkMemoryPropertyFlags needed =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            uint32_t coherent = 0;
+            for (uint32_t j = 0; j < mem.memoryTypeCount && j < 32; j++)
+                if ((mem.memoryTypes[j].propertyFlags & needed) == needed)
+                    coherent |= 1u << j;
+            if (!coherent)
+                continue;
+            if (route && (route->cpu_type >= 32 || !(coherent & (1u << route->cpu_type))))
+                continue;
             float priority = 1;
             // Queue family zero exists on every physical device. This device submits
             // no work.
@@ -69,19 +81,12 @@ struct gpu_mapper *appine_mapper_create(const struct gpu_route *route) {
             if (vkCreateDevice(gpus[i], &ci, NULL, &m->device) != VK_SUCCESS)
                 continue;
             memcpy(m->uuid, id.deviceUUID, sizeof(m->uuid));
-            VkPhysicalDeviceMemoryProperties mem;
-            vkGetPhysicalDeviceMemoryProperties(gpus[i], &mem);
-            VkMemoryPropertyFlags needed =
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            for (uint32_t j = 0; j < mem.memoryTypeCount; j++)
-                if ((mem.memoryTypes[j].propertyFlags & needed) == needed)
-                    m->coherent_types |= 1u << j;
+            m->coherent_types = coherent;
             break;
         }
     }
     free(gpus);
-    if (m->device && m->coherent_types &&
-        (!route || (route->cpu_type < 32 && (m->coherent_types & (1u << route->cpu_type)))))
+    if (m->device)
         return m;
 fail:
     appine_mapper_destroy(m);

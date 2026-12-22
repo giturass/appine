@@ -30,11 +30,21 @@ import java.util.WeakHashMap
 
 /** Process-local authentication. Neither saved instance state nor preferences can unlock the UI. */
 internal object Privacy : Application.ActivityLifecycleCallbacks {
-    interface Listener { fun onPrivacyUnlocked() }
-    interface ExportListener { fun onLogExportAuthorized(authorization: ExportAuthorization) }
+    interface Listener {
+        fun onPrivacyUnlocked()
+        fun onPrivacyLocked() {}
+    }
+    interface ExportListener {
+        fun onLogExportAuthorized(authorization: ExportAuthorization)
+        fun onBackupExportAuthorized(authorization: ExportAuthorization) {}
+    }
 
     /** Preparing and handing off an export requires the authenticated foreground run. */
-    class ExportAuthorization internal constructor(internal val generation: Int, internal val privacyEnabled: Boolean)
+    class ExportAuthorization internal constructor(
+        internal val generation: Int,
+        internal val privacyEnabled: Boolean,
+        internal val purpose: Purpose = Purpose.EXPORT_LOGS,
+    )
     private const val AUTHENTICATORS = BIOMETRIC_STRONG or DEVICE_CREDENTIAL
 
     private val gates = mutableMapOf<Activity, Gate>()
@@ -72,11 +82,25 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
         gates[activity]?.authenticate(if (enabled) Purpose.ENABLE else Purpose.DISABLE)
     }
 
-    fun requestLogExport(activity: FragmentActivity) {
+    fun requestLogExport(activity: FragmentActivity) = requestExport(activity, Purpose.EXPORT_LOGS)
+
+    fun requestBackupExport(activity: FragmentActivity) = requestExport(activity, Purpose.EXPORT_BACKUP)
+
+    private fun requestExport(activity: FragmentActivity, purpose: Purpose) {
         if (Settings.privacyMode(activity)) {
-            gates[activity]?.authenticate(Purpose.EXPORT_LOGS)
+            gates[activity]?.authenticate(purpose)
         } else {
-            (activity as? ExportListener)?.onLogExportAuthorized(ExportAuthorization(epoch, false))
+            notifyExportAuthorized(activity, purpose, privacyEnabled = false)
+        }
+    }
+
+    private fun notifyExportAuthorized(activity: FragmentActivity, purpose: Purpose, privacyEnabled: Boolean) {
+        val listener = activity as? ExportListener ?: return
+        val authorization = ExportAuthorization(epoch, privacyEnabled, purpose)
+        when (purpose) {
+            Purpose.EXPORT_LOGS -> listener.onLogExportAuthorized(authorization)
+            Purpose.EXPORT_BACKUP -> listener.onBackupExportAuthorized(authorization)
+            else -> Unit
         }
     }
 
@@ -86,8 +110,14 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
     }
 
     /** Checked on the main thread again before granting another app access to the archive. */
-    fun canExport(context: Context, authorization: ExportAuthorization): Boolean =
-        authorization.generation == epoch && authorization.privacyEnabled == Settings.privacyMode(context) &&
+    fun canExport(
+        context: Context,
+        authorization: ExportAuthorization,
+        purpose: Purpose = Purpose.EXPORT_LOGS,
+    ): Boolean =
+        authorization.purpose == purpose &&
+            authorization.generation == epoch &&
+            authorization.privacyEnabled == Settings.privacyMode(context) &&
             !locked(context) && deviceAvailable(context)
 
     override fun onActivityPostCreated(activity: Activity, savedInstanceState: Bundle?) {
@@ -151,7 +181,7 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
         gates.values.toList().forEach { it.cover() }
     }
 
-    enum class Purpose { UNLOCK, ENABLE, DISABLE, EXPORT_LOGS }
+    enum class Purpose { UNLOCK, ENABLE, DISABLE, EXPORT_LOGS, EXPORT_BACKUP }
 
     /** AndroidX retains the prompt across recreation; retain its purpose and generation too. */
     class Request : ViewModel() {
@@ -221,6 +251,7 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
             if (!Settings.privacyMode(activity) || activity.isFinishing || activity.isDestroyed) return
             content.visibility = View.INVISIBLE
             if (shield == null) shield = createShield()
+            (activity as? Listener)?.onPrivacyLocked()
         }
 
         private fun createShield(): Dialog =
@@ -267,8 +298,13 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
             request.purpose = purpose
             request.epoch = epoch
             request.succeeded = false
+            val titleRes = when (purpose) {
+                Purpose.EXPORT_LOGS -> R.string.settings_export_logs
+                Purpose.EXPORT_BACKUP -> R.string.settings_export_backup
+                else -> R.string.settings_privacy
+            }
             prompt.authenticate(BiometricPrompt.PromptInfo.Builder()
-                .setTitle(activity.getString(if (purpose == Purpose.EXPORT_LOGS) R.string.settings_export_logs else R.string.settings_privacy))
+                .setTitle(activity.getString(titleRes))
                 .setSubtitle(activity.getString(R.string.privacy_authenticate))
                 .setAllowedAuthenticators(AUTHENTICATORS)
                 .build())
@@ -286,12 +322,10 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
             when (purpose) {
                 Purpose.ENABLE -> changeMode(activity, true)
                 Purpose.DISABLE -> changeMode(activity, false)
-                Purpose.UNLOCK, Purpose.EXPORT_LOGS -> Unit
+                Purpose.UNLOCK, Purpose.EXPORT_LOGS, Purpose.EXPORT_BACKUP -> Unit
             }
             gates.values.toList().forEach { it.refresh() }
-            if (purpose == Purpose.EXPORT_LOGS) {
-                (activity as? ExportListener)?.onLogExportAuthorized(ExportAuthorization(epoch, true))
-            }
+            notifyExportAuthorized(activity, purpose, privacyEnabled = true)
         }
     }
 }

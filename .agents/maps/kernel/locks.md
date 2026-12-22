@@ -3,124 +3,194 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/locks.md` for the paired decision history (decisions from before the split are D12, D43 and the lock-range half of D25 in `.agents/decisions/kernel/vfs.md`).
 >
-> Verified: 2026-11-11 (split out of the kernel/vfs full mapping of 2026-11-10; the boundary was checked against the source at the split)
+> Verified: 2026-12-12 (full source-verified refresh across locks.rs, syscall/lease.rs, syscall/fs.rs and fd.rs; 9 confirmed, 1 partial applied)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: blocked flock waiters and lease acquisition order in `/proc/locks`)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Locks::deadlock traverses only POSIX owners and inspects all conflicting POSIX holders)
 
 ## Responsibilities
 
-`kernel/locks` is advisory file locking and leases (6.1's `fs/locks.c`):
+`kernel/locks` implements in-process advisory file locking and file leases (modeled on Linux's
+`fs/locks.c`):
 
-- `flock` locks, one per open file;
-- POSIX record locks owned by fd tables and OFD locks owned by open files, in one table: ranges,
-  splitting and merging, conflicts, waiting and deadlock detection;
-- leases and their breaks on conflicting opens and truncation;
-- the lock listings of `/proc/locks` and fdinfo.
+- whole-file `flock(2)` locks owned by open file descriptions;
+- byte-range POSIX (`F_GETLK`/`F_SETLK`/`F_SETLKW`) and OFD
+  (`F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW`) record locks in a shared table, with splitting,
+  merging, blocking waits, and POSIX deadlock detection;
+- regular-file leases (`F_SETLEASE`/`F_GETLEASE`) and lease breaks on conflicting opens and
+  truncations;
+- `/proc/locks` and `/proc/<pid>/fdinfo/<n>` `lock:` listings.
 
-Root: `core/kernel/src/locks.rs`, `syscall/lease.rs`, and in `syscall/fs.rs` `flock` and the
-fcntl lock commands (`record_lock`).
+Root: `core/kernel/src/locks.rs`, `core/kernel/src/syscall/lease.rs`, and in
+`core/kernel/src/syscall/fs.rs` `flock`, `record_lock`, and the `fcntl` lock/lease dispatch arms.
 
-Outside the module: closing fds and open files, which call `locks::closed`, and opens calling
-`break_leases` (`kernel/files`), plus truncations calling `break_leases` (`kernel/fileio`); the lock keys of overlay and FUSE nodes
-(`lock_ino`, `kernel/files`); owners and the signals a lease break sends (`kernel/files`'
-`F_SETOWN`, `kernel/signal`); the procfs files that show the listings (`kernel/procfs`).
+Outside the module: `OpenFile::lock_ino`, `OpenFile::holds_locks`, `FdTable::holds_locks`, open
+file and fd-table drop wake-ups, close paths, and open-time `break_leases` (`kernel/files`);
+truncation-time `break_leases` (`kernel/fileio`); `F_SETOWN`/`F_SETSIG` owner state and
+`send_to_owner` delivery (`kernel/files`, `kernel/poll`, `kernel/signal`); `/proc/locks` and
+fdinfo callers (`kernel/procfs`); `/proc/sys/fs/lease-break-time` (`kernel/sysctl`).
 
 ## Key types
 
-- `Locks` (owners `Posix(Weak<FdTable>)` or `Ofd(Weak<OpenFile>)`, taking `file: Weak<OpenFile>`,
-  ranges, taker's pid, acquisition `seq`, per-thread `Waiter`s keyed by `tid`).
-- `Flocks` stores `FlockHolder`s with acquisition sequence numbers and per-thread `FlockWaiter`s
-  with the requested mode, a weak open file reference and the requester's tgid.
-- `Kernel::leases` registers each `Lease` by inode. A lease keeps its setter's pid and acquisition
-  sequence number across type changes.
-- `Flocks` and the record-lock table use the same `LockKey` for filesystem nodes, pipes, sockets and devpts inodes.
-- `FdTable::holds_locks`, and lock ownership in `OpenFile` (`kernel/files`).
+- `LockKey` — unified key space across `Flocks` and `Locks`: `Node(Ino)` (store inode, overlay node
+  key, FUSE node key, or store/overlay PTY device inode), `Pipe(Ino)` (pipefs inode), `Socket(Ino)`
+  (sockfs inode), and `Devpts(u64, Ino)` (devpts instance id + `PtsPtmx`/`Pts` inode). `O_PATH`
+  descriptors and lock-key-less kinds (such as eventfd, epoll, timerfd, signalfd) yield `None`.
+- `Flocks` — `by_key: BTreeMap<LockKey, Vec<FlockHolder>>`, `waiters: Vec<FlockWaiter>`, and
+  `sweep_at: usize` (dead weak holders swept when `by_key.len() >= sweep_at.max(256)`).
+- `FlockHolder` / `FlockWaiter` — hold a weak `OpenFile`, `exclusive: bool`, `pid: Tid` (setter's
+  tgid), and (for holders) shared acquisition `seq: u64` (waiters also carry `tid` and `key`).
+- `Owner` — `Posix(Weak<RefCell<FdTable>>)` or `Ofd(Weak<RefCell<OpenFile>>)`.
+- `Lock` — byte range `[start, end)` (`u64::MAX` means to EOF and beyond), `owner: Owner`,
+  `file: Weak<RefCell<OpenFile>>` (the taking open file, Linux's `fl_file`), `pid: Tid` (tgid for
+  POSIX, `-1` for OFD), `write: bool`, and `seq: u64`.
+- `Locks` — `by_key: BTreeMap<LockKey, Vec<Lock>>`, `sweep_at: usize`, and `waiters: Vec<Waiter>`
+  (blocked `F_SETLKW`/`F_OFD_SETLKW` requests keyed by `tid`, `key`, `req`).
+- `Lease` — registered in `Kernel::leases: BTreeMap<Ino, Vec<Lease>>`; holds weak `OpenFile`,
+  setting `fd`, `ty` (`F_RDLCK`/`F_WRLCK`), `breaking: Option<(i16, Instant)>` (target downgrade
+  type and deadline), setter's `pid` (tgid), and `seq` (both `pid` and `seq` survive in-place type
+  changes).
+- `NEXT_SEQ: AtomicU64` — monotonic acquisition counter shared by `Flocks`, `Locks`, and `Lease` so
+  `/proc/locks` lists all lock types newest first.
 
 ## Public entry points
 
-- **Syscalls**: `flock`, fcntl lock commands (`F_GETLK`, `F_SETLK`, `F_SETLKW` and their OFD
-  forms), `F_SETLEASE`/`F_GETLEASE`.
-- **Kernel-internal**: `locks::closed` (every close path), `lease::break_leases` (opens and
-  truncation); `locks::proc_locks`, `locks::fd_locks` (for `kernel/procfs`).
+- **Syscalls**: `flock` (#32); `fcntl` commands `F_GETLK`, `F_SETLK`, `F_SETLKW`, `F_OFD_GETLK`,
+  `F_OFD_SETLK`, `F_OFD_SETLKW`, `F_SETLEASE`, `F_GETLEASE`.
+- **Kernel-internal**: `locks::closed` (called from `close`, `close_range`, `dup3`, `execve`
+  cloexec, and seccomp `ADDFD` replacement); `lease::break_leases` (called on opens and
+  `truncate`/`ftruncate`); `locks::proc_locks` and `locks::fd_locks` (called by `kernel/procfs`).
 
 ## Data flow / lifecycle
 
-### Locks and leases
+### Lock keys and isolation
 
-- All in-process. Locks key on the store inode (bind mounts share them), on an overlay node with
-  the top bit set, or on a FUSE node's key (top two bits; `OpenFile::lock_ino`), the daemon never
-  asked; leases key on `lease::key_of` — the overlay node's key (`overlay::key`) for overlay
-  regular files so leases survive copy-up and break before copy-up on write opens and truncations,
-  or the store inode otherwise (FUSE files `EINVAL`). The host
-  `flock` is used only by the store itself. `flock` and fcntl locks are separate tables.
-- The ends of an anonymous pipe share one pipefs lock key. A socket has its own sockfs key.
-  PTYs opened through a store or overlay device node use that node's lock key. Direct devpts
-  opens key on the instance and inode, so independent opens of its ptmx conflict, as do
-  independent opens of the same slave. Named FIFOs keep their filesystem keys.
-- `flock`: each open file owns its lock, including through dup or fork. Conversion drops the old
-  mode before trying the new one, including on `LOCK_NB` failure (`EAGAIN`). Unlock or the last
-  close releases the lock. Dead holders and keys are swept as the table grows. On an `O_PATH` fd
-  flock is `EBADF`. A blocking request registers its thread while waiting and clears the waiter
-  on acquisition, interruption or a wait error.
-- POSIX locks belong to the fd table and go with any close of the file in that table (close,
-  close_range, dup2 replacement, close-on-exec, seccomp addfd); OFD locks belong to the open file;
-  both kinds share one table and conflict. Ranges follow `flock64_to_posix_lock`: a start past
-  `OFFSET_MAX` `EOVERFLOW`, below 0 `EINVAL`; a positive length may end at `OFFSET_MAX`
-  (`EOVERFLOW` past it), 0 means to the end and beyond, a negative one covers the bytes before the
-  start (`EINVAL` below 0). Ranges split and merge; `F_SETLKW` detects deadlocks for POSIX requests
-  only (`EDEADLK`; the chain may pass through OFD waiters, which Linux excludes) and waits on the
-  lock channel. Closing an `O_PATH` descriptor preserves POSIX locks. Files without a lock key
-  (for example eventfds) still succeed silently and `F_GETLK` reports unlocked. The record-lock
-  table reclaims dead owners across keys as it grows.
-- Clone without `CLONE_FILES` copies the slots and resets `holds_locks`; a copied table (also from
-  unshare, execve or `CLOSE_RANGE_UNSHARE`) is a new owner of POSIX locks, so an unshared table
-  keeps its locks. The last reference to an open file wakes lock waiters when it held locks.
-- Leases (regular files, owner or `CAP_LEASE`): read leases need no writers, write leases no
-  other opens. Opening for write or truncating breaks all leases, opening for read breaks write
-  leases: the file's owner gets `F_SETSIG`'s signal or `SIGIO` (setting a lease makes the setter
-  owner unless one exists, `lease_setup`); a nonblocking open is `EAGAIN`, others wait until the
-  holder downgrades or `lease-break-time` (45 s) forces it. `F_NOTIFY` (dnotify) is `EINVAL`.
+- All locks and leases are in-process (host `flock` is used only by `kernel/store` internally).
+  `flock` and POSIX/OFD record locks live in separate tables and never conflict with each other.
+- `LockKey::of` returns `None` for `O_PATH` fds, then checks `OpenFile::lock_ino()` (overlay node
+  key so locks survive copy-up; FUSE node key, never contacting the FUSE daemon; or store inode, so
+  bind mounts share locks). Otherwise anonymous pipes key on `Pipe(pipe.ino)` (shared by both ends),
+  sockets on `Socket(pseudo::socket_ino)`, PTYs opened via a store/overlay device node on
+  `Node(end.lock_ino)`, and direct devpts PTYs on `Devpts(tty.fs, ino)` so independent opens of
+  ptmx or the same slave conflict. Named FIFOs retain their filesystem `Node` key.
+- `lease::key_of` keys regular files on `overlay::key` when opened through an overlay (surviving
+  copy-up) or the store inode otherwise; all non-regular files and FUSE files return `None`
+  (`F_SETLEASE` -> `EINVAL`, `F_GETLEASE` -> `F_UNLCK`).
 
-### Listings
+### `flock(2)`
 
-- Listing (6.1's `lock_get_status`): `/proc/locks` lists every flock, POSIX and OFD lock and lease
-  newest first by a shared acquisition sequence as
-  `FLOCK  ADVISORY  `, `POSIX  ADVISORY  `, `OFDLCK ADVISORY  ` or
-  `LEASE  ACTIVE    `/`LEASE  BREAKING  `, the type (a lease being broken shows its target type),
-  the taker's pid (the caller's tgid at flock, F_SETLK or F_SETLEASE; -1 for OFD locks), the device
-  and inode fstat shows through the holding open file (the shown inode on overlayfs, the cached
-  inode on FUSE, the pipefs inode for an anonymous pipe, sockfs or PTY fstat identity for those
-  files), and the range with an inclusive end (`EOF` from `OFFSET_MAX`) or `0 EOF`, with blocked
-  `flock`, `F_SETLKW` and `F_OFD_SETLKW` waiters immediately below their first conflicting live
-  lock (`<pos>: -> ...`, omitted when either the blocker or waiter is invisible in the reader's
-  pid namespace).
-  `/proc/locks` numbers lines by position, omitting entries without a shown identity without
-  advancing the count and leaving out (numbers included) locks whose pid the reader's procfs cannot
-  see; fdinfo numbers from 1 (in per-inode order: flock, POSIX/OFD, lease) the held locks taken
-  through that open file (`fl_file`, matching Linux's `show_fd_locks`).
+- Rejects `O_PATH` descriptors with `EBADF`. If `LockKey::of` is `None`, returns `Ok(0)`
+  immediately. Otherwise validates `op & !LOCK_NB` against `LOCK_SH`/`LOCK_EX`/`LOCK_UN` (`EINVAL`).
+- Each `OpenFile` owns at most one flock (shared across `dup` and `fork`). Re-acquiring the same
+  mode is a no-op preserving `seq`. Converting between shared and exclusive drops the previous mode
+  and calls `request_wake_locks()` before checking conflicts, so a failed `LOCK_NB` conversion
+  releases the prior lock and returns `EAGAIN`.
+- Blocking requests register a `FlockWaiter` on `k.flocks`, sleep on `wake::LOCK`, return
+  `ERESTARTSYS` on signal interruption, and unconditionally clear the waiter when the loop ends.
+  Unlocking or dropping the last `OpenFile` reference (`OpenFile::holds_locks`) wakes lock waiters.
+
+### POSIX and OFD record locks
+
+- `record_lock` validates in order: OFD commands require `l_pid == 0` (`EINVAL`); `l_type` must be
+  `F_RDLCK`, `F_WRLCK`, or (for set commands) `F_UNLCK` (`EINVAL`); `whence` must be
+  `SEEK_SET`/`SEEK_CUR`/`SEEK_END` (`EINVAL`); setting a read/write lock requires a readable/writable
+  fd (`EBADF`). Files without a `LockKey` report `F_UNLCK` on `GETLK` and succeed silently on set.
+- `SEEK_END` uses `regular_size` for `FileKind::Regular` and `0` for other kinds. Range conversion
+  follows `flock64_to_posix_lock`: base or `base + l_start` past `i64::MAX` is `EOVERFLOW`, negative
+  start is `EINVAL`, `l_len == 0` extends to `u64::MAX`, positive `l_len` past `i64::MAX` is
+  `EOVERFLOW`, and negative `l_len` covers `[start + l_len, start)` (`EINVAL` if below `0`).
+- POSIX locks (`Owner::Posix`) belong to the `FdTable` (recording `tgid` and setting
+  `fds.holds_locks`); OFD locks (`Owner::Ofd`) belong to the `OpenFile` (recording `pid = -1` and
+  setting `file.holds_locks`). Both share `Locks::by_key` and conflict with each other across
+  distinct owners when either is a write lock and ranges overlap.
+- `Locks::set` merges overlapping/adjacent same-owner same-type ranges (inheriting the first merged
+  lock's `file` and `seq`), splits differing-type or unlocked ranges, keeps entries sorted by
+  `start`, sweeps dead owners as the table grows, and calls `request_wake_locks()`.
+- `F_GETLK`/`F_OFD_GETLK` returns the first conflicting lock (translating positive `l_pid` through
+  `cx.pid_out`), or overwrites only `l_type = F_UNLCK` when none conflicts.
+- `F_SETLKW`/`F_OFD_SETLKW` runs `Locks::deadlock` for POSIX requests only (`EDEADLK`; DFS over
+  POSIX `waiters` via all conflicting live `Owner::Posix` locks, excluding `Owner::Ofd`),
+  registers a `Waiter`, and waits on `wake::LOCK` (`ERESTARTSYS` on signal), clearing its waiter
+  entry on acquisition, deadlock, or error.
+- Closing any non-`O_PATH` fd in an `FdTable` calls `locks::closed` (which short-circuits when
+  `by_key` is empty and exits early once `by_key` empties) to drop all POSIX locks of that table on
+  those keys. Cloning/unsharing an `FdTable` (`fork`, `clone` without `CLONE_FILES`, `unshare`, or
+  `execve`/`CLOSE_RANGE_UNSHARE` when the table is shared with `Rc::strong_count > 2`) creates a new
+  table with `holds_locks = false`, leaving POSIX locks with the old table (an unshared `execve`
+  keeps its table and POSIX locks). Dropping the last `FdTable` or `OpenFile` reference wakes
+  `wake::LOCK` when `holds_locks` is true.
+
+### Leases
+
+- `F_SETLEASE` calls `follow_copy_up` first, rejects non-regular/FUSE files (`EINVAL`) and invalid
+  types (`EINVAL`), and checks `cred.fsuid == st.uid || cred.capable(CAP_LEASE)` (`EACCES`).
+  `F_UNLCK` removes the caller's lease (returning `EAGAIN` if none is held on that `OpenFile`) and
+  wakes `wake::LOCK`.
+- `F_RDLCK` fails with `EAGAIN` if this file is writable, any other open file on `ino` is writable,
+  this lease is being broken to `F_UNLCK`, or another file holds `F_WRLCK`. `F_WRLCK` fails with
+  `EAGAIN` if any other open file or lease exists on `ino`.
+- Updating an existing lease in place keeps `pid` and `seq`, updates `ty` and `fd`, clears
+  `breaking` when `arg <= target`, and wakes `wake::LOCK`; creating a new lease sets
+  `file.holds_locks`. Both create and in-place update assign `(F_OWNER_PID, tgid)` as `file.owner`
+  if no owner is set (`lease_setup`). `F_GETLEASE` returns the break target while breaking, else the
+  active type, else `F_UNLCK`.
+- `lease::break_leases(cx, ino, write, nonblock, own)` runs on conflicting opens and truncations
+  (`own` excludes the truncating `OpenFile`'s own lease; write breaks all leases to `F_UNLCK`, read
+  breaks `F_WRLCK` to `F_RDLCK`). Newly broken leases get deadline `now + lease_break_time` (default
+  45 s, clamped to `KTIME_MAX`) and deliver `SIGIO` (`SigInfo::kernel()`) or `F_SETSIG` (`POLL_MSG`
+  with `band = 0x441`, `si_fd = lease.fd`) via `poll::send_to_owner`; already-breaking leases
+  escalate their target via `max` without re-signaling. Nonblocking callers get `EAGAIN`; blocking
+  callers wait on `wake::LOCK` (`ERESTARTSYS` on signal) until holders yield or the deadline forces
+  downgrade/removal.
+- `F_NOTIFY` (dnotify) is unimplemented and falls through `fcntl` to `Stub::Fcntl` (`EINVAL`).
+
+### `/proc/locks` and fdinfo listings
+
+- `locks::proc_locks` collects live flocks, POSIX/OFD locks, and leases via `shown(k, None)`,
+  attaches blocked `FlockWaiter`s and `Waiter`s under their first conflicting live lock, and sorts
+  holders newest-first by `seq`. Format matches `lock_get_status` (`FLOCK  ADVISORY  `,
+  `POSIX  ADVISORY  `, `OFDLCK ADVISORY  `, `LEASE  ACTIVE    `/`LEASE  BREAKING  `, type
+  `READ`/`WRITE`/`UNLCK` using break target for breaking leases, pid or `-1`, `major:minor:ino`,
+  inclusive range or `EOF`).
+- Entries whose `shown_id` is `None` (for example an unmounted FUSE instance) are omitted without
+  advancing the line number. Entries whose pid is invisible in the reader's pid namespace still
+  consume a line number and hide both the holder and its `->` waiters; visible holders omit only
+  invisible waiters. In the initial pid namespace (`level == 0`), recorded pids are shown as-is; OFD
+  locks (`-1`) are always visible.
+- `locks::fd_locks` queries `shown(k, Some(key))` (per-inode order: flock, POSIX/OFD, lease; no
+  waiters), keeps locks taken through `file` (`fl_file`) and matching `fds` for POSIX locks, numbers
+  them from 1 (`lock:\t{n}: ...`), and prints `0` for pids invisible in a non-initial namespace.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/files`: fcntl's dispatch, every close path (`locks::closed`), opens (`break_leases`),
-  the last reference to an open file; `kernel/fileio`: truncation (`break_leases`).
-- `kernel/procfs`: `/proc/locks` and fdinfo `lock:` lines; `kernel/sysctl`: the `lease-break-time`
-  sysctl.
-- `kernel/overlay` and `kernel/fuse`: the nodes whose keys locks use.
+- `kernel/files`: `fcntl` dispatch, all close paths (`locks::closed`), open-time `break_leases`,
+  `OpenFile`/`FdTable` drop wake-ups.
+- `kernel/fileio`: `truncate`/`ftruncate` calls to `break_leases`.
+- `kernel/procfs`: `locks::proc_locks` (`/proc/locks`) and `locks::fd_locks` (`fdinfo`).
+- `kernel/sysctl`: `/proc/sys/fs/lease-break-time`.
 
 ### Outbound
 
-- `kernel/files`: fd tables, open files, `lock_ino`, the file's owner for lease-break signals.
-- `kernel/process` (the lock wake channel and waits), `kernel/signal` (`SIGIO` and `F_SETSIG`
-  signals), `kernel/cred` (`CAP_LEASE`, ownership), `kernel/ns` (pids the reader can see).
+- `kernel/files`: `FdTable`, `OpenFile`, `OpenFile::lock_ino`, `OpenFile::holds_locks`,
+  `FdTable::holds_locks`, `owner`/`owner_ids`/`sig`, `syscall::dev_ino`.
+- `kernel/vfs`, `kernel/overlay`, `kernel/fuse`: `Vfs::dev_of`, `overlay::key`/`shown_ino`,
+  `fuse::key`/`get`, `follow_copy_up`, `regular_size`.
+- `kernel/procfs`: `pseudo::ino_of`, `pseudo::socket_ino`.
+- `kernel/process`: `Cx::wait_on`, `wake::LOCK`, `request_wake_locks`, `Kernel::open_files`.
+- `kernel/poll` / `kernel/signal`: `poll::send_to_owner`, `Signal`, `SigInfo`.
+- `kernel/cred`: `CAP_LEASE`, `fsuid`; `kernel/ns`: `PidNs::vnr`, `cx.pid_out`; `kernel/time`:
+  `KTIME_MAX`.
 
 ## Invariants and gotchas
 
-- Locks and leases are keyed by inode and live in one kernel; other kernels and the host do not
-  see them.
-- A lease-break wait keeps the opener's looked-up node; this is safe for overlay nodes only
-  because an open is outside `waits_on_files_only` (`kernel/overlay`).
+- Locks and leases are strictly in-process per kernel; neither the host nor other kernels observe
+  them.
+- `lease::break_leases` may release the BKL while holding a looked-up overlay node; opens and
+  truncations pin the overlay node with `overlay::Hold::new(o)` across `break_leases`, sit outside
+  `kernel/overlay`'s `waits_on_files_only` sweep constraint, and break leases before copy-up.
+- `flock` checks `LockKey::of` before validating `op`, so an invalid `op` on a lock-key-less fd
+  (such as an eventfd) returns `0` instead of `EINVAL`.
 
 ## Confirmed bugs / technical debt
 
@@ -129,8 +199,3 @@ Outside the module: closing fds and open files, which call `locks::closed`, and 
 ## Open questions
 
 - None recorded.
-
-## To verify
-
-- The full mapping's Linux 6.1 comparisons still need source verification outside flock waiter
-  conflicts and in-place lease type changes.

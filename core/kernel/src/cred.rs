@@ -117,6 +117,9 @@ const MAX_EXTENTS: usize = 340;
 /// A process's credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cred {
+    /// Shared by snapshots of one committed credential; `Rc::ptr_eq` compares identity for
+    /// `f_cred`, while `PartialEq` compares `()` as equal so `Cred == Cred` checks values only.
+    pub(crate) identity: Rc<()>,
     pub ruid: u32,
     pub euid: u32,
     pub suid: u32,
@@ -141,10 +144,36 @@ pub(crate) struct Cred {
     pub user_ns: Rc<UserNs>,
 }
 
+/// The parts of Linux's f_cred used by LOOKUP_LINKAT_EMPTY.
+pub(crate) struct FileCred {
+    identity: Rc<()>,
+    user_ns: Rc<UserNs>,
+}
+
+impl FileCred {
+    pub fn allows_link(&self, caller: &Cred) -> bool {
+        Rc::ptr_eq(&self.identity, &caller.identity)
+            || caller.ns_capable(&self.user_ns, cap::DAC_READ_SEARCH)
+    }
+}
+
 impl Cred {
+    pub fn file_cred(&self) -> FileCred {
+        FileCred {
+            identity: self.identity.clone(),
+            user_ns: self.user_ns.clone(),
+        }
+    }
+
+    /// Assigns a fresh committed-credential identity (Linux's `prepare_creds`/`commit_creds`).
+    pub fn mint_identity(&mut self) {
+        self.identity = Rc::new(());
+    }
+
     /// root: all IDs 0, with every capability.
     pub fn root() -> Cred {
         Cred {
+            identity: Rc::new(()),
             ruid: 0,
             euid: 0,
             suid: 0,
@@ -218,6 +247,14 @@ impl Cred {
         e: Option<u32>,
         s: Option<u32>,
     ) -> Result<(), Errno> {
+        // An explicit effective ID also requests that filesystem ID.
+        if r.is_none_or(|id| id == self.ruid)
+            && e.is_none_or(|id| id == self.euid && id == self.fsuid)
+            && s.is_none_or(|id| id == self.suid)
+        {
+            return Ok(());
+        }
+
         let old = self.clone();
         let known = |id: u32| id == old.ruid || id == old.euid || id == old.suid;
         if [r, e, s].into_iter().flatten().any(|id| !known(id)) && !self.capable_here(cap::SETUID) {
@@ -327,6 +364,14 @@ impl Cred {
         e: Option<u32>,
         s: Option<u32>,
     ) -> Result<(), Errno> {
+        // An explicit effective ID also requests that filesystem ID.
+        if r.is_none_or(|id| id == self.rgid)
+            && e.is_none_or(|id| id == self.egid && id == self.fsgid)
+            && s.is_none_or(|id| id == self.sgid)
+        {
+            return Ok(());
+        }
+
         let known = |id: u32| id == self.rgid || id == self.egid || id == self.sgid;
         if [r, e, s].into_iter().flatten().any(|id| !known(id)) && !self.capable_here(cap::SETGID) {
             return Err(Errno::EPERM);
@@ -735,10 +780,15 @@ impl Cred {
         self.securebits & secbit::KEEP_CAPS != 0
     }
 
+    /// Whether these credentials live in the initial (boot-time) user namespace.
+    pub fn in_init_user_ns(&self) -> bool {
+        self.user_ns.level == 0
+    }
+
     /// Whether there is capability `c` in the boot-time user namespace (Linux's `capable()`):
     /// processes in other namespaces never have it.
     pub fn capable(&self, c: u32) -> bool {
-        self.user_ns.level == 0 && self.capable_here(c)
+        self.in_init_user_ns() && self.capable_here(c)
     }
 
     /// Whether there is capability `c` in our own user namespace (whether it is in the effective
@@ -841,6 +891,22 @@ impl FileCaps {
     /// caller's user namespace ([`Cred::root_owns`]) give none. Bits beyond [`CAP_FULL`] are
     /// dropped.
     pub fn parse(v: &[u8], cred: &Cred) -> Result<Option<FileCaps>, Errno> {
+        let (magic, words, root) = Self::header(v)?;
+        Self::from_parts(v, magic, words, root, cred)
+    }
+
+    /// Like [`FileCaps::parse`], for a filesystem mounted in `fs_ns` (`sb->s_user_ns`): v1/v2
+    /// map uid 0 in `fs_ns` and v3 maps `rootid` in `fs_ns` to a kernel user ID before checking
+    /// [`Cred::root_owns`] (Linux 6.1's `get_vfs_caps_from_disk`).
+    pub fn parse_in(v: &[u8], fs_ns: &UserNs, cred: &Cred) -> Result<Option<FileCaps>, Errno> {
+        let (magic, words, raw_root) = Self::header(v)?;
+        let Some(root) = fs_ns.uid_map.borrow().down(raw_root) else {
+            return Ok(None);
+        };
+        Self::from_parts(v, magic, words, root, cred)
+    }
+
+    fn header(v: &[u8]) -> Result<(u32, usize, u32), Errno> {
         if v.len() < 4 {
             return Err(Errno::EINVAL);
         }
@@ -851,6 +917,16 @@ impl FileCaps {
             (VFS_CAP_REVISION_3, XATTR_CAPS_SZ_3) => (2, le32(v, 20)),
             _ => return Err(Errno::EINVAL),
         };
+        Ok((magic, words, root))
+    }
+
+    fn from_parts(
+        v: &[u8],
+        magic: u32,
+        words: usize,
+        root: u32,
+        cred: &Cred,
+    ) -> Result<Option<FileCaps>, Errno> {
         if !cred.root_owns(root) {
             return Ok(None);
         }
@@ -1147,6 +1223,36 @@ mod tests {
         c.setresgid(Some(gid), Some(gid), Some(gid)).unwrap();
         c.setresuid(Some(uid), Some(uid), Some(uid)).unwrap();
         c
+    }
+
+    #[test]
+    fn filesystem_ids_after_setres_and_setre() {
+        const ROOT_ID: u32 = 0;
+        const ALT_ID: u32 = 1;
+        const FS_ID: u32 = 1000;
+        for (r, e, s, expected) in [
+            (None, None, None, FS_ID),
+            (Some(ROOT_ID), None, None, FS_ID),
+            (None, Some(ROOT_ID), None, ROOT_ID),
+            (None, None, Some(ROOT_ID), FS_ID),
+            (Some(ALT_ID), None, None, ROOT_ID),
+            (None, None, Some(ALT_ID), ROOT_ID),
+        ] {
+            let mut c = Cred::root();
+            c.setfsuid(Some(FS_ID));
+            c.setfsgid(Some(FS_ID));
+            c.setresuid(r, e, s).unwrap();
+            c.setresgid(r, e, s).unwrap();
+            assert_eq!((c.fsuid, c.fsgid), (expected, expected));
+        }
+        for (r, e) in [(None, None), (Some(ROOT_ID), None), (None, Some(ROOT_ID))] {
+            let mut c = Cred::root();
+            c.setfsuid(Some(FS_ID));
+            c.setfsgid(Some(FS_ID));
+            c.setreuid(r, e).unwrap();
+            c.setregid(r, e).unwrap();
+            assert_eq!((c.fsuid, c.fsgid), (ROOT_ID, ROOT_ID));
+        }
     }
 
     #[test]

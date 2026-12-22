@@ -1,5 +1,5 @@
 # docker-run-options: --device /dev/kmsg --cap-add SYSLOG
-# The kernel log's /dev/kmsg and syslog(2)'s read-all (kernel/printk/printk.c of Linux 6.1). The
+# The kernel log's /dev/kmsg and syslog(2)'s read-all (kernel/printk/printk.c of Linux 6.12). The
 # native side passes the host's /dev/kmsg to the container and adds CAP_SYSLOG (like root in
 # Appine). The host's log has other messages, so only the records written this time are looked
 # at: each carries a random token, replaced with TOKEN when printed; sequence numbers and
@@ -164,12 +164,13 @@ int main(void)
         put_masked(strchr(buf, ';') + 1);
     }
 
-    /* 6.1 writes at most 992 bytes at a time (1024 from 6.2 on); only what is the same on both
-     * sides is compared */
+    /* Linux 6.12 accepts 1024 bytes in one write. */
     char big[1100];
     memset(big, 'a', sizeof big);
     memcpy(big, token, strlen(token));
     result("write 1025", kw(big, 1025));
+    big[1023] = '\n';
+    result("write 1024", kw(big, 1024));
     big[899] = '\n';
     result("write 900", kw(big, 900));
     for (;;) {

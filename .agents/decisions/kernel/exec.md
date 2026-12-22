@@ -2,18 +2,18 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/exec"`
 >
-> Last distilled: 2026-11-24 (HEAD = 231480cb)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions on execve and the ELF loader made before kernel/exec was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D7, D17, D31, D41, D43, D46 and D51.
 
 ## Active
 
 ### D1: kernel/exec is split out of kernel/process
-- **What**: kernel/exec owns `loader.rs` and the execve section of `syscall/proc.rs`: arguments, targets, `#!` scripts, `ETXTBSY`, the effects of set-id bits and file capabilities, the ELF loader with doomed images, the point of no return, `exe_file`, the executable cache and the names of the program's mappings.
-- **Why**: execve and the ELF loader are a self-contained path (6.1's `fs/exec.c` and `binfmt_elf.c`) changed often on their own, and the process map could no longer be read in one Read.
+- **What**: kernel/exec owns `loader.rs` and the execve section of `syscall/proc.rs`: arguments, targets, `#!` scripts, `ETXTBSY`, the effects of set-id bits and file capabilities, the ELF loader with doomed images, the point of no return, `exe_file`, the executable cache and the names of the program's mappings, verified against current source in `.agents/maps/kernel/exec.md`; exec credential computation reads the executing task's `no_new_privs` flag.
+- **Why**: execve and the ELF loader are a self-contained path (6.1's `fs/exec.c` and `binfmt_elf.c`) changed often on their own, and the map needed independent verification after accumulating drift off its split-only baseline.
 - **Tradeoffs**: Execution spans task teardown in kernel/process, host spawn in kernel/boot and timer clearing in kernel/time, alongside credentials, namespaces, memory, signals and file-related modules; tracing implementation and vDSO construction belong to kernel/ptrace and kernel/vdso.
-- **Watch out**: A step added to the point of no return without updating its ordered list in the map.
-- **Source**: b320f8e; 8a17e4a9; d053be24; 60790c14; 39e55b4b
+- **Watch out**: A step added to the point of no return without updating its ordered list in the map, or ELF loader, auxv and `exe_file` drift against `kernel/mm`, `kernel/cred` and `kernel/vdso`.
+- **Source**: b320f8e; 8a17e4a9; d053be24; 60790c14; 39e55b4b, 71790fde, f4140be4
 
 ### D2: Automatic Tier 1 memop discovery is restricted to SHA-256-verified bundled Alpine musl
 
@@ -41,11 +41,11 @@
 
 ### D5: `execve` enforces `ETXTBSY` on scripts and `PT_INTERP`, pins mounts, and skips ptrace exec stops on doomed images
 
-- **What**: `execve` checks `open_for_write` on the initial target, every `#!` hop and `PT_INTERP`, propagates `image.doomed` to `exec_done` so doomed images flush hardware debug slots, skip `ptrace::exec`/`ptrace::syscall_exit` and deliver the forced `SIGSEGV` immediately, and pins executable/interpreter mounts on segment VMAs (`label_image`/`interp_label`) and `ExeFile`.
+- **What**: `execve` checks `open_for_write` on the initial target, every `#!` hop and `PT_INTERP`, propagates `image.doomed` to `exec_done` so doomed images flush hardware debug slots, skip `ptrace::exec`/`ptrace::syscall_exit` and deliver the forced `SIGSEGV` immediately, and pins executable/interpreter mounts on segment VMAs (`label_image`/`interp_label`) and `ExeFile`. Open the main executable and interpreter through shared writer and mount checks, preserve pinned regular backing across rename or unlink, and report main-image reads before opening the interpreter.
 - **Why**: `execve` missed `ETXTBSY` on nested `#!` scripts and `PT_INTERP`, reported ptrace exec/syscall-exit stops for doomed images, and left executable/interpreter mounts unpinned for `umount2`.
 - **Tradeoffs**: `execve`/`execveat` return `Result<bool, Errno>` instead of `Result<(), Errno>`, and `exec` runs `evict_unlinked_tmpfs` after `close_on_exec`.
 - **Watch out**: `LoadError::Interpreter` passes `Errno::ETXTBSY` straight through `load_error`, so future loader error wrapping must keep `ETXTBSY` intact.
-- **Source**: 0e02d7cd
+- **Source**: 0e02d7cd, 93a9b204, 30e5002e, f985c1f8
 
 ### D6: Secure `execve` computes `Args::arg_limit` before clamping the 8 MB stack limit
 
@@ -62,6 +62,70 @@
 - **Tradeoffs**: Adds two reset lines in `syscall/proc.rs` to keep `ThreadGroup` leader-exit invariants self-consistent across exec handover.
 - **Watch out**: Keep `kill_other_threads` updated if additional leader-exit fields are added to `ThreadGroup`.
 - **Source**: 13dd5ae4
+
+### D8: Exec finishes the old address space before completing image takeover
+
+- **What**: Flush shared FUSE ranges after final release_mm stores, run post-syscall sweeps, leave syscall accounting, then synchronize and complete exec.
+- **Why**: Final stores and cleanup must precede the new image becoming active.
+- **Tradeoffs**: Successful and doomed exec paths share dispatch cleanup.
+- **Watch out**: Preserve the old task identity across non-leader takeover.
+- **Source**: b421eac0, e1fbd2ae
+
+### D9: FUSE `execve` fetches `security.capability` lazily on `!nosuid` mounts and pins `FuseExe` on `ExeFile`
+
+- **What**: `file_caps` lazily fetches FUSE `security.capability` via `Query::FileCaps` only on `!nosuid` non-script execs, maps roots through `conn.user_ns()` with `FileCaps::parse_in`, and records `FuseExe` on `ExeFile`.
+- **Why**: `execve` previously ignored FUSE mount `nosuid` state, queried only the SQLite store for file capabilities, and left `ExeFile` without FUSE node identity.
+- **Tradeoffs**: Non-nosuid FUSE execs incur one additional `FUSE_RETRY` round-trip before caching in thread-local `FILE_CAPS` for the syscall.
+- **Watch out**: `ExecOpens` must keep deduplicating open and read notifications across the `Query::FileCaps` retry.
+- **Source**: 7b505898
+
+### D10: `STACK_TOP` and `ET_DYN_BASE` keep a 47-bit default map window inside 48-bit `TASK_SIZE`
+
+- **What**: `loader.rs` keeps and documents `STACK_TOP = 1 << 47` and `ET_DYN_BASE = 0x5555_5555_0000` as Appine's 47-bit default map window inside the 48-bit `TASK_SIZE`, mirroring arm64 Linux's `DEFAULT_MAP_WINDOW_64` vs `TASK_SIZE_64` split.
+- **Why**: Restricting default stack, PIE, and non-fixed placement to 47 bits preserves compatibility with 47-bit NaN-boxing and pointer-tagging runtimes such as LuaJIT GC64, SpiderMonkey, and JavaScriptCore.
+- **Tradeoffs**: Processes receive a 128 TiB default window instead of 256 TiB for initial stack placement and non-fixed mappings.
+- **Watch out**: Keep `STACK_TOP` and ELF segment upper-bound checks aligned with `kernel/mm`'s `mmap_top` and `1 << VA_BITS` bounds.
+- **Source**: 7e2143cf
+
+### D11: Bundled Alpine musl memop discovery includes `strlen` and `strcmp` under the SHA-256 trust boundary
+
+- **What**: `loader.rs::memop_kind_for` registers `strlen` (`MEMOP_STRLEN`) and `strcmp` (`MEMOP_STRCMP`) alongside the existing length-bounded memops under the `STB_GLOBAL`/`STB_WEAK`, `STT_FUNC`, executable `PT_LOAD`, and SHA-256-verified read-only `memfd` snapshot checks (using 8 of 32 `APPINE_DBT_MEMOPS` slots on Alpine 3.24.3 musl).
+- **Why**: Filtering out `strlen` and `strcmp` prevented bundled Alpine musl workloads from using Tier 1's SWAR and `exec_memop` fast paths.
+- **Tradeoffs**: Acceleration stays limited to the pinned bundled Alpine musl snapshot while static binaries and unpinned glibc continue running translated guest code.
+- **Watch out**: Updating the bundled Alpine musl archive requires re-verifying that `strlen` and `strcmp` stay `STT_FUNC` inside executable `PT_LOAD` and total discovered memops stay within `APPINE_DBT_MEMOPS`.
+- **Source**: fc34ad74
+
+### D12: `execve` carries memory merging and inheritable MDWE into the new address space
+
+- **What**: Immediately before installing the new `Mm`, copy `memory_merge` and retain `PR_MDWE_REFUSE_EXEC_GAIN` unless `PR_MDWE_NO_INHERIT` clears it.
+- **Why**: Linux 6.12.115 preserves both settings across exec and lets a process opt out of MDWE inheritance.
+- **Tradeoffs**: The ELF loader has already mapped the new image when inherited MDWE takes effect.
+- **Watch out**: Check each new per-`Mm` policy’s inheritance rules at this handoff.
+- **Source**: d72bdef7, 3dbd72b8
+
+### D13: `BundledLibc` stays scoped to exported public memop symbols instead of pinning stripped `ld-musl` linker routines
+
+- **What**: `loader.rs` keeps `BundledLibc` restricted to public `.dynsym` `STB_GLOBAL`/`STB_WEAK` C memop symbols and closes Direction D8-a in `docs/dbt-cold-start-directions.md` without pinning stripped internal `ld-musl` dynamic-linker offsets.
+- **Why**: Empirical probing showed stripped internal `ld-musl` symbol lookup and relocation routines offer too narrow a startup win to justify brittle raw byte-offset pinning.
+- **Tradeoffs**: Forgoes a theoretical ~15–20 ms Firefox Parent startup ceiling (~1–3 ms on smaller binaries) in `ld-musl` symbol lookup and relocation.
+- **Watch out**: Revisit only if a critical-path workload or distro (such as unoptimized glibc or a `> 50k`-relocation binary) spends materially higher CPU in dynamic linking than Alpine musl.
+- **Source**: 3a33a3cd
+
+### D14: `loader.rs` extracts `NT_GNU_BUILD_ID` via a shared note pipeline and places `ET_DYN` `PT_INTERP` at canonical slots
+
+- **What**: `loader.rs` unifies ELF `PT_NOTE` iteration (`next_note`) for `has_go_note` and `gnu_build_id`, exposes `canonical_library_key` backed by a 1024-entry `(dev, ino, ctime, mtime, size)` cache over 4 KiB `pread` (requiring executable `ET_DYN` with `map_len == elf_span`), and places `ET_DYN` `PT_INTERP` via `Mm::find_canonical_free` when `addr >= lo` (falling back to `Mm::find_free`).
+- **Why**: Shared libraries in `Mm::map` and `ET_DYN` dynamic linkers (`ld-musl`, `ld-linux`) need stable canonical virtual addresses across varying `RLIMIT_STACK` and vDSO sizes.
+- **Tradeoffs**: Retains a process-global 1024-entry metadata cache cleared on overflow and hashes `(file_size, head[..4096])` as a fallback for stripped Build-ID-less `.so` files.
+- **Watch out**: Non-standard dynamic linkers that map individual `PT_LOAD` segments instead of reserving the full `hi - lo` span in the initial offset-0 `mmap` miss `map_len == elf_span` and fall back to `Mm::find_free`.
+- **Source**: 56b0c450
+
+### D15: ELF loading omits `DT_INIT_ARRAY` and `.eh_frame_hdr` pre-compile parsing (Direction D6 closed)
+
+- **What**: `kernel/exec` leaves ELF loading and `Mm::map` free of `PT_DYNAMIC` `DT_INIT_ARRAY` and `PT_GNU_EH_FRAME` pre-compile parsing and records Direction D6 as Pareto-negative in `docs/dbt-cold-start-directions.md`.
+- **Why**: Empirical live timelines and static CFG/FDE reachability probes showed only a 16.60 ms pre-`first_exec_hit` window on Firefox Parent and negligible startup recall (0.15%–0.27% on `libxul.so`, 0.02% on `libgtk-3.so.0`).
+- **Tradeoffs**: Forgoes pre-compiling `DT_INIT_ARRAY` static constructors on constructor-heavy libraries like `libLLVM.so.22.1` (running off Firefox Parent's critical path in async `glxtest`).
+- **Watch out**: Revisit only if a critical-path workload emerges whose cold startup is dominated by large `DT_INIT_ARRAY` constructors with a wide pre-execution window.
+- **Source**: e67c9515
 
 ## Superseded
 

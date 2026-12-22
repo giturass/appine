@@ -1,4 +1,4 @@
-//! Imports a rootfs tar.gz into the inode store (the android/setup map).
+//! Imports a rootfs tar.gz into the inode store (the kernel/store-host and android/setup maps).
 //!
 //! The whole import is done in one transaction, keeping permission bits (setuid included),
 //! owners, mtimes, symlinks and hardlinks. Paths are resolved only in the store's namespace, so
@@ -6,14 +6,15 @@
 //! (§12 item 3).
 
 use std::borrow::Cow;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::read::GzDecoder;
 
 use crate::cred::{FileCaps, XATTR_NAME_CAPS};
 use crate::errno::Errno;
 use crate::vfs::acl::{self, ACL_ACCESS, ACL_DEFAULT};
-use crate::vfs::store::{Ino, ROOT, Store, mode};
+use crate::vfs::store::{FileTime, Ino, ROOT, Store, mode};
 
 /// Prefix used by PAX extended headers (GNU tar `--xattrs`, libarchive/bsdtar, OCI layers) for
 /// extended attributes.
@@ -37,90 +38,150 @@ pub struct ImportReport {
     pub nodes: u64,
 }
 
+/// Copy buffer size for streaming regular file payloads (64 KiB).
+const COPY_BUF_SIZE: usize = 64 * 1024;
+/// Minimum compressed byte interval between import progress callbacks (256 KiB).
+const PROGRESS_BYTES: u64 = 256 * 1024;
+
 /// Imports from a gzip-compressed tar stream.
 pub fn import_tar_gz(store: &Store, reader: impl Read) -> Result<ImportReport, Errno> {
+    let cancel = AtomicBool::new(false);
+    import_tar_gz_cancellable(store, reader, &cancel, |_| {})
+}
+
+/// Imports from a gzip-compressed tar stream with mid-stream cancellation and throttled
+/// compressed-byte progress reporting.
+pub fn import_tar_gz_cancellable(
+    store: &Store,
+    reader: impl Read,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(u64),
+) -> Result<ImportReport, Errno> {
     store.transaction(|store| {
-        let mut archive = tar::Archive::new(GzDecoder::new(reader));
+        let counting = CountingReader::new(reader, cancel, on_progress);
+        let mut archive = tar::Archive::new(GzDecoder::new(counting));
         let mut report = ImportReport::default();
         // Directory mtimes are set last: creating entries in a directory later would set its mtime
-        // to now (GNU tar does the same)
+        // to now (GNU tar does the same). Hardlinked regular files have their cached stat
+        // refreshed after all links are created (link() bumps ctime and clears obj_size).
         let mut dir_times = Vec::new();
-        let entries = archive.entries().map_err(tar_err)?;
-        for entry in entries {
-            let mut entry = entry.map_err(tar_err)?;
-            let path = entry.path_bytes().into_owned();
-            let comps = components(&path)?;
-            let xattrs = extract_xattrs(&mut entry)?;
-            let header = entry.header();
-            let perm = header.mode().map_err(tar_err)? & 0o7777;
-            let uid = header.uid().map_err(tar_err)? as u32;
-            let gid = header.gid().map_err(tar_err)? as u32;
-            let mtime_ns = header.mtime().map_err(tar_err)? as i64 * 1_000_000_000;
-            let kind = header.entry_type();
-            let Some((name, parents)) = comps.split_last() else {
-                // The root directory in the tar: only update its attributes
-                store.set_owner_mode(ROOT, perm, uid, gid)?;
-                apply_xattrs(store, ROOT, mode::S_IFDIR, &xattrs)?;
-                dir_times.push((ROOT, mtime_ns));
-                continue;
-            };
-            let parent = ensure_dir(store, parents, &mut report)?;
-            let existing = store.lookup(parent, name)?;
-
-            let (ino, file_type) = if kind.is_dir() {
-                let ino = match existing {
-                    Some(ino) => ino,
-                    None => {
-                        report.dirs += 1;
-                        store.mkdir(parent, name, perm, uid, gid)?
-                    }
-                };
-                store.set_owner_mode(ino, perm, uid, gid)?;
-                apply_xattrs(store, ino, mode::S_IFDIR, &xattrs)?;
-                dir_times.push((ino, mtime_ns));
-                continue;
-            } else if existing.is_some() {
-                return Err(Errno::EEXIST);
-            } else if kind.is_file() {
-                report.files += 1;
-                let (ino, mut file) = store.create_file(parent, name, perm, uid, gid)?;
-                io::copy(&mut entry, &mut file).map_err(tar_err)?;
-                (ino, mode::S_IFREG)
-            } else if kind.is_symlink() {
-                report.symlinks += 1;
-                let target = entry.link_name_bytes().ok_or(Errno::EINVAL)?.into_owned();
-                (
-                    store.symlink(parent, name, &target, uid, gid)?,
-                    mode::S_IFLNK,
-                )
-            } else if kind.is_hard_link() {
-                report.hardlinks += 1;
-                let target = entry.link_name_bytes().ok_or(Errno::EINVAL)?.into_owned();
-                let target_comps = components(&target)?;
-                let mut ino = ROOT;
-                for c in &target_comps {
-                    ino = store.lookup(ino, c)?.ok_or(Errno::ENOENT)?;
+        let mut hardlinked_inos = Vec::new();
+        let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+        {
+            let entries = archive.entries().map_err(|e| tar_err(e, cancel))?;
+            for entry in entries {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Errno::ECANCELED);
                 }
-                store.link(parent, name, ino)?;
-                continue;
-            } else if kind.is_character_special() || kind.is_block_special() || kind.is_fifo() {
-                report.nodes += 1;
-                let ty = if kind.is_character_special() {
-                    mode::S_IFCHR
-                } else if kind.is_block_special() {
-                    mode::S_IFBLK
-                } else {
-                    mode::S_IFIFO
+                let mut entry = entry.map_err(|e| tar_err(e, cancel))?;
+                let path = entry.path_bytes().into_owned();
+                let comps = components(&path)?;
+                let xattrs = extract_xattrs(&mut entry, cancel)?;
+                let header = entry.header();
+                let perm = header.mode().map_err(|e| tar_err(e, cancel))? & 0o7777;
+                let uid = header.uid().map_err(|e| tar_err(e, cancel))? as u32;
+                let gid = header.gid().map_err(|e| tar_err(e, cancel))? as u32;
+                let mtime_ns =
+                    header.mtime().map_err(|e| tar_err(e, cancel))? as i64 * 1_000_000_000;
+                let kind = header.entry_type();
+                let Some((name, parents)) = comps.split_last() else {
+                    // The root directory in the tar: only update its attributes
+                    store.set_owner_mode(ROOT, perm, uid, gid)?;
+                    apply_xattrs(store, ROOT, mode::S_IFDIR, &xattrs)?;
+                    dir_times.push((ROOT, mtime_ns));
+                    continue;
                 };
-                let major = header.device_major().ok().flatten().unwrap_or(0) as u64;
-                let minor = header.device_minor().ok().flatten().unwrap_or(0) as u64;
-                let rdev = (major << 8 & 0xfff00) | (minor & 0xff) | (minor << 12 & !0xfffff);
-                (store.mknod(parent, name, ty | perm, rdev, uid, gid)?, ty)
-            } else {
-                continue; // metadata entries such as pax headers
-            };
-            apply_xattrs(store, ino, file_type, &xattrs)?;
-            store.set_mtime(ino, mtime_ns)?;
+                let parent = ensure_dir(store, parents, &mut report)?;
+                let existing = store.lookup(parent, name)?;
+
+                let (ino, file_type, reg_file) = if kind.is_dir() {
+                    let ino = match existing {
+                        Some(ino) => {
+                            if store.kind(ino)? != mode::S_IFDIR {
+                                return Err(Errno::ENOTDIR);
+                            }
+                            ino
+                        }
+                        None => {
+                            report.dirs += 1;
+                            store.mkdir(parent, name, perm, uid, gid)?
+                        }
+                    };
+                    store.set_owner_mode(ino, perm, uid, gid)?;
+                    apply_xattrs(store, ino, mode::S_IFDIR, &xattrs)?;
+                    dir_times.push((ino, mtime_ns));
+                    continue;
+                } else if existing.is_some() {
+                    return Err(Errno::EEXIST);
+                } else if kind.is_file() {
+                    report.files += 1;
+                    let (ino, mut file) = store.create_file(parent, name, perm, uid, gid)?;
+                    copy_cancellable(&mut entry, &mut file, &mut copy_buf, cancel)?;
+                    (ino, mode::S_IFREG, Some(file))
+                } else if kind.is_symlink() {
+                    report.symlinks += 1;
+                    let target = entry.link_name_bytes().ok_or(Errno::EINVAL)?.into_owned();
+                    (
+                        store.symlink(parent, name, &target, uid, gid)?,
+                        mode::S_IFLNK,
+                        None,
+                    )
+                } else if kind.is_hard_link() {
+                    report.hardlinks += 1;
+                    let target = entry.link_name_bytes().ok_or(Errno::EINVAL)?.into_owned();
+                    let target_comps = components(&target)?;
+                    let mut ino = ROOT;
+                    for c in &target_comps {
+                        ino = store.lookup(ino, c)?.ok_or(Errno::ENOENT)?;
+                    }
+                    store.link(parent, name, ino)?;
+                    hardlinked_inos.push(ino);
+                    continue;
+                } else if kind.is_character_special() || kind.is_block_special() || kind.is_fifo() {
+                    report.nodes += 1;
+                    let ty = if kind.is_character_special() {
+                        mode::S_IFCHR
+                    } else if kind.is_block_special() {
+                        mode::S_IFBLK
+                    } else {
+                        mode::S_IFIFO
+                    };
+                    let major = header.device_major().ok().flatten().unwrap_or(0) as u64;
+                    let minor = header.device_minor().ok().flatten().unwrap_or(0) as u64;
+                    let rdev = encode_rdev(major, minor);
+                    (
+                        store.mknod(parent, name, ty | perm, rdev, uid, gid)?,
+                        ty,
+                        None,
+                    )
+                } else {
+                    continue; // metadata entries such as pax headers
+                };
+                apply_xattrs(store, ino, file_type, &xattrs)?;
+                if let Some(file) = reg_file {
+                    store.set_times_open(ino, &file, None, Some(FileTime::At(mtime_ns)))?;
+                    store.cache_object_stat(ino, &file)?;
+                } else {
+                    store.set_mtime(ino, mtime_ns)?;
+                }
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Errno::ECANCELED);
+        }
+        // Drain trailing zero blocks through GzDecoder so its CRC32 and ISIZE trailer are verified.
+        let mut gz = archive.into_inner();
+        copy_cancellable(&mut gz, &mut io::sink(), &mut copy_buf, cancel)?;
+        gz.into_inner().finish_progress();
+
+        hardlinked_inos.sort_unstable();
+        hardlinked_inos.dedup();
+        for ino in hardlinked_inos {
+            if store.kind(ino)? == mode::S_IFREG
+                && let Ok(file) = store.open_object(ino, false)
+            {
+                store.cache_object_stat(ino, &file)?;
+            }
         }
         for (ino, mtime_ns) in dir_times {
             store.set_mtime(ino, mtime_ns)?;
@@ -129,8 +190,96 @@ pub fn import_tar_gz(store: &Store, reader: impl Read) -> Result<ImportReport, E
     })
 }
 
-fn tar_err(e: io::Error) -> Errno {
-    crate::debug::log(format_args!("rootfs import: {e}"));
+struct CountingReader<'a, R, F> {
+    inner: R,
+    cancel: &'a AtomicBool,
+    on_progress: F,
+    bytes: u64,
+    last_reported: u64,
+}
+
+impl<'a, R: Read, F: FnMut(u64)> CountingReader<'a, R, F> {
+    fn new(inner: R, cancel: &'a AtomicBool, on_progress: F) -> Self {
+        Self {
+            inner,
+            cancel,
+            on_progress,
+            bytes: 0,
+            last_reported: 0,
+        }
+    }
+
+    fn finish_progress(&mut self) {
+        if self.bytes > self.last_reported {
+            self.last_reported = self.bytes;
+            (self.on_progress)(self.bytes);
+        }
+    }
+}
+
+impl<R: Read, F: FnMut(u64)> Read for CountingReader<'_, R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+        }
+        let n = self.inner.read(buf)?;
+        self.bytes += n as u64;
+        if self.bytes - self.last_reported >= PROGRESS_BYTES {
+            self.last_reported = self.bytes;
+            (self.on_progress)(self.bytes);
+        }
+        Ok(n)
+    }
+}
+
+fn copy_cancellable(
+    src: &mut impl Read,
+    dst: &mut impl Write,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<u64, Errno> {
+    let mut total = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Errno::ECANCELED);
+        }
+        let n = match src.read(buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(tar_err(e, cancel)),
+        };
+        dst.write_all(&buf[..n]).map_err(|e| tar_err(e, cancel))?;
+        total += n as u64;
+    }
+}
+
+fn encode_rdev(major: u64, minor: u64) -> u64 {
+    ((major & !0xfff) << 32) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12) | (minor & 0xff)
+}
+
+fn tar_err(e: io::Error, cancel: &AtomicBool) -> Errno {
+    stream_io_err("rootfs import", e, cancel)
+}
+
+/// Maps host I/O errors from streaming tar/gzip import or export into store `Errno`, preserving
+/// cancellation and `ENOSPC` while logging unexpected failures.
+pub(super) fn stream_io_err(context: &str, e: io::Error, cancel: &AtomicBool) -> Errno {
+    if cancel.load(Ordering::Relaxed) {
+        return Errno::ECANCELED;
+    }
+    if let Some(code) = e.raw_os_error() {
+        if code == libc::ENOSPC {
+            return Errno::ENOSPC;
+        }
+        if code == libc::ECANCELED {
+            return Errno::ECANCELED;
+        }
+    }
+    if e.kind() == io::ErrorKind::StorageFull {
+        return Errno::ENOSPC;
+    }
+    crate::debug::log(format_args!("{context}: {e}"));
     Errno::EIO
 }
 
@@ -138,13 +287,16 @@ fn tar_err(e: io::Error) -> Errno {
 type Xattr = (Vec<u8>, Vec<u8>);
 
 /// Extracts `SCHILY.xattr.<name>` PAX extended attributes from a tar entry.
-fn extract_xattrs(entry: &mut tar::Entry<'_, impl Read>) -> Result<Vec<Xattr>, Errno> {
-    let Some(exts) = entry.pax_extensions().map_err(tar_err)? else {
+fn extract_xattrs(
+    entry: &mut tar::Entry<'_, impl Read>,
+    cancel: &AtomicBool,
+) -> Result<Vec<Xattr>, Errno> {
+    let Some(exts) = entry.pax_extensions().map_err(|e| tar_err(e, cancel))? else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for ext in exts {
-        let ext = ext.map_err(tar_err)?;
+        let ext = ext.map_err(|e| tar_err(e, cancel))?;
         if let Some(name) = ext.key_bytes().strip_prefix(PAX_XATTR_PREFIX) {
             out.push((name.to_vec(), ext.value_bytes().to_vec()));
         }
@@ -215,7 +367,12 @@ fn ensure_dir(store: &Store, comps: &[&[u8]], report: &mut ImportReport) -> Resu
     let mut dir = ROOT;
     for c in comps {
         dir = match store.lookup(dir, c)? {
-            Some(ino) => ino,
+            Some(ino) => {
+                if store.kind(ino)? != mode::S_IFDIR {
+                    return Err(Errno::ENOTDIR);
+                }
+                ino
+            }
             None => {
                 report.dirs += 1;
                 store.mkdir(dir, c, 0o755, 0, 0)?
@@ -289,6 +446,16 @@ mod tests {
         assert_eq!(store.readlink(ls).unwrap(), b"/bin/busybox");
         let sbin = store.lookup(ROOT, b"sbin").unwrap().unwrap();
         assert_eq!(store.lookup(sbin, b"bb").unwrap(), Some(busybox));
+
+        // Reopen cold: both the regular file and its hardlink must have persisted host stats.
+        store.commit().unwrap();
+        drop(store);
+        let store = Store::open(&dir, &[]).unwrap();
+        let cold = store.stat(busybox).unwrap();
+        assert_eq!(
+            (cold.size, cold.nlink, cold.mtime_ns),
+            (5, 2, 1_700_000_000 * 1_000_000_000)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -450,6 +617,95 @@ mod tests {
         assert_eq!(store.get_xattr(link, b"user.on_link"), Err(Errno::ENODATA));
         assert_eq!(store.get_xattr(link, ACL_ACCESS), Err(Errno::ENODATA));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_directory_over_non_directory_collision() {
+        let data = tar_gz(|b| {
+            b.append_data(
+                &mut header(tar::EntryType::Regular, 0o644, 4),
+                "./conflict",
+                &b"data"[..],
+            )
+            .unwrap();
+            b.append_data(
+                &mut header(tar::EntryType::Directory, 0o755, 0),
+                "./conflict/",
+                &[][..],
+            )
+            .unwrap();
+        });
+        let dir =
+            std::env::temp_dir().join(format!("appine-import-collision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::create(&dir).unwrap();
+        assert_eq!(import_tar_gz(&store, &data[..]), Err(Errno::ENOTDIR));
+        // Transaction rolled back cleanly: no entries under root and no leaked objects.
+        assert!(store.readdir(ROOT).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.join("objects")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancels_import_mid_stream_and_rolls_back() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let payload: Vec<u8> = (0..512 * 1024)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 32) as u8
+            })
+            .collect();
+        let data = tar_gz(|b| {
+            b.append_data(
+                &mut header(tar::EntryType::Regular, 0o644, payload.len() as u64),
+                "./big.bin",
+                &payload[..],
+            )
+            .unwrap();
+            b.append_data(
+                &mut header(tar::EntryType::Regular, 0o644, 5),
+                "./second.bin",
+                &b"after"[..],
+            )
+            .unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("appine-import-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::create(&dir).unwrap();
+
+        struct CancelAfterFirstRead<'a> {
+            inner: &'a [u8],
+            cancel: &'a AtomicBool,
+            reads: usize,
+        }
+        impl Read for CancelAfterFirstRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads >= 2 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                let take = buf.len().min(4096).min(self.inner.len());
+                buf[..take].copy_from_slice(&self.inner[..take]);
+                self.inner = &self.inner[take..];
+                Ok(take)
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let reader = CancelAfterFirstRead {
+            inner: &data,
+            cancel: &cancel,
+            reads: 0,
+        };
+        assert_eq!(
+            import_tar_gz_cancellable(&store, reader, &cancel, |_| {}),
+            Err(Errno::ECANCELED)
+        );
+        assert!(store.readdir(ROOT).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.join("objects")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

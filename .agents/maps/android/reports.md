@@ -1,220 +1,99 @@
 # android/reports Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/reports.md` for the paired decision history (not yet created; decisions from before the split are D6, D24, D29, and the notification, report and diagnostic parts of D10, D14, D15, D18, D19, D21, D23, D28 and D32 in `.agents/decisions/android/service.md`).
+> See `.agents/decisions/android/reports.md` for the paired decision history (decisions from before the split are D6, D24, D29, and the notification, report and diagnostic parts of D10, D14, D15, D18, D19, D21, D23, D28 and D32 in `.agents/decisions/android/service.md`).
 >
-> Verified: 2026-11-21 (split out of the android/service full mapping of 2026-11-15; the boundary was checked against the source at the split)
->
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: key listen notifications by `(tag = "listen:<guest>:<host>", id = 1000 + guest port)`)
+> Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 
 ## Responsibilities
 
-`android/reports` owns Appine's non-ongoing notifications, fault reports and diagnostic retention:
+`android/reports` owns Appine's non-ongoing notifications, fault reports, and process-local diagnostic retention and export:
 
-- notification channels (`sessions`, `network`, `problems`, `terminal`), locale-aware channel
-  renaming, and building, posting and cancelling non-ongoing notifications (kill reports, Appine
-  bugs, crashes/ANRs of the previous run, BKL stalls, boot service failures, listening ports and
-  per-tab bells, program notifications, statuses and finished commands);
-- building copyable English bug/crash/stall reports and handling the "Copy report" action via the
-  non-exported `Notifications.ReportReceiver` (with `Privacy.locked` checks and handoff to
-  `android/privacy`'s `NotificationActivity` under privacy mode);
-- process-local diagnostic retention (`Diagnostics`, `DiagnosticFiles`) independent of
-  `TerminalService`'s lifetime, bounded logcat and fault-report capture, serialized ZIP archive
-  export for Share (`DiagnosticProvider`) and Save.
+- creating and locale-refreshing notification channels (`sessions`, `network`, `problems`, `terminal`), and building, posting, redacting, and cancelling non-ongoing notifications (BKL stalls, last-run crashes/ANRs, OpenRC boot failures, listening ports, kill/bug reports, and per-tab bells, program notifications, statuses, and long finished commands);
+- building English bug/crash/stall reports and handling report and listen-address copy actions through the non-exported `Notifications.ReportReceiver` (with `Privacy.locked` checks and routing to `NotificationActivity` when privacy mode is enabled);
+- capturing bounded process-local logcat and fault reports (`Diagnostics`, `DiagnosticFiles`) independent of `TerminalService` and the kernel lock, and exporting sanitized ZIP archives for Share (`DiagnosticProvider`) and Save.
 
 Root: `android/app/src/main/java/io/github/mthli/appine/Notifications.kt`, `Diagnostics.kt`.
 
-Outside the module: the foreground service, the ongoing notification (id 1), deciding which tab is
-in front and what events get notified versus shown as in-tab messages (`android/service`); the
-authenticated copy-report activity and privacy lock state (`android/privacy`); the Settings export
-UI and SAF save picker (`android/settings`); installing `Diagnostics` at process start
-(`android/native`); manifest declarations for `ReportReceiver` and `DiagnosticProvider`
-(`android/build`); kernel kill reports and BKL stalls (`kernel/bug`, `kernel/oom`,
-`kernel/signal`).
+Outside the module: `TerminalService`, the ongoing notification (id 1), foreground-tab detection, and event routing (`android/service`); authenticated private notification copying and `Privacy.locked` (`android/privacy`); export UI and SAF save picker (`android/settings`); process-start installation (`android/native`); manifest declarations and `xml/diagnostic_paths.xml` (`android/build`); kernel kill reports and BKL stalls (`kernel/bug`, `kernel/oom`, `kernel/signal`).
 
 ## Key types
 
-- `Notifications` — every notification except the ongoing one (id 1, built by `TerminalService`):
-  channels, the stuck kernel, the last run's crash, boot failures, listens, kill reports and their
-  "copy report" (report text, `ReportReceiver` and authenticated action), and each tab's
-  notification; with state `stallNotified` (the stall last notified), `killNotifications` (next
-  kill notification offset, seeded from the clock), `bellNotified` (when each tab's bell last
-  notified), `statusNotified` (the program status a tab's notification shows, while it shows one),
-  and `channelLocales` (the languages the channels were last named in). `TerminalService` decides
-  what is told (the tab in front, a message shown in the tab); `Notifications` builds, posts and
-  cancels.
-- `Notifications.ReportReceiver` — non-exported broadcast receiver copying ordinary fault reports
-  directly to the clipboard without starting `TerminalService` or the kernel.
-- `Diagnostics` — process-local log/report retention and serialized archive export, installed from
-  `MainApplication` without starting the service or loading `Native`; builds environment metadata
-  reused by `Notifications.bugReport`.
-- `DiagnosticFiles` — synchronized two-part rotation and snapshotting under
-  `noBackupFilesDir/diagnostics` (two 256 KiB parts per stream for current and previous process,
-  2 MiB total).
-- `DiagnosticProvider` — non-exported `FileProvider` subclass exposing only generated Share
-  archives under `cache/diagnostic-exports`.
-- Constants: bell notifications at most once a second per tab; kill notification ids from 100000
-  (wrapping after 100000); tab notification ids `200000 + tab id mod 100000`; listen keys
-  `(tag = "listen:<guest>:<host>", id = 1000 + guest port)`; fixed ids 2 (boot failures), 3
-  (last-run crash/ANR), 4 (BKL stall).
+- `Notifications` — helper class owned by `TerminalService` managing notification channels (`channelLocales`), BKL stall deduplication (`stallNotified`), monotonic kill notification offset (`killNotifications`, seeded from the clock), per-tab bell timestamps (`bellNotified`), and active per-tab status records (`statusNotified`).
+- `Notifications.ReportReceiver` — non-exported `BroadcastReceiver` handling `ACTION_COPY_REPORT` and `COPY_ADDRESS` without starting `TerminalService` or the kernel.
+- `Diagnostics` — process-local `internal object` installed in `MainApplication` (`:venus` excluded), retaining rolling logcat and report streams and building ZIP archives and `ACTION_SEND` intents without calling native kernel APIs.
+- `DiagnosticFiles` — synchronized two-part rolling store under `noBackupFilesDir/diagnostics` (up to two 256 KiB parts per stream for the current run and one previous run, 2 MiB total).
+- `DiagnosticProvider` — non-exported `FileProvider` subclass constrained by `xml/diagnostic_paths.xml` to expose only generated Share archives under `cache/diagnostic-exports/`.
 
 ## Public entry points
 
-- `Notifications` (called by `TerminalService`): channel creation and locale refresh, `stall`,
-  `crash`, `bootFailures`, `listen`, `kill`, `bell`, `program`, `status`, `clearStatus`,
-  `commandFinished`, `cancelTab`, `clearNonOngoing` (privacy mode); static
-  `Notifications.copyReport` (called by `ReportReceiver`, `NotificationActivity` and legacy
-  `TerminalService` intents).
-- `Diagnostics`: `install` (from `MainApplication`), `report`/`recordFault` hooks (from
-  `Notifications` and `TerminalService`), `environment`, `export(forSave)` (from
-  `SettingsFragment`).
-- Manifest entry points: `Notifications.ReportReceiver` and `DiagnosticProvider`.
+- `Notifications`: `createChannels`, `crash`, `stall`, `bootFailures`, `listen`, `kill`, `copyReport`, `bell`, `program`, `status`, `commandFinished`, `cancelTab`; companion helpers `listenKey`, `listenEndpoint`, `copyReportAction`, `copyAddressAction`, `copyNotificationText`, and `serviceAction`.
+- `Diagnostics`: `install` (from `MainApplication`), `record` (from `Notifications` and `TerminalService`), `environment`, `export(context, forSave)`, and `shareIntent`.
+- Manifest components: `Notifications$ReportReceiver` and `DiagnosticProvider` (`${applicationId}.diagnostics`).
 
 ## Data flow / lifecycle
 
 ### Diagnostic retention and export
 
-- `Diagnostics` starts from `MainApplication`, without starting the service or loading `Native`.
-  `DiagnosticFiles` retains logcat and report streams in `noBackupFilesDir/diagnostics`: two
-  256 KiB parts per stream for the current process and one previous process (2 MiB total).
-  A shared instance lock protects rotation, appends and snapshots; older bytes are discarded.
-  A daemon reader captures only the current PID's main/crash logcat, warnings and errors plus
-  INFO for `appine`, `Rootfs` and `TerminalService`. Capture failure is reported in exports.
-  Native stderr reaches this stream through the existing JNI redirect (`android/native`); release
-  builds still leave detailed kernel debug logging off. Sudden process death can lose the final
-  logcat lines.
-- Fault reports are saved when built, even if notifications are later dismissed; a stall's ending
-  is saved even after its notification was dismissed. Boot failures and start exceptions are saved
-  too. The uncaught-exception hook records Java stacks before chaining Android's previous handler.
-  Persistence is best effort and never changes normal crash handling.
-- `Diagnostics.export` runs separately from the service worker and calls no native kernel API.
-  Its ZIP contains environment metadata (including `, Vulkan GPU` when enabled), retained
-  logs/reports, up to five Android exit records, and optionally the latest ANR/native-exit trace
-  if available and at most 1 MiB (API 31+ native protobuf, otherwise ANR text). Unavailable or
-  oversized traces are described in the archive. It does not read terminal transcripts, command
-  history, environment variables or guest files; diagnostic messages themselves can contain names,
-  paths and error details.
-- Generated Share ZIPs live in `cache/diagnostic-exports`; serialized exports retain at most three
-  archives, failing if older files cannot be removed. `DiagnosticProvider` is non-exported and
-  exposes only that directory through `FileProvider`. `android/settings` grants temporary
-  read-only access to one archive after its final privacy check. An intentional share remains
-  readable by its recipient while Appine is backgrounded; raw retention files and rootfs are not
-  provider roots.
-- `Diagnostics.export(forSave = true)` instead uses `cache/diagnostic-saves`, outside the provider
-  root and share pruning. Each pending picker/transfer in `android/settings` owns its ZIP and
-  deletes it on cancellation, owner destruction or completion. `install` attempts to delete save
-  orphans from the previous process.
+- `Diagnostics.install(app)` deletes orphaned files in `cache/diagnostic-saves`, initializes `DiagnosticFiles(noBackupFilesDir/diagnostics, 256 KiB)` via `startRun()` (rotating `current-*` parts to `previous-*`), records process PID and `environment(app)`, wraps `Thread.getDefaultUncaughtExceptionHandler()` to record up to 64 KiB of stack trace before chaining Android's handler, and starts daemon thread `appine-diagnostics` streaming `logcat --pid=<myPid> -b main -b crash -v threadtime -T 1 appine:I Rootfs:I TerminalService:I *:W`.
+- `Diagnostics.environment(context)` formats app version/code/buildType, Android release/API/manufacturer/model/ABI/page size, installed distro label (or `unknown distribution`), Tier, and optional `, Vulkan GPU` and `, Wayland GUI`.
+- `Diagnostics.export(context, forSave = false)` (`@Synchronized`) runs off the main thread and off `TerminalService`'s worker:
+  - When `forSave` is false, uses `cache/diagnostic-exports`, keeping at most the 2 newest prior ZIPs before creating the new archive (3 total max, throwing if old exports cannot be deleted). When `forSave` is true, uses `cache/diagnostic-saves` outside share pruning and `DiagnosticProvider`.
+  - Writes `summary.txt`, snapshots from `DiagnosticFiles` (`previous-logcat.txt`, `previous-reports.txt`, `current-logcat.txt`, `current-reports.txt`), `process-exits.txt` (up to 5 `ApplicationExitInfo` records), and for the most recent `REASON_ANR` or `REASON_CRASH_NATIVE`, `trace-status.txt` plus up to 1 MiB of `native-tombstone.pb` (API 31+ native crash) or `anr-trace.txt` (omission/unavailability noted in `trace-status.txt`). No terminal transcripts, command history, environment dumps, or guest files are read.
+- `Diagnostics.shareIntent(context, archive)` builds an `ACTION_SEND` (`application/zip`) intent with `EXTRA_STREAM`, `clipData`, and `FLAG_GRANT_READ_URI_PERMISSION` backed by `DiagnosticProvider`.
 
-### Fault, listen and tab notifications
+### Fault, listen, and tab notifications
 
-- With privacy enabled, notification event and session details are hidden: non-ongoing titles and
-  bodies use generic text, and enabling removes old non-ongoing notifications (tab numbers and
-  action labels remain). Report-copy actions target non-exported `Notifications.ReportReceiver`
-  normally and non-exported `NotificationActivity` (`android/privacy`) during privacy mode; only
-  the latter opens the authentication page. Both copy directly without starting the kernel, and
-  all copy paths (including legacy service intents) check `Privacy.locked` at delivery. Reports
-  are not copied into notification text.
-- Kill reports (one tab-separated line each: console, pid, command, `bug` or `oom`, and three
-  fields: for a bug the kernel's report line, its log records and the unimplemented paths, for an
-  OOM kill the cgroup path, usage and limit): `TerminalService` delivers in-tab `[appine]` lines
-  and asks `Notifications` to post "<command> was killed" unless the message was shown in the tab
-  in front, and always for an Appine bug. OOM kills say whether the app's limit or a cgroup's
-  `memory.max` (in MiB or GiB) was reached.
-- Bugs always notify with "copy report": app version and build, device (Android release and API,
-  maker and model, ABI, page size), distro, saved tier and (when enabled) Vulkan GPU, the kernel's
-  report line, its kernel log records (up to 10 earlier ones and the report's own, one per line of
-  it), and under "Unimplemented paths reached" the 10 the guest reached most since boot, with a
-  line for the rest (`kernel/signal`). "Copy report" puts the text on the clipboard (with a toast
-  before Android 13) and takes that notification away.
-- Crashes of the last run: a crash (Java or native) or ANR record of the killed run posts "Appine
-  crashed" or "Appine stopped responding" (id 3) with "copy report": the bug report's app, device,
-  distro and tier lines and one line with the pid, the kind (with the signal for a native crash),
-  the time in UTC and, for an ANR, Android's description.
-- Too-long holds of the BKL (`kernel/bug`'s watchdog): a new stall of the current kernel posts
-  "Appine's kernel is stuck" (id 4) with the seconds when first seen (not refreshed) and "copy
-  report" (the watchdog's report line); once it has ended, a notification still showing becomes
-  "was stuck" with the total seconds and the kernel log record in its report, without alerting
-  again (a dismissed one stays dismissed); a stall first seen after it ended posts "was stuck"
-  directly.
-- Boot failures: `ERROR: <service> failed to start` lines in `/var/log/boot.log` after boot (id 2,
-  "N services did not start", with the services listed via ICU's `ListFormatter`).
-- Listens: the first `listen()` on a non-loopback address per (guest port, host port) pair and
-  kernel (the kernel queues at most 32; one dropped from a full queue is reported only when the
-  guest listens on that pair again), with remap text when the ports differ; notifications are keyed
-  by `(tag = "listen:<guest>:<host>", id = 1000 + guest port)` (`Notifications.listenKey`) so
-  different host-port remappings of the same guest port do not overwrite each other.
-- Tab notifications (`Notifications.tab`, on the `terminal` channel): one per tab (id
-  `200000 + tab id mod 100000`), replaced by the tab's next one: titled with OSC 777's title or a
-  status record's title, else the program's title (`sh` when none), with the body, "The terminal
-  bell rang", or for a status what it says (`VtSession.describe`: "Waiting for your approval",
-  "Waiting for your answer", "Waiting for credentials", "Waiting for you", "Done", "Failed") and
-  its message after a colon, and "Tab N" as subtext. A finished command's is titled "Command
-  succeeded" (exit code 0), "Command failed" (another code) or "Command finished" (none reported),
-  with "Took <time>." or, after a failure, "Took <time> and exited with code N." (the time in
-  ICU's short units in the app's language: hours and minutes, minutes and seconds, or seconds).
-  Tapping one opens the activity on that tab (`EXTRA_TAB` with the session id); showing the tab or
-  closing it takes it away.
-- Channels: `sessions` (low), `network` (default), `problems` (high), `terminal` (high, named
-  "Bells, notifications from programs and finished commands"). Their names are in the app's
-  language: `onConfigurationChanged` names them anew when the configuration's languages have
-  changed (and `TerminalService` reposts the ongoing notification); other notifications keep the
-  language they were posted in. The bug report is in English whatever the language.
-- Newly created `terminal` and `problems` channels use `IMPORTANCE_HIGH` for heads-up alerts;
-  `terminal` also enables the system's default notification vibration. Existing channels retain
-  their settings: Android does not apply increased importance or new vibration defaults after
-  channel creation, so older installations need heads-up alerts and vibration enabled in system
-  notification settings. Notification permission, channel settings and Do Not Disturb govern
-  background alerts; there is no separate vibrator call. Foreground program notifications use view
-  haptics instead (`android/service`, `android/vtview`).
+- Channels: `sessions` (`IMPORTANCE_LOW`), `network` (`IMPORTANCE_HIGH`), `problems` (`IMPORTANCE_HIGH`), and `terminal` (`IMPORTANCE_HIGH` with `enableVibration(true)`). `createChannels()` checks `service.resources.configuration.locales` against `channelLocales`, updates channel names in the current app locale, and returns whether the locale list changed so `TerminalService` can repost the ongoing notification. Existing channels keep user-adjusted importance/vibration settings on upgrade.
+- Privacy redaction: `builder()` replaces title and body with `settings_privacy` and `privacy_notification` whenever `Settings.privacyMode` is true. Copy actions (`CopyAction.REPORT` and `CopyAction.ADDRESS`) target `NotificationActivity` (`android/privacy`) when privacy mode is active and `Notifications.ReportReceiver` otherwise; `copyNotificationText` (also called by `TerminalService` for legacy `ACTION_COPY_REPORT` intents) rechecks `Privacy.locked(context)` before writing to `ClipboardManager`, shows a confirmation toast below Android 13, and cancels the report notification by `EXTRA_NOTIFICATION` id for `CopyAction.REPORT`.
+- Fixed and problem notifications (`problems` channel):
+  - `bootFailures(services)` (id 2): records failure in `Diagnostics`, formats services with ICU `ListFormatter` in the app's locale.
+  - `crash(exit)` (id 3): reports previous-run `REASON_CRASH`, `REASON_CRASH_NATIVE` (with signal), or `REASON_ANR` (with description), pairing localized notification timestamp with an English UTC report action.
+  - `stall(m, line)` (id 4, `setOnlyAlertOnce(true)`): parses 4 tab-separated fields (`id`, `secs`, `report`, `endLog`), deduplicates via `stallNotified = Triple(m, id, ended)`, records the report in `Diagnostics`, and when updating an already-notified stall checks `activeNotifications` so a dismissed stall notification stays dismissed.
+  - `kill(comm, text, bug)` (ids `100_000 + (killNotifications++ % 100_000)`): `bug` holds 3 strings (kernel report line, `\u001e`-delimited kernel log entries, `\u001e`-delimited top unimplemented paths) and attaches `copyReportAction`. `bugReport` prepends `Diagnostics.environment` and records into `Diagnostics`.
+- Listen notifications (`network` channel): `listen(line)` parses 5 tab-separated fields (`guest`, `host`, `bind`, `interfaceIndex`, `comm`) with ports validated in `1..65535`. `listenEndpoint` resolves `"*"` / `"::"` / `"0.0.0.0"` via `service.lanAddresses(interfaceIndex)` or validates concrete numeric LAN IPs, formatting IPv6 as `[addr]:port`. Keys use `listenKey(port, hostPort)` = `(tag = "listen:$port:$hostPort", id = 1000 + port)` so distinct host-port remappings do not collide. When `endpoint != null`, attaches `copyAddressAction` with `Intent.setIdentifier(tag)`.
+- Tab notifications (`terminal` channel, ids `200_000 + session.id % 100_000`):
+  - `bell(session)`: throttled to once per 1,000 ms (`BELL_NOTIFY_MS`), clears `statusNotified`, posts quietly (`setOnlyAlertOnce(true)`).
+  - `program(session, title, body)`: clears `statusNotified` and alerts.
+  - `status(session, inFront)`: handles `STATUS_BLOCKED`, `STATUS_DONE`, `STATUS_ERROR`; if `status == null` cancels only when `statusNotified` tracked one; if `inFront` marks `statusSeen()` without notifying; deduplicates unchanged `status` records and formats `VtSession.describe`.
+  - `commandFinished(session, exitCode, millis)`: notifies for commands >= 10,000 ms (`COMMAND_NOTIFY_MS`), clears `statusNotified`, and formats duration with ICU `MeasureFormat` (`SHORT`: h+m, m+s, or s, dropping zero secondary units).
+  - `tab(...)` skips sessions absent from `service.sessions`, falls back from title to `session.title` to `"sh"`, sets subtext `Tab N`, and attaches `MainActivity` `PendingIntent` with `EXTRA_TAB = session.id`. `cancelTab(session)` clears `bellNotified`/`statusNotified` and cancels the notification.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `TerminalService` (`android/service`: creates `Notifications`, forwards events, polls and config
-  changes, records startup errors and boot failures).
+- `TerminalService` (`android/service`: creates `Notifications`, forwards events, polls, and config changes, calls `Diagnostics.record`).
 - `MainApplication` (`android/native`: calls `Diagnostics.install`).
-- `SettingsFragment` (`android/settings`: calls `Diagnostics.export` and grants Share URIs via
-  `DiagnosticProvider`).
-- `NotificationActivity` (`android/privacy`: calls `Notifications.copyReport` after unlock).
-- Instrumentation tests (`android/tests`: `DiagnosticsTest`, notification routing and privacy
-  checks).
+- `SettingsFragment` (`android/settings`: calls `Diagnostics.export` and `Diagnostics.shareIntent`).
+- `NotificationActivity` (`android/privacy`: calls `Notifications.copyNotificationText` after unlock).
+- `android/tests` (`DiagnosticsTest`, `PrivacyTest`, `RunPolicyTest`, `GpuTest`, `DisplayTest`).
 
 ### Outbound
 
-- `TerminalService` and `Settings` (`android/service`), `Rootfs.installed` (`android/setup`),
-  `VtSession` (`android/vt`: title and `describe`), `MainActivity` (`android/terminal`: tap
-  `PendingIntent` with `EXTRA_TAB`), `Privacy` and `NotificationActivity` (`android/privacy`).
-- Android: `NotificationManager`, `ActivityManager` (exit records and traces), `ClipboardManager`,
-  `FileProvider`, ICU `ListFormatter` / `MeasureFormat`, `BuildConfig`.
+- `android/service` (`TerminalService`, `Settings`, LAN address helpers `firstUsableLanIp` / `isUsableLanAddress`).
+- `android/setup` (`Rootfs.installed`).
+- `android/vt` (`VtSession`, `VtSession.describe`).
+- `android/terminal` (`MainActivity`, `EXTRA_TAB`, `ic_notification`, localized strings).
+- `android/privacy` (`Privacy.locked`, `NotificationActivity`).
+- Android `NotificationManager`, `ActivityManager`, `ClipboardManager`, `FileProvider`, `ApplicationExitInfo`, ICU `ListFormatter` / `MeasureFormat`, and `BuildConfig`.
 
 ## Invariants and gotchas
 
-- Notification ids are split between `TerminalService` (ongoing id 1) and `Notifications` (fixed
-  ids 2–4, listens `1000+`, kills `100000+`, tabs `200000+`): any new id must be checked against
-  both.
-- Every path that posts a tab's notification (bell, OSC 9/777, finished command) must clear
-  `statusNotified` for that tab so later status withdrawal does not cancel a newer notification.
-- All report-copy entry points (`ReportReceiver`, `NotificationActivity` and legacy service
-  intents) must check `Privacy.locked` at delivery without starting the kernel.
-- `Diagnostics` must never call native kernel APIs or run on `TerminalService`'s worker, so
-  exports succeed even when the kernel is stuck or stopped.
+- Notification IDs are partitioned between `TerminalService` (ongoing id 1) and `Notifications` (fixed 2–4, listens `1000..66535`, kills `100_000..199_999`, tabs `200_000..299_999`); any new notification ID must preserve disjoint ranges.
+- Every path that posts a tab notification (`bell`, `program`, `commandFinished`) must clear `statusNotified` for that session so later status clearance does not cancel the newer notification.
+- All clipboard copy entry points (`ReportReceiver`, `NotificationActivity`, and `TerminalService` legacy intent) must route through `copyNotificationText` and recheck `Privacy.locked(context)` without starting the kernel.
+- `Diagnostics` must never call `Native` kernel APIs or run on `TerminalService`'s worker so exports succeed even when the kernel is stuck or stopped.
+- Bug reports and `Diagnostics` summaries stay in English regardless of app locale; channel names update on `onConfigurationChanged`, whereas already-posted notifications keep the locale they were built with.
 
 ## Open questions
 
-- Should a long stall's notification update its seconds while the stall goes on?
+- Should a long BKL stall notification update its elapsed seconds while the stall remains ongoing?
 
 ## To verify
 
-- Background notification vibration and heads-up alerts for terminal events and problem reports on
-  physical devices (other tabs, backgrounded app, new vs existing channels adjusted in system
-  settings, Do Not Disturb and vendor-specific suppression).
-- Abrupt native-crash capture, real ANR/native trace attachments and vendor logcat availability in
-  `Diagnostics` (API 34 instrumentation passed for retention, capture, archive contents and
-  provider confinement).
-- Channel renaming on language change while the service runs (`onConfigurationChanged`): compiled
-  only, not tried on a device.
-- Report copying after biometric authentication and vendor notification behavior on physical
-  devices (API 34 instrumentation covered routing and stale-report clipboard denial).
-- Finished-command notifications on real devices and with durations in hours (tried only on a
-  Pixel 4a API 34 emulator).
+- Background heads-up alerts and vibration for `network`, `terminal`, and `problems` notifications on physical devices (existing vs fresh channels, Do Not Disturb, and OEM background/notification suppression).
+- Abrupt native-crash capture, real ANR/native tombstone attachments, and vendor logcat retention behavior in `Diagnostics`.
+- Live channel renaming on system/app language changes (`onConfigurationChanged`) on a device.
+- Notification report/address copying after real biometric unlock on physical devices.
+- Hours-scale finished-command duration formatting and display on physical devices.

@@ -1,5 +1,5 @@
 /*
- * soft-MMU page table (the kernel/mmu map): a 4-level radix tree with 512 entries per level,
+ * soft-MMU page table (the engine/mmu map): a 4-level radix tree with 512 entries per level,
  * covering a 48-bit guest address space. Intermediate entries point to the next level's table;
  * leaf entries are a host page address | permission bits. The tree is walked only on a TLB miss.
  *
@@ -59,9 +59,19 @@ static uintptr_t load_entry(const uintptr_t *slot)
     return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 }
 
+static uintptr_t load_entry_relaxed(const uintptr_t *slot)
+{
+    return __atomic_load_n(slot, __ATOMIC_RELAXED);
+}
+
 static void store_entry(uintptr_t *slot, uintptr_t v)
 {
     __atomic_store_n(slot, v, __ATOMIC_RELEASE);
+}
+
+static void store_entry_relaxed(uintptr_t *slot, uintptr_t v)
+{
+    __atomic_store_n(slot, v, __ATOMIC_RELAXED);
 }
 
 static void free_table(uintptr_t *table, int level)
@@ -103,7 +113,7 @@ static uintptr_t *l2_slot_alloc(struct appine_mmu *mmu, uint64_t gva)
     uintptr_t *table = mmu->root;
     for (int level = 0; level < LEVELS - 2; level++) {
         uintptr_t *slot = &table[level_index(gva, level)];
-        uintptr_t next = load_entry(slot);
+        uintptr_t next = load_entry_relaxed(slot);
         if (!next) {
             uintptr_t *fresh = alloc_table(mmu);
             if (!fresh)
@@ -137,7 +147,7 @@ static uintptr_t *demote_l2(struct appine_mmu *mmu, uintptr_t *l2_slot, uintptr_
 /* Return an L3 table for l2_slot, allocating one if empty or demoting if it is a superpage. */
 static uintptr_t *ensure_l3(struct appine_mmu *mmu, uintptr_t *l2_slot)
 {
-    uintptr_t cur = load_entry(l2_slot);
+    uintptr_t cur = load_entry_relaxed(l2_slot);
     if (!cur) {
         uintptr_t *fresh = alloc_table(mmu);
         if (!fresh)
@@ -191,7 +201,7 @@ uint64_t appine_mmu_table_bytes(const struct appine_mmu *mmu)
 static bool l3_is_empty(const uintptr_t *l3)
 {
     for (unsigned i = 0; i < LEVEL_ENTRIES; i++) {
-        if (load_entry(&l3[i]))
+        if (load_entry_relaxed(&l3[i]))
             return false;
     }
     return true;
@@ -241,7 +251,7 @@ static int store_range(struct appine_mmu *mmu, uint64_t gva, void *host, uint64_
         if (!l2_slot)
             return APPINE_ENOMEM;
         uint64_t stop = leaf_end(va, end);
-        uintptr_t cur = load_entry(l2_slot);
+        uintptr_t cur = load_entry_relaxed(l2_slot);
         bool full_leaf = (va & MMU_SUPER_MASK) == 0 && (stop - va) == LEAF_SPAN;
         if (full_leaf && (!cur || (cur & PTE_SUPER))) {
             if (!only_empty || !cur)
@@ -261,10 +271,12 @@ static int store_range(struct appine_mmu *mmu, uint64_t gva, void *host, uint64_
         uintptr_t *table = ensure_l3(mmu, l2_slot);
         if (!table)
             return APPINE_ENOMEM;
+        /* One release fence orders prior host-page writes before all relaxed L3 leaf stores. */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         for (; va < stop; va += APPINE_PAGE_SIZE) {
             uintptr_t *slot = &table[level_index(va, LEVELS - 1)];
-            if (!only_empty || !load_entry(slot))
-                store_entry(slot, (h + (va - gva)) | prot);
+            if (!only_empty || !load_entry_relaxed(slot))
+                store_entry_relaxed(slot, (h + (va - gva)) | prot);
         }
     }
     return APPINE_OK;
@@ -280,37 +292,79 @@ int appine_mmu_fill(struct appine_mmu *mmu, uint64_t gva, void *host, uint64_t l
     return store_range(mmu, gva, host, len, prot, true);
 }
 
+static int prepare_unmap_boundary(struct appine_mmu *mmu, uint64_t va)
+{
+    uintptr_t *slot = l2_slot_find(mmu, va, &va);
+    uintptr_t cur = slot ? load_entry_relaxed(slot) : 0;
+    if ((cur & PTE_SUPER) && !demote_l2(mmu, slot, cur))
+        return APPINE_ENOMEM;
+    return APPINE_OK;
+}
+
+int appine_mmu_prepare_unmap(struct appine_mmu *mmu, uint64_t gva, uint64_t len)
+{
+    if (!range_ok(gva, len))
+        return APPINE_EINVAL;
+    if (len == 0)
+        return APPINE_OK;
+    uint64_t end = gva + len;
+    if ((gva & MMU_SUPER_MASK) || len < LEAF_SPAN) {
+        int rc = prepare_unmap_boundary(mmu, gva);
+        if (rc != APPINE_OK)
+            return rc;
+    }
+    uint64_t last_leaf = (end - 1) & ~(uint64_t)MMU_SUPER_MASK;
+    if (last_leaf > gva && (end & MMU_SUPER_MASK))
+        return prepare_unmap_boundary(mmu, last_leaf);
+    return APPINE_OK;
+}
+
 int appine_mmu_unmap(struct appine_mmu *mmu, uint64_t gva, uint64_t len)
+{
+    int rc = appine_mmu_prepare_unmap(mmu, gva, len);
+    if (rc != APPINE_OK)
+        return rc;
+    /* Partial boundary superpages are already demoted, so every remaining PTE_SUPER is full. */
+    return appine_mmu_unmap_noalloc(mmu, gva, len, NULL, NULL);
+}
+
+int appine_mmu_unmap_noalloc(struct appine_mmu *mmu, uint64_t gva, uint64_t len,
+                             uint64_t *out_start, uint64_t *out_end)
 {
     if (!range_ok(gva, len))
         return APPINE_EINVAL;
     uint64_t end = gva + len;
+    uint64_t unmapped_start = gva;
+    uint64_t unmapped_end = end;
     for (uint64_t va = gva; va < end;) {
         uintptr_t *l2_slot = l2_slot_find(mmu, va, &va);
         if (!l2_slot)
             continue;
         uint64_t stop = leaf_end(va, end);
-        uintptr_t cur = load_entry(l2_slot);
+        uintptr_t cur = load_entry_relaxed(l2_slot);
         if (!cur) {
             va = stop;
             continue;
         }
-        uintptr_t *table;
         if (cur & PTE_SUPER) {
-            if ((va & MMU_SUPER_MASK) == 0 && (stop - va) == LEAF_SPAN) {
-                store_entry(l2_slot, 0);
-                va = stop;
-                continue;
-            }
-            table = demote_l2(mmu, l2_slot, cur);
-            if (!table)
-                return APPINE_ENOMEM;
-        } else {
-            table = (uintptr_t *)cur;
+            store_entry_relaxed(l2_slot, 0);
+            uint64_t leaf_start = va & ~(uint64_t)MMU_SUPER_MASK;
+            uint64_t leaf_stop = leaf_start + LEAF_SPAN;
+            if (leaf_start < unmapped_start)
+                unmapped_start = leaf_start;
+            if (leaf_stop > unmapped_end)
+                unmapped_end = leaf_stop;
+            va = stop;
+            continue;
         }
+        uintptr_t *table = (uintptr_t *)cur;
         for (; va < stop; va += APPINE_PAGE_SIZE)
-            store_entry(&table[level_index(va, LEVELS - 1)], 0);
+            store_entry_relaxed(&table[level_index(va, LEVELS - 1)], 0);
     }
+    if (out_start)
+        *out_start = unmapped_start;
+    if (out_end)
+        *out_end = unmapped_end;
     return APPINE_OK;
 }
 
@@ -324,7 +378,7 @@ int appine_mmu_protect(struct appine_mmu *mmu, uint64_t gva, uint64_t len, uint3
         if (!l2_slot)
             continue;
         uint64_t stop = leaf_end(va, end);
-        uintptr_t cur = load_entry(l2_slot);
+        uintptr_t cur = load_entry_relaxed(l2_slot);
         if (!cur) {
             va = stop;
             continue;
@@ -342,11 +396,12 @@ int appine_mmu_protect(struct appine_mmu *mmu, uint64_t gva, uint64_t len, uint3
         } else {
             table = (uintptr_t *)cur;
         }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         for (; va < stop; va += APPINE_PAGE_SIZE) {
             uintptr_t *slot = &table[level_index(va, LEVELS - 1)];
-            uintptr_t old = load_entry(slot);
+            uintptr_t old = load_entry_relaxed(slot);
             if (old)
-                store_entry(slot, (old & ~(uintptr_t)PTE_PROT_MASK) | prot);
+                store_entry_relaxed(slot, (old & ~(uintptr_t)PTE_PROT_MASK) | prot);
         }
     }
     return APPINE_OK;
@@ -357,12 +412,14 @@ int appine_mmu_move(struct appine_mmu *mmu, uint64_t from, uint64_t to, uint64_t
     if (!range_ok(from, len) || !range_ok(to, len) || (from < to + len && to < from + len))
         return APPINE_EINVAL;
     uint64_t end = from + len;
+    uint64_t dst_leaf_base = UINT64_MAX;
+    uintptr_t *target = NULL;
     for (uint64_t va = from; va < end;) {
         uintptr_t *l2_slot = l2_slot_find(mmu, va, &va);
         if (!l2_slot)
             continue;
         uint64_t stop = leaf_end(va, end);
-        uintptr_t cur = load_entry(l2_slot);
+        uintptr_t cur = load_entry_relaxed(l2_slot);
         if (!cur) {
             va = stop;
             continue;
@@ -373,10 +430,12 @@ int appine_mmu_move(struct appine_mmu *mmu, uint64_t from, uint64_t to, uint64_t
                 uintptr_t *dst_l2 = l2_slot_alloc(mmu, dst);
                 if (!dst_l2)
                     return APPINE_ENOMEM;
-                uintptr_t dcur = load_entry(dst_l2);
+                uintptr_t dcur = load_entry_relaxed(dst_l2);
                 if (!dcur || (dcur & PTE_SUPER)) {
                     store_entry(dst_l2, cur);
-                    store_entry(l2_slot, 0);
+                    store_entry_relaxed(l2_slot, 0);
+                    dst_leaf_base = UINT64_MAX;
+                    target = NULL;
                     va = stop;
                     continue;
                 }
@@ -385,20 +444,25 @@ int appine_mmu_move(struct appine_mmu *mmu, uint64_t from, uint64_t to, uint64_t
         uintptr_t *table = (cur & PTE_SUPER) ? demote_l2(mmu, l2_slot, cur) : (uintptr_t *)cur;
         if (!table)
             return APPINE_ENOMEM;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         for (; va < stop; va += APPINE_PAGE_SIZE) {
             uintptr_t *slot = &table[level_index(va, LEVELS - 1)];
-            uintptr_t v = load_entry(slot);
+            uintptr_t v = load_entry_relaxed(slot);
             if (!v)
                 continue;
             uint64_t dst = to + (va - from);
-            uintptr_t *dst_l2 = l2_slot_alloc(mmu, dst);
-            if (!dst_l2)
-                return APPINE_ENOMEM;
-            uintptr_t *target = ensure_l3(mmu, dst_l2);
-            if (!target)
-                return APPINE_ENOMEM;
-            store_entry(&target[level_index(dst, LEVELS - 1)], v);
-            store_entry(slot, 0);
+            uint64_t dst_base = dst & ~(uint64_t)MMU_SUPER_MASK;
+            if (dst_base != dst_leaf_base) {
+                uintptr_t *dst_l2 = l2_slot_alloc(mmu, dst);
+                if (!dst_l2)
+                    return APPINE_ENOMEM;
+                target = ensure_l3(mmu, dst_l2);
+                if (!target)
+                    return APPINE_ENOMEM;
+                dst_leaf_base = dst_base;
+            }
+            store_entry_relaxed(&target[level_index(dst, LEVELS - 1)], v);
+            store_entry_relaxed(slot, 0);
         }
     }
     return APPINE_OK;

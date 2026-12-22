@@ -1,0 +1,61 @@
+#!/bin/sh
+# Route A comparison harness: Native (chroot) vs Appine (Tier 1) vs PRoot 5.4.0.
+# Exports appine-difftest:latest onto a VM-local Docker volume (`appine-proot-bench`),
+# prepares identical rootfs/store copies, and runs tests/bench/proot/run.py.
+#
+# Usage: scripts/bench-proot [--rebuild] [--quick] [--setup-only] [--only GROUP]
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+image=appine-proot-bench
+volume=appine-proot-bench
+base_image=${PROOT_BENCH_BASE:-appine-difftest:latest}
+stamp=/bench/.ready-v2
+
+# Forward Docker daemon proxy settings into the image build, matching scripts/dev.
+proxy_build=""
+IFS='|' read -r http https no <<EOF
+$(docker info --format '{{.HTTPProxy}}|{{.HTTPSProxy}}|{{.NoProxy}}' 2>/dev/null || true)
+EOF
+for kv in "http_proxy=$http" "https_proxy=$https" "no_proxy=$no"; do
+    if [ -n "${kv#*=}" ]; then
+        proxy_build="$proxy_build --build-arg $kv"
+    fi
+done
+
+# shellcheck disable=SC2086 # empty proxy flags must vanish rather than become empty arguments
+docker build --quiet --platform linux/arm64 -t "$image" $proxy_build \
+    -f "$root/tests/bench/proot/Dockerfile" "$root/tests/bench/proot" >/dev/null
+
+docker volume create "$volume" >/dev/null
+
+# Export the base rootfs tar onto host target dir (saves VM volume space) once or on --rebuild.
+need_export=0
+for arg in "$@"; do
+    [ "$arg" != "--rebuild" ] || need_export=1
+done
+if [ "$need_export" -eq 0 ]; then
+    if ! docker run --rm --platform linux/arm64 -v "$volume:/bench" "$image" test -f "$stamp"; then
+        need_export=1
+    fi
+fi
+
+mkdir -p "$root/target/proot-bench"
+base_tar=$root/target/proot-bench/rootfs-base.tar
+if [ "$need_export" -eq 1 ]; then
+    echo "[bench-proot] Exporting $base_image to target/proot-bench/rootfs-base.tar..."
+    cid=$(docker create --platform linux/arm64 "$base_image" /bin/true)
+    trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -f "$base_tar"' EXIT
+    docker export "$cid" > "$base_tar"
+    docker rm -f "$cid" >/dev/null
+    trap - EXIT
+fi
+
+exec docker run --rm --platform linux/arm64 \
+    --privileged \
+    --ulimit nice=40:40 \
+    -v "$root:/work" -w /work \
+    -v "$volume:/bench" \
+    -e "BENCH_STAMP=$stamp" \
+    "$image" \
+    python3 -u /work/tests/bench/proot/run.py "$@"

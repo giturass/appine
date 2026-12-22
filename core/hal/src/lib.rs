@@ -14,6 +14,7 @@ pub mod net;
 
 use std::io;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 // ---- Memory ----
@@ -279,22 +280,35 @@ fn resident_in_file(fd: i32, first: u64, pages: u64) -> u64 {
     total
 }
 
-/// The number of 4K pages of `[ptr, ptr + len)` resident in memory (mincore). Measured in chunks
-/// so the result array never exceeds 64 KB; chunks that cannot be measured count as 0.
+/// The number of 4K pages of `[ptr, ptr + len)` resident in memory (mincore). Uses a 4 KiB stack
+/// buffer for spans up to 4096 host pages (16 MiB at 4 KiB pages) and bounded 64 KiB heap chunks
+/// above that; chunks that cannot be measured count as 0.
 pub fn resident_pages(ptr: *const u8, len: usize) -> usize {
+    const STACK_PAGES: usize = 4096;
     const WINDOW_PAGES: usize = 1 << 16;
+    if len == 0 {
+        return 0;
+    }
     let page = page_size();
     let start = ptr as usize & !(page - 1);
     let span = (ptr as usize + len).next_multiple_of(page) - start;
-    let mut vec = vec![0u8; (span / page).min(WINDOW_PAGES)];
+    let total_pages = span / page;
+    let mut stack = [0u8; STACK_PAGES];
+    let mut heap = Vec::new();
+    let buf: &mut [u8] = if total_pages <= STACK_PAGES {
+        &mut stack[..total_pages]
+    } else {
+        heap.resize(total_pages.min(WINDOW_PAGES), 0);
+        &mut heap
+    };
     let mut host_pages = 0;
     let mut at = start;
     while at < start + span {
-        let n = ((start + span - at) / page).min(WINDOW_PAGES);
+        let n = ((start + span - at) / page).min(buf.len());
         let rc =
-            unsafe { libc::mincore(at as *mut libc::c_void, n * page, vec.as_mut_ptr().cast()) };
+            unsafe { libc::mincore(at as *mut libc::c_void, n * page, buf.as_mut_ptr().cast()) };
         if rc == 0 {
-            host_pages += vec[..n].iter().filter(|&&b| b & 1 != 0).count();
+            host_pages += buf[..n].iter().filter(|&&b| b & 1 != 0).count();
         }
         at += n * page;
     }
@@ -327,6 +341,7 @@ pub fn touched_pages(ptr: *const u8, len: usize) -> Option<Vec<bool>> {
 /// pagemap cannot be read (e.g. SELinux-enforced Android hosts).
 pub fn swapped_pages(ptr: *const u8, len: usize) -> Option<usize> {
     use std::os::unix::fs::FileExt;
+    const STACK_PAGES: usize = 512;
     const WINDOW_PAGES: usize = 1 << 16;
     const SWAPPED: u64 = 1 << 62;
     if len == 0 {
@@ -337,11 +352,19 @@ pub fn swapped_pages(ptr: *const u8, len: usize) -> Option<usize> {
     let start = ptr as usize & !(page - 1);
     let span = (ptr as usize + len).next_multiple_of(page) - start;
     let total_host_pages = span / page;
-    let mut raw = vec![0u8; total_host_pages.min(WINDOW_PAGES) * 8];
+    let mut stack = [0u8; STACK_PAGES * 8];
+    let mut heap = Vec::new();
+    let raw: &mut [u8] = if total_host_pages <= STACK_PAGES {
+        &mut stack[..total_host_pages * 8]
+    } else {
+        heap.resize(total_host_pages.min(WINDOW_PAGES) * 8, 0);
+        &mut heap
+    };
+    let chunk_pages = raw.len() / 8;
     let mut swapped_host_pages = 0usize;
     let mut at = start;
     while at < start + span {
-        let n = ((start + span - at) / page).min(WINDOW_PAGES);
+        let n = ((start + span - at) / page).min(chunk_pages);
         let buf = &mut raw[..n * 8];
         pm.read_exact_at(buf, (at / page) as u64 * 8).ok()?;
         swapped_host_pages += buf
@@ -619,6 +642,14 @@ pub fn syncfs(fd: i32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Advises the host kernel on an access pattern for an open regular file (`posix_fadvise`).
+/// Unlike most syscalls, `posix_fadvise` returns a positive errno directly instead of setting
+/// `errno`.
+pub fn fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> Result<(), i32> {
+    let rc = unsafe { libc::posix_fadvise(fd, offset as libc::off_t, len as libc::off_t, advice) };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
 /// msync(2) with `MS_SYNC`: writes the modified pages of the shared file mappings in
 /// `[addr, addr + len)` on the host back to their files and waits for completion. `addr` must be
 /// aligned to the host page.
@@ -749,13 +780,66 @@ pub fn dup(fd: i32) -> Result<i32, i32> {
     if new < 0 { Err(last_errno()) } else { Ok(new) }
 }
 
-/// A new empty host file in memory (memfd_create, close-on-exec) named `name`.
-pub fn memfd(name: &std::ffi::CStr) -> Result<std::fs::File, i32> {
+/// Duplicates a host fd (close-on-exec) and returns an owned descriptor.
+pub fn dup_owned(fd: i32) -> Result<std::os::fd::OwnedFd, i32> {
     use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    let new = dup(fd)?;
+    // SAFETY: `new` was just created by `F_DUPFD_CLOEXEC` and has no other owner.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(new) })
+}
+
+/// Creates a host pipe with both ends `O_NONBLOCK | O_CLOEXEC`.
+pub fn pipe_nonblock() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), i32> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+        return Err(last_errno());
+    }
+    // SAFETY: both descriptors were just created by `pipe2` and have no other owner.
+    Ok(unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    })
+}
+
+/// Creates a non-blocking, close-on-exec host `eventfd` initialized to 0.
+pub fn eventfd_nonblock() -> Result<std::os::fd::OwnedFd, i32> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
     if fd < 0 {
         return Err(last_errno());
     }
+    // SAFETY: `fd` was just created by `eventfd` and has no other owner.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// Linux 6.3 `MFD_NOEXEC_SEAL` (`include/uapi/linux/memfd.h`); kept local so bionic API 30 builds
+/// without depending on libc header versions.
+const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
+
+fn memfd_with_fallback(
+    mut create: impl FnMut(libc::c_uint) -> Result<i32, i32>,
+) -> Result<i32, i32> {
+    match create(libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL) {
+        Ok(fd) => Ok(fd),
+        Err(libc::EINVAL) => create(libc::MFD_CLOEXEC),
+        Err(err) => Err(err),
+    }
+}
+
+/// A new empty host file in memory (`memfd_create`, close-on-exec, non-executable) named `name`.
+///
+/// Requests `MFD_NOEXEC_SEAL` so Linux 6.3+ / Android hosts with `vm.memfd_noexec = 2` allow the
+/// call (Appine never `PROT_EXEC`-maps or `fexecve`s host memfds), falling back to `MFD_CLOEXEC`
+/// only on `EINVAL` for pre-6.3 host kernels.
+pub fn memfd(name: &std::ffi::CStr) -> Result<std::fs::File, i32> {
+    use std::os::fd::FromRawFd;
+    let fd = memfd_with_fallback(|flags| {
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+        if fd < 0 { Err(last_errno()) } else { Ok(fd) }
+    })?;
     // SAFETY: fd was just created and is owned by nobody else
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
@@ -871,32 +955,48 @@ pub struct MemoryUsage {
     pub swap: u64,
 }
 
+/// `/proc/self/status`, opened once.
+fn status_file() -> Option<&'static std::fs::File> {
+    static STATUS: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    STATUS
+        .get_or_init(|| std::fs::File::open("/proc/self/status").ok())
+        .as_ref()
+}
+
+/// Reads `/proc/self/status` from offset 0 (causing the kernel to regenerate the whole file).
+fn read_status(buf: &mut [u8; 4096]) -> Option<&[u8]> {
+    use std::os::unix::fs::FileExt;
+    let n = status_file()?.read_at(buf, 0).ok()?;
+    Some(&buf[..n])
+}
+
+fn status_kb_field(buf: &[u8], name: &[u8]) -> Option<u64> {
+    let line = buf.split(|&b| b == b'\n').find(|l| l.starts_with(name))?;
+    let digits = line[name.len()..].trim_ascii().strip_suffix(b"kB")?;
+    std::str::from_utf8(digits).ok()?.trim().parse().ok()
+}
+
 /// The host process's anonymous memory ([`MemoryUsage`]). Returns None when it cannot be read.
 pub fn memory_usage() -> Option<MemoryUsage> {
-    use std::os::unix::fs::FileExt;
-    static STATUS: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    let status = STATUS
-        .get_or_init(|| std::fs::File::open("/proc/self/status").ok())
-        .as_ref()?;
-    // Reading from the start makes the kernel regenerate the whole file
     let mut buf = [0u8; 4096];
-    let n = status.read_at(&mut buf, 0).ok()?;
-    let field = |name: &[u8]| -> Option<u64> {
-        let line = buf[..n]
-            .split(|&b| b == b'\n')
-            .find(|l| l.starts_with(name))?;
-        let digits = line[name.len()..].trim_ascii().strip_suffix(b"kB")?;
-        std::str::from_utf8(digits).ok()?.trim().parse().ok()
-    };
-    let (anon, shmem) = match field(b"RssAnon:") {
-        Some(anon) => (anon, field(b"RssShmem:").unwrap_or(0)),
-        None => (field(b"VmRSS:")?, 0),
+    let slice = read_status(&mut buf)?;
+    let (anon, shmem) = match status_kb_field(slice, b"RssAnon:") {
+        Some(anon) => (anon, status_kb_field(slice, b"RssShmem:").unwrap_or(0)),
+        None => (status_kb_field(slice, b"VmRSS:")?, 0),
     };
     Some(MemoryUsage {
         anon: anon * 1024,
         shmem: shmem * 1024,
-        swap: field(b"VmSwap:").unwrap_or(0) * 1024,
+        swap: status_kb_field(slice, b"VmSwap:").unwrap_or(0) * 1024,
     })
+}
+
+/// The host process's exact `VmSwap` in bytes from `/proc/self/status`. Returns `None` when
+/// `/proc/self/status` cannot be read or does not report a `VmSwap:` line (so callers never
+/// mistake a truncated read for zero swap).
+pub fn host_swap_bytes() -> Option<u64> {
+    let mut buf = [0u8; 4096];
+    status_kb_field(read_status(&mut buf)?, b"VmSwap:").map(|kb| kb * 1024)
 }
 
 /// The host's total and free physical memory (bytes).
@@ -1014,10 +1114,29 @@ pub fn host_meminfo() -> MemInfo {
 
 // ---- Waiting ----
 
-/// An event for waking across threads: an eventfd.
+/// Linux UAPI constants for process-private host futex operations (`<linux/futex.h>`).
+const FUTEX_WAIT_PRIVATE: libc::c_int = 128;
+const FUTEX_WAKE_PRIVATE: libc::c_int = 129;
+
+/// Event state bits in [`Event::state`].
+const EVENT_SIGNALED: u32 = 1 << 0;
+const EVENT_FUTEX_WAIT: u32 = 1 << 1;
+const EVENT_FD_WAIT: u32 = 1 << 2;
+const EVENT_FD_PINNED: u32 = 1 << 3;
+const EVENT_FD_DIRTY: u32 = 1 << 4;
+
+/// An event for waking across threads: a hybrid atomic-word + eventfd primitive.
 ///
-/// After [`Event::signal`], its fd is readable until [`Event::clear`].
+/// Pure waits ([`Event::wait`]) park directly on `state` via host `SYS_futex(FUTEX_WAIT_PRIVATE)`
+/// and never write or read the eventfd. Multi-fd waits ([`Event::poll_with`]) arm `EVENT_FD_WAIT`
+/// around `ppoll`, and external callers polling [`Event::fd`] directly pin `EVENT_FD_PINNED`.
+/// Waiters publish their wait bit with `SeqCst` before checking `EVENT_SIGNALED`, while
+/// [`Event::signal`] publishes `EVENT_SIGNALED` with `SeqCst` before checking the wait bits, so a
+/// concurrent signal and wait cannot miss each other.
+/// After [`Event::signal`], [`Event::is_signaled`] is true (and its fd readable when polled) until
+/// [`Event::clear`].
 pub struct Event {
+    state: AtomicU32,
     fd: i32,
 }
 
@@ -1028,32 +1147,194 @@ impl Event {
         if fd < 0 {
             return Err(last_errno());
         }
-        Ok(Event { fd })
+        Ok(Event {
+            state: AtomicU32::new(0),
+            fd,
+        })
     }
 
     /// Signals the event; can be called from any thread.
     pub fn signal(&self) {
+        let prev = self.state.fetch_or(EVENT_SIGNALED, Ordering::SeqCst);
+        if prev & EVENT_SIGNALED != 0 {
+            return;
+        }
+        if prev & EVENT_FUTEX_WAIT != 0 {
+            self.futex_wake();
+        }
+        if prev & (EVENT_FD_WAIT | EVENT_FD_PINNED) != 0 {
+            self.write_fd();
+        }
+    }
+
+    /// Whether the event is signalled (without clearing it).
+    pub fn is_signaled(&self) -> bool {
+        self.state.load(Ordering::Acquire) & EVENT_SIGNALED != 0
+    }
+
+    /// Clears the signalled state.
+    pub fn clear(&self) {
+        if self.state.load(Ordering::Acquire) & (EVENT_FD_DIRTY | EVENT_FD_PINNED) != 0 {
+            self.drain_fd();
+        }
+        self.state.fetch_and(!EVENT_SIGNALED, Ordering::SeqCst);
+    }
+
+    /// Parks the calling thread directly on `self.state` via host `SYS_futex(FUTEX_WAIT_PRIVATE)`
+    /// until the event is signalled (`Ok(true)`), `timeout` expires (`Ok(false)`), or a host
+    /// signal interrupts the wait (`Err(EINTR)`). Does not clear the signalled state.
+    pub fn wait(&self, timeout: Option<Duration>) -> Result<bool, i32> {
+        // Lazily computed on the first blocking iteration so pre-signaled or zero-timeout calls
+        // avoid `Instant::now()`. The inner `Option` is `None` only on overflow (treat as huge).
+        let mut deadline: Option<Option<std::time::Instant>> = None;
+        loop {
+            let s = self.state.load(Ordering::Acquire);
+            if s & EVENT_SIGNALED != 0 {
+                return Ok(true);
+            }
+            let rem = match timeout {
+                None => None,
+                Some(t) if t.is_zero() => return Ok(false),
+                Some(t) => match deadline {
+                    None => {
+                        deadline = Some(std::time::Instant::now().checked_add(t));
+                        Some(t)
+                    }
+                    Some(Some(d)) => {
+                        let r = d.saturating_duration_since(std::time::Instant::now());
+                        if r.is_zero() {
+                            return Ok(false);
+                        }
+                        Some(r)
+                    }
+                    Some(None) => Some(t),
+                },
+            };
+            let waiting = s | EVENT_FUTEX_WAIT;
+            if self
+                .state
+                .compare_exchange(s, waiting, Ordering::SeqCst, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let ts = rem.map(duration_to_timespec);
+            let ts_ptr = ts
+                .as_ref()
+                .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+            // SAFETY: `self.state` is a valid aligned `u32` and `ts_ptr` is null or a valid
+            // `timespec` for the duration of the syscall.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    &self.state as *const AtomicU32,
+                    FUTEX_WAIT_PRIVATE,
+                    waiting,
+                    ts_ptr,
+                    std::ptr::null::<u32>(),
+                    0u32,
+                )
+            };
+            let err = if rc < 0 { last_errno() } else { 0 };
+            self.state.fetch_and(!EVENT_FUTEX_WAIT, Ordering::AcqRel);
+            if self.state.load(Ordering::Acquire) & EVENT_SIGNALED != 0 {
+                return Ok(true);
+            }
+            if rc == 0 || err == libc::EAGAIN {
+                continue;
+            }
+            if err == libc::ETIMEDOUT {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+    }
+
+    /// Waits on `fds` (each `(fd, events, revents)`) together with this event until a host fd is
+    /// ready, the event is signalled, `timeout` expires, or a host signal interrupts `ppoll`.
+    /// Returns `(ready_host_fds, event_signaled)`. Does not clear [`Event::is_signaled`].
+    pub fn poll_with(
+        &self,
+        fds: &mut [(i32, i16, i16)],
+        timeout: Option<Duration>,
+    ) -> Result<(usize, bool), i32> {
+        const POLLIN: i16 = 1;
+        let prev = self.state.fetch_or(EVENT_FD_WAIT, Ordering::SeqCst);
+        if prev & EVENT_SIGNALED != 0 {
+            self.state.fetch_and(!EVENT_FD_WAIT, Ordering::SeqCst);
+            let n = if fds.is_empty() {
+                0
+            } else {
+                poll(fds, Some(Duration::ZERO))?
+            };
+            return Ok((n, true));
+        }
+
+        let n = fds.len();
+        with_pollfds::<9, _>(n + 1, |raw| {
+            fill_pollfds(&mut raw[..n], fds);
+            raw[n] = libc::pollfd {
+                fd: self.fd,
+                events: POLLIN,
+                revents: 0,
+            };
+
+            let rc = poll_raw(raw, timeout);
+            let err = if rc < 0 { Some(last_errno()) } else { None };
+            self.state.fetch_and(!EVENT_FD_WAIT, Ordering::SeqCst);
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let mut ready = 0;
+            for (slot, r) in fds.iter_mut().zip(&raw[..n]) {
+                slot.2 = r.revents;
+                if r.revents != 0 {
+                    ready += 1;
+                }
+            }
+            let fd_signaled = raw[n].revents & POLLIN != 0;
+            if fd_signaled {
+                self.drain_fd();
+            }
+            Ok((ready, fd_signaled || self.is_signaled()))
+        })
+    }
+
+    /// The fd to poll directly (waiting for `POLLIN`). Pins eventfd mirroring for this `Event`.
+    pub fn fd(&self) -> i32 {
+        let prev = self.state.fetch_or(EVENT_FD_PINNED, Ordering::SeqCst);
+        if prev & EVENT_FD_PINNED == 0 && prev & EVENT_SIGNALED != 0 {
+            self.write_fd();
+        }
+        self.fd
+    }
+
+    fn futex_wake(&self) {
+        // SAFETY: `self.state` is a valid aligned `u32` owned for the duration of this call.
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                &self.state as *const AtomicU32,
+                FUTEX_WAKE_PRIVATE,
+                1i32,
+            );
+        }
+    }
+
+    fn write_fd(&self) {
+        self.state.fetch_or(EVENT_FD_DIRTY, Ordering::SeqCst);
         let one = 1u64.to_ne_bytes();
         // The write fails when the counter is full, but then the event is already signalled
         unsafe { libc::write(self.fd, one.as_ptr().cast(), one.len()) };
     }
 
-    /// Whether the event is signalled (without clearing it).
-    pub fn is_signaled(&self) -> bool {
-        const POLLIN: i16 = 1;
-        let mut fds = [(self.fd, POLLIN, 0)];
-        matches!(poll(&mut fds, Some(Duration::ZERO)), Ok(n) if n > 0)
-    }
-
-    /// Clears the signalled state.
-    pub fn clear(&self) {
-        let mut buf = [0u8; 64];
-        while unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
-    }
-
-    /// The fd to poll (waiting for `POLLIN`).
-    pub fn fd(&self) -> i32 {
-        self.fd
+    /// Clears `EVENT_FD_DIRTY` and drains the eventfd counter with a single 8-byte read
+    /// (sufficient for a non-semaphore eventfd). Clearing the dirty bit before reading ensures a
+    /// concurrent [`Event::write_fd`] re-marks it if it races with the drain.
+    fn drain_fd(&self) {
+        self.state.fetch_and(!EVENT_FD_DIRTY, Ordering::AcqRel);
+        let mut buf = [0u8; 8];
+        unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
     }
 }
 
@@ -1229,33 +1510,62 @@ impl HostEpoll {
     }
 }
 
+const ZERO_POLLFD: libc::pollfd = libc::pollfd {
+    fd: 0,
+    events: 0,
+    revents: 0,
+};
+
+#[inline]
+fn with_pollfds<const N: usize, R>(total: usize, f: impl FnOnce(&mut [libc::pollfd]) -> R) -> R {
+    let mut stack = [ZERO_POLLFD; N];
+    let mut heap;
+    let raw = if total <= N {
+        &mut stack[..total]
+    } else {
+        heap = vec![ZERO_POLLFD; total];
+        &mut heap[..]
+    };
+    f(raw)
+}
+
+#[inline]
+fn fill_pollfds(dst: &mut [libc::pollfd], fds: &mut [(i32, i16, i16)]) {
+    for (raw, slot) in dst.iter_mut().zip(fds.iter_mut()) {
+        raw.fd = slot.0;
+        raw.events = slot.1;
+        raw.revents = 0;
+        slot.2 = 0;
+    }
+}
+
+#[inline]
+fn duration_to_timespec(t: Duration) -> libc::timespec {
+    libc::timespec {
+        tv_sec: t.as_secs().min(i32::MAX as u64) as libc::time_t,
+        tv_nsec: t.subsec_nanos() as _,
+    }
+}
+
 /// Waits for events on host fds: each item of `fds` is (fd, events, revents), and a `timeout` of
 /// None waits forever. Returns the number of ready fds; returns `EINTR` when interrupted by a host
 /// signal.
 pub fn poll(fds: &mut [(i32, i16, i16)], timeout: Option<Duration>) -> Result<usize, i32> {
-    let mut raw: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|&(fd, events, _)| libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        })
-        .collect();
-    let rc = poll_raw(&mut raw, timeout);
-    if rc < 0 {
-        return Err(last_errno());
-    }
-    for (slot, r) in fds.iter_mut().zip(&raw) {
-        slot.2 = r.revents;
-    }
-    Ok(rc as usize)
+    with_pollfds::<16, _>(fds.len(), |raw| {
+        fill_pollfds(raw, fds);
+        let rc = poll_raw(raw, timeout);
+        if rc < 0 {
+            return Err(last_errno());
+        }
+        for (slot, r) in fds.iter_mut().zip(raw.iter()) {
+            slot.2 = r.revents;
+        }
+        Ok(rc as usize)
+    })
 }
 
 fn poll_raw(raw: &mut [libc::pollfd], timeout: Option<Duration>) -> i32 {
-    let ts = timeout.map(|t| libc::timespec {
-        tv_sec: t.as_secs().min(i32::MAX as u64) as libc::time_t,
-        tv_nsec: t.subsec_nanos() as _,
-    });
+    let ts = timeout.map(duration_to_timespec);
     let ts_ptr = ts
         .as_ref()
         .map_or(std::ptr::null(), |t| t as *const libc::timespec);
@@ -1309,6 +1619,23 @@ pub fn cpu_sysfs(cpu: usize, path: &str) -> Option<Vec<u8>> {
         return Some(Vec::new());
     }
     std::fs::read(&full).ok()
+}
+
+/// Whether `path` under host CPU `cpu`'s sysfs directory exists and can be read by this process,
+/// without allocating a buffer for the file's full contents.
+pub fn cpu_sysfs_readable(cpu: usize, path: &str) -> bool {
+    let full = format!("/sys/devices/system/cpu/cpu{cpu}/{path}");
+    let Ok(meta) = std::fs::metadata(&full) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(&full) else {
+        return false;
+    };
+    let mut buf = [0u8; 1];
+    std::io::Read::read(&mut file, &mut buf).is_ok()
 }
 
 /// The current host thread's tid.
@@ -1900,6 +2227,199 @@ mod tests {
     }
 
     #[test]
+    fn event_clear_drains_multiple_signals_and_fd_stays_in_sync() {
+        let e = Event::new().unwrap();
+        // Signal before fd() is requested: fd() must mirror the pending signal.
+        e.signal();
+        e.signal();
+        let fd = e.fd();
+        let mut p = [(fd, 1, 0)];
+        assert_eq!(poll(&mut p, Some(Duration::ZERO)).unwrap(), 1);
+        assert_ne!(p[0].2 & 1, 0);
+
+        // A single clear() drains the counter completely and clears is_signaled.
+        e.clear();
+        assert!(!e.is_signaled());
+        p[0].2 = 0;
+        assert_eq!(poll(&mut p, Some(Duration::ZERO)).unwrap(), 0);
+
+        // Subsequent signals after fd() pinning continue to make fd readable.
+        e.signal();
+        e.signal();
+        assert!(e.is_signaled());
+        assert_eq!(poll(&mut p, Some(Duration::ZERO)).unwrap(), 1);
+        e.clear();
+        assert!(!e.is_signaled());
+        assert_eq!(poll(&mut p, Some(Duration::ZERO)).unwrap(), 0);
+    }
+
+    #[test]
+    fn event_wait_futex_ping_pong_and_timeout() {
+        use std::sync::Arc;
+        let a = Arc::new(Event::new().unwrap());
+        let b = Arc::new(Event::new().unwrap());
+
+        // Timeout without signal returns Ok(false).
+        assert_eq!(a.wait(Some(Duration::from_millis(2))), Ok(false));
+        assert_eq!(a.wait(Some(Duration::ZERO)), Ok(false));
+
+        // Pre-signaled wait returns immediately without clearing.
+        a.signal();
+        assert_eq!(a.wait(None), Ok(true));
+        assert!(a.is_signaled());
+        a.clear();
+        assert!(!a.is_signaled());
+
+        // Multi-round cross-thread ping-pong via host futex parking (never touches eventfd).
+        let (a2, b2) = (a.clone(), b.clone());
+        let rounds = 200;
+        let peer = std::thread::spawn(move || {
+            for _ in 0..rounds {
+                assert_eq!(a2.wait(Some(Duration::from_secs(5))), Ok(true));
+                a2.clear();
+                b2.signal();
+            }
+        });
+        for _ in 0..rounds {
+            a.signal();
+            assert_eq!(b.wait(Some(Duration::from_secs(5))), Ok(true));
+            b.clear();
+        }
+        peer.join().unwrap();
+    }
+
+    struct TestPipe(i32, i32);
+
+    impl TestPipe {
+        fn new() -> Self {
+            let mut pipe = [0i32; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+                0
+            );
+            Self(pipe[0], pipe[1])
+        }
+    }
+
+    impl Drop for TestPipe {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+                libc::close(self.1);
+            }
+        }
+    }
+
+    #[test]
+    fn event_poll_with_wakes_on_host_fd_and_event() {
+        use std::sync::Arc;
+        let pipe = TestPipe::new();
+        let (rfd, wfd) = (pipe.0, pipe.1);
+        let ev = Arc::new(Event::new().unwrap());
+
+        // 1. Timeout when neither host fd nor event is ready.
+        let mut fds = [(rfd, 1i16, 0i16)];
+        assert_eq!(
+            ev.poll_with(&mut fds, Some(Duration::from_millis(2))),
+            Ok((0, false))
+        );
+        assert_eq!(fds[0].2, 0);
+
+        // 2. Wake by host fd without signaling event.
+        assert_eq!(write(wfd, b"x"), Ok(1));
+        assert_eq!(
+            ev.poll_with(&mut fds, Some(Duration::from_secs(1))),
+            Ok((1, false))
+        );
+        assert_ne!(fds[0].2 & 1, 0);
+        let mut b = [0u8; 1];
+        assert_eq!(read(rfd, &mut b), Ok(1));
+
+        // 3. Wake by concurrent Event::signal while parked in poll_with.
+        let ev2 = ev.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            ev2.signal();
+        });
+        fds[0].2 = 0;
+        assert_eq!(
+            ev.poll_with(&mut fds, Some(Duration::from_secs(5))),
+            Ok((0, true))
+        );
+        assert!(ev.is_signaled());
+        ev.clear();
+        assert!(!ev.is_signaled());
+        t.join().unwrap();
+
+        // 4. Pre-signaled Event::poll_with returns immediately and still reports ready host fds.
+        assert_eq!(write(wfd, b"y"), Ok(1));
+        ev.signal();
+        fds[0].2 = 0;
+        assert_eq!(
+            ev.poll_with(&mut fds, Some(Duration::from_secs(5))),
+            Ok((1, true))
+        );
+        assert_ne!(fds[0].2 & 1, 0);
+        ev.clear();
+    }
+
+    #[test]
+    fn event_wait_preserves_remaining_timeout_across_spurious_wakes_and_eagain() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let ev = Arc::new(Event::new().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ev2, stop2) = (ev.clone(), stop.clone());
+        // Repeatedly poke the futex word with spurious FUTEX_WAKE_PRIVATE and non-SIGNALED state
+        // toggles (EVENT_FD_DIRTY) so Event::wait hits both rc == 0 and EAGAIN retries.
+        let poker = std::thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                ev2.state.fetch_xor(EVENT_FD_DIRTY, Ordering::Relaxed);
+                ev2.futex_wake();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let started = Instant::now();
+        let res = ev.wait(Some(Duration::from_millis(30)));
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        poker.join().unwrap();
+
+        assert_eq!(res, Ok(false));
+        assert!(
+            elapsed >= Duration::from_millis(25) && elapsed < Duration::from_millis(500),
+            "elapsed {elapsed:?} should track the remaining timeout without resetting"
+        );
+    }
+
+    #[test]
+    fn event_poll_with_clears_stale_revents_on_timeout_and_error() {
+        let pipe = TestPipe::new();
+        let rfd = pipe.0;
+        let ev = Event::new().unwrap();
+
+        // Stale revents must be cleared on timeout.
+        let mut fds = [(rfd, 1i16, 0x55i16)];
+        assert_eq!(ev.poll_with(&mut fds, Some(Duration::ZERO)), Ok((0, false)));
+        assert_eq!(fds[0].2, 0);
+
+        // Stale revents must also be cleared on the pre-signaled fast path (via `poll`) and
+        // direct `poll` calls before `ppoll`.
+        let mut fds = [(rfd, 1i16, 0x77i16)];
+        ev.signal();
+        assert_eq!(ev.poll_with(&mut fds, Some(Duration::ZERO)), Ok((0, true)));
+        assert_eq!(fds[0].2, 0);
+        ev.clear();
+
+        let mut fds = [(rfd, 1i16, 0x33i16)];
+        assert_eq!(poll(&mut fds, Some(Duration::ZERO)), Ok(0));
+        assert_eq!(fds[0].2, 0);
+    }
+
+    #[test]
     fn counts_written_pages_as_cached() {
         let path = std::env::temp_dir().join(format!("appine-cachestat-{}", std::process::id()));
         let mut f = std::fs::File::options()
@@ -1920,6 +2440,81 @@ mod tests {
     }
 
     #[test]
+    fn memfd_uses_noexec_seal_and_falls_back_on_einval() {
+        // Verify the fallback helper retries plain MFD_CLOEXEC only on EINVAL.
+        let mut seen = Vec::new();
+        let fd = memfd_with_fallback(|flags| {
+            seen.push(flags);
+            if flags & MFD_NOEXEC_SEAL != 0 {
+                Err(libc::EINVAL)
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(fd, Ok(42));
+        assert_eq!(
+            seen,
+            vec![libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL, libc::MFD_CLOEXEC]
+        );
+
+        let mut seen = Vec::new();
+        let err = memfd_with_fallback(|flags| {
+            seen.push(flags);
+            Err(libc::EACCES)
+        });
+        assert_eq!(err, Err(libc::EACCES));
+        assert_eq!(seen, vec![libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL]);
+
+        // Verify the real host call: CLOEXEC, writable/readable, mappable RW, and sealed noexec on
+        // Linux 6.3+ hosts that support MFD_NOEXEC_SEAL.
+        let mut f = memfd(c"appine-hal-memfd").unwrap();
+        let raw = f.as_raw_fd();
+        let fd_flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+
+        f.write_all(b"hello").unwrap();
+        let mut buf = [0u8; 5];
+        assert_eq!(pread(raw, &mut buf, 0), Ok(5));
+        assert_eq!(&buf, b"hello");
+
+        let mapping = map_file(raw, 0, page_size(), true, true).unwrap();
+        // SAFETY: `mapping` is a valid shared RW mapping of `f`.
+        let mapped = unsafe { std::slice::from_raw_parts(mapping.ptr.as_ptr(), 5) };
+        assert_eq!(mapped, b"hello");
+        // SAFETY: `mapping` was returned by `map_file`.
+        unsafe { unmap(mapping.base, mapping.len) };
+
+        let probe = unsafe {
+            libc::memfd_create(
+                c"appine-probe".as_ptr(),
+                libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL,
+            )
+        };
+        if probe >= 0 {
+            unsafe { libc::close(probe) };
+            const F_GET_SEALS: libc::c_int = 1034;
+            const F_SEAL_EXEC: libc::c_int = 0x0020;
+            let seals = unsafe { libc::fcntl(raw, F_GET_SEALS) };
+            assert!(
+                seals >= 0 && (seals & F_SEAL_EXEC) != 0,
+                "expected F_SEAL_EXEC on 6.3+ host, got seals={seals:#x}"
+            );
+            let st = fstat(raw).unwrap();
+            assert_eq!(
+                st.st_mode & 0o111,
+                0,
+                "memfd should have no execute mode bits"
+            );
+        }
+
+        // Overlong names (> 249 bytes) must still fail with EINVAL after the fallback.
+        let mut long_name = vec![b'a'; 250];
+        long_name.push(0);
+        let long_name = std::ffi::CStr::from_bytes_with_nul(&long_name).unwrap();
+        assert_eq!(memfd(long_name).unwrap_err(), libc::EINVAL);
+    }
+
+    #[test]
     fn finds_the_host_vdso_and_its_vvar() {
         let v = host_vdso().unwrap();
         let page = page_size();
@@ -1929,5 +2524,77 @@ mod tests {
         // SAFETY: the vDSO mapping is readable
         let magic = unsafe { std::slice::from_raw_parts(v.vdso.as_ptr(), 4) };
         assert_eq!(magic, b"\x7fELF");
+    }
+
+    #[test]
+    fn cpu_sysfs_readable_matches_cpu_sysfs_presence() {
+        let cpu = host_cpus()[0];
+        for path in [
+            "cache",
+            "cache/index0",
+            "cache/index0/size",
+            "cpufreq",
+            "cpufreq/scaling_cur_freq",
+            "definitely_missing_sysfs_attr",
+        ] {
+            assert_eq!(
+                cpu_sysfs_readable(cpu, path),
+                cpu_sysfs(cpu, path).is_some(),
+                "mismatch for cpu{cpu}/{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn fadvise_willneed_succeeds_on_regular_file_and_rejects_bad_fd() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("appine-hal-fadvise-{}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&[0x5a; 8192]).unwrap();
+        assert_eq!(
+            fadvise(f.as_raw_fd(), 0, 8192, libc::POSIX_FADV_WILLNEED),
+            Ok(())
+        );
+        assert_eq!(
+            fadvise(-1, 0, 8192, libc::POSIX_FADV_WILLNEED),
+            Err(libc::EBADF)
+        );
+        assert_eq!(fadvise(f.as_raw_fd(), 0, 8192, 9999), Err(libc::EINVAL));
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resident_pages_stack_and_heap_paths_and_host_swap_bytes() {
+        let page = page_size();
+        // Small mapping exercises the stack-buffered path; empty slice returns 0.
+        assert_eq!(resident_pages(std::ptr::null(), 0), 0);
+        let small = map_anonymous(page * 4, false).unwrap();
+        unsafe { std::ptr::write_volatile(small.as_ptr(), 1) };
+        let res_small = resident_pages(small.as_ptr(), page * 4);
+        assert!(res_small >= page / 4096 && res_small <= (page * 4) / 4096);
+        unsafe { unmap(small, page * 4) };
+
+        // Large mapping (> 4096 host pages) exercises the heap chunked path.
+        let big_len = page * 4100;
+        let big = map_anonymous(big_len, false).unwrap();
+        unsafe {
+            std::ptr::write_volatile(big.as_ptr(), 1);
+            std::ptr::write_volatile(big.as_ptr().add(page * 4099), 2);
+        }
+        let res_big = resident_pages(big.as_ptr(), big_len);
+        assert!(res_big >= 2 * (page / 4096));
+        unsafe { unmap(big, big_len) };
+
+        if let (Some(usage), Some(swap)) = (memory_usage(), host_swap_bytes()) {
+            assert_eq!(swap, usage.swap);
+        }
     }
 }

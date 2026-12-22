@@ -3,117 +3,195 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/xattr.md` for the paired decision history (decisions from before the split are D38 and D50 in `.agents/decisions/kernel/vfs.md`).
 >
-> Verified: 2026-11-11 (split out of the kernel/vfs full mapping of 2026-11-10; the boundary was checked against the source at the split)
+> Verified: 2026-12-12 (full source-verified refresh across syscall/xattr.rs, vfs/acl.rs and cred.rs; 10/10 adversarial claims confirmed, 1 bug recorded)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: reject xattr and POSIX ACL mutations on `FS_IMMUTABLE_FL`/`FS_APPEND_FL` inodes with `EPERM`, including lower-only overlays before copy-up)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: CAP_SETFCAP enforcement in permission and pre-copy-up validation for security.capability)
 
 ## Responsibilities
 
-`kernel/xattr` is extended attributes (6.1's `fs/xattr.c` and `fs/posix_acl.c`):
+`kernel/xattr` implements the Linux 6.12 extended attribute syscalls (`setxattr`, `getxattr`,
+`listxattr`, `removexattr` and their `l*`/`f*` forms) and POSIX ACL wire/policy primitives:
 
-- the setxattr, getxattr, listxattr and removexattr families (by path, by path without following
-  the last link, by fd);
-- name prefixes, sizes and the permission rules of each namespace (`xattr_permission`);
-- `system.*` as the two POSIX ACL attributes: checked, stored with kernel IDs, shown in the reader's
-  user namespace, an access ACL of only the base entries turned into a chmod;
-- `security.capability`: its checks on write and conversion between v2 and v3 for each reader.
+- namespace prefix validation, length/size limits, and per-namespace access rules (`permission`);
+- `system.posix_acl_access` and `system.posix_acl_default`: binary encoding/decoding, entry-order
+  validation, mode projection, non-owner DAC evaluation, default inheritance, kernel-ID storage,
+  and per-reader user-namespace translation;
+- `security.capability` write validation, `CAP_SETFCAP` checks, and v2/v3 namespaced conversion;
+- routing across store, overlay, FUSE, and synthetic (`Node::Pseudo`) filesystems plus `IN_ATTRIB`
+  notification.
 
 Root: `core/kernel/src/syscall/xattr.rs` and `core/kernel/src/vfs/acl.rs`.
 
-Outside the module: storage of the values (`kernel/store`); the overlay's own attributes and
-copy-up before a change (`kernel/overlay`); xattrs of FUSE files (`kernel/fuse`); capability
-checks and `FileCaps` (`kernel/cred`); path resolution (`kernel/vfs`); fd lookup (`kernel/files`);
-`IN_ATTRIB`
-(`kernel/inotify`).
+Outside the module: SQLite/tmpfs xattr storage, cached ACLs, and `chmod` mode-to-ACL sync
+(`kernel/store`); overlay private xattrs and copy-up (`kernel/overlay`); FUSE xattr permission and
+daemon RPCs (`kernel/fuse`); `FileCaps` encoding/checks and DAC callers (`kernel/cred`); path
+resolution, mount read-only checks, and `backing_tmpfs_dev` (`kernel/vfs`); fd lookup
+(`kernel/files`); `IN_ATTRIB` helpers (`kernel/inotify`, `kernel/vfs`). Linux 6.13 `*xattrat`
+syscalls (#463–#466) are intentionally not implemented.
 
 ## Key types
 
-- `Target` — `Path(address, follow)` or `Fd(fd)`, the three forms of each call.
-- `AclEntry` — one POSIX ACL entry as (tag, permissions, ID).
+- `Target` — `Path(u64, bool)` (guest path pointer and whether to follow the final symlink) or
+  `Fd(i32)` (`O_PATH` fails with `EBADF`; non-filesystem descriptors fail with `EOPNOTSUPP`).
+- `AclEntry` — `(u16, u16, u32)` representing `(tag, perm, id)` for `ACL_USER_OBJ` (`0x01`),
+  `ACL_USER` (`0x02`), `ACL_GROUP_OBJ` (`0x04`), `ACL_GROUP` (`0x08`), `ACL_MASK` (`0x10`), and
+  `ACL_OTHER` (`0x20`), with `ACL_UNDEFINED_ID = u32::MAX` for non-named entries.
+- `ACL_ACCESS` (`"system.posix_acl_access"`) and `ACL_DEFAULT` (`"system.posix_acl_default"`).
 
 ## Public entry points
 
-- **Syscalls** (from the dispatcher only): `setxattr`, `getxattr`, `listxattr`, `removexattr`,
-  each with its `l` and `f` forms.
+- **Syscalls** (dispatched from `syscall/mod.rs`): `setxattr` (#5), `lsetxattr` (#6), `fsetxattr`
+  (#7), `getxattr` (#8), `lgetxattr` (#9), `fgetxattr` (#10), `listxattr` (#11), `llistxattr` (#12),
+  `flistxattr` (#13), `removexattr` (#14), `lremovexattr` (#15), `fremovexattr` (#16).
+- **ACL helpers** (`crate::vfs::acl`): `acl_entries`, `acl_valid`, `acl_encode`, `mode_bits`,
+  `apply_mode`, `extended`, `allows`, and `inherit`.
 
 ## Data flow / lifecycle
 
-### Extended attributes
+### Name, size, flag, and permission rules
 
-- Names need a `security.`, `system.`, `trusted.` or `user.` prefix (`EOPNOTSUPP`); bad name
-  lengths `ERANGE`; values over 64 KiB `E2BIG`. After the read-only mount check (`EROFS`), writes
-  and removals reject inodes with `FS_IMMUTABLE_FL` or `FS_APPEND_FL` (`EPERM`, matching Linux
-  6.1's `xattr_permission` — including lower-only overlay inodes before copy-up), while reads and
-  listings remain allowed and internal store xattr operations for copy-up/ACL inheritance are
-  unaffected. Unprivileged `trusted.*` reads `ENODATA`, writes
-  `EPERM` and is hidden from listings. `user.*` is for regular files and directories only
-  (elsewhere reads `ENODATA`, writes `EPERM`), needs read or write permission, and on a sticky
-  directory only its owner may write it (`xattr_permission`); writing `security.*` other than the
-  capability needs `CAP_SYS_ADMIN`.
-- `system.*` holds only `system.posix_acl_access` and `system.posix_acl_default` (any other
-  `EOPNOTSUPP`). Setting or removing follows `posix_acl_xattr_set` and `set_posix_acl`: `EROFS`,
-  then `EPERM` on `FS_IMMUTABLE_FL`/`FS_APPEND_FL` store or overlay inodes (before copy-up or mode
-  changes), then a malformed value `EINVAL` (short header, a length not header plus 8-byte entries, an
-  unknown tag, a named user or group unmapped in the caller's namespace) or `EOPNOTSUPP` (version
-  other than 2), a symlink `EOPNOTSUPP`, a default ACL on a non-directory `EACCES` (removing it
-  succeeds), not owner nor `CAP_FOWNER` `EPERM`, an ACL out of `posix_acl_valid`'s order or with
-  bits beyond rwx `EINVAL`; a missing access ACL on a lower-only overlay file is `ENODATA` on removal;
-  `XATTR_CREATE`/`XATTR_REPLACE` are ignored. An access ACL of only owner, group and other entries
-  is a chmod (setgid dropped as `posix_acl_update_mode` does) and is not stored; others are stored
-  with named IDs as kernel IDs and read in the reader's namespace (unmapped as -1). Reads need
-  nothing; symlinks have none (`EOPNOTSUPP`).
-- Setting an access ACL atomically projects its owner, group class (mask or owning group) and
-  other permissions into the mode. Chmod and older stores use those mode bits for the matching
-  entries when reading or enforcing the ACL; named entries retain their own permissions.
-- `kernel/cred` checks a non-owner against the named user first, then matching group entries
-  under the mask, then other if no group matched. File creation, mkdir, mknod and AF_UNIX bind
-  inherit a parent default ACL in the creation transaction. Requested mode bits limit the
-  inherited access ACL; directories also retain the full default. Copy-up retains the source ACL.
-- `security.capability` (`cap_convert_nscap`, `cap_inode_getsecurity`): writes accept v2/v3 (the
-  magic checked under a mask, so stray flag bits pass) and need `CAP_SETFCAP` over the file in the
-  writer's namespace (owner and group mapped there; removal too); a v2 written with
-  `CAP_SETFCAP` in the initial namespace is stored as is, anything else as a v3 whose rootid is
-  the kernel ID of the writer's namespace root (or the rootid given; `EINVAL` unmapped). Reads: a
-  root mapped to a nonzero ID in the reader's namespace gives a v3 with that rootid, a root owning
-  the reader's namespace (or an ancestor's) a v2, any other `EOVERFLOW`. A non-empty value neither
-  v2 nor v3 is `EINVAL` at write; an empty one is stored unchecked and reads as `EINVAL` (6.1
-  skips the conversion for size 0).
-- Synthetic nodes: `getxattr` rejects `system.*` with `EOPNOTSUPP`, checks `xattr_permission`
-  (so unprivileged `trusted.*` and `user.*` on character devices such as `/dev/pts/ptmx` return
-  `ENODATA`), then returns `ENODATA` on kernfs nodes (sysfs, cgroup2) and `EOPNOTSUPP` on procfs,
-  devpts, nsfs and mqueue; set/remove `EOPNOTSUPP` (`EROFS` first on ro), empty list (0, matching
-  Linux's `security_inode_listsecurity` fallback); pipes and sockets `EOPNOTSUPP`.
-- Overlay nodes are copied up before a change and read through their topmost inode, and the
-  overlay's own attributes are refused (`kernel/overlay`); FUSE files ask the daemon
-  (`kernel/fuse`). A successful change reports `IN_ATTRIB` (`attrib`).
+- `setxattr` rejects flags outside `XATTR_CREATE` (`1`) | `XATTR_REPLACE` (`2`) with `EINVAL`
+  before reading the name. `read_name` reads a NUL-terminated string up to `XATTR_NAME_MAX` (255):
+  empty or overlong names return `ERANGE`; names not starting with `security.`, `system.`,
+  `trusted.`, or `user.` return `EOPNOTSUPP`. Values larger than `XATTR_SIZE_MAX` (64 KiB) return
+  `E2BIG` on write.
+- `reply` returns the full length when `size == 0` without touching the user buffer, `ERANGE` when
+  `0 < size < data.len()`, and otherwise writes `data` and returns `data.len()`.
+- `permission` (store/overlay writes after `EROFS` — before copy-up on overlay in `setxattr`, and
+  before and after copy-up in `removexattr` — plus store/overlay/pseudo reads):
+  - writes and removals reject inodes carrying `inode_flags::PROTECTED` (`FS_IMMUTABLE_FL` or
+    `FS_APPEND_FL`) with `EPERM` (reads, listings, and internal store copy-up/ACL inheritance are
+    unaffected);
+  - `trusted.*` requires initial-namespace `CAP_SYS_ADMIN` (`cred.capable`): without it writes fail
+    with `EPERM`, reads return `ENODATA`, and `listxattr` hides `trusted.*` names;
+  - `user.*` is restricted to regular files and directories (else `EPERM` on write, `ENODATA` on
+    read), requires `cred.owns(st)` to write on a sticky directory (`EPERM`), and requires
+    `MAY_WRITE` or `MAY_READ` via `cred.permission`;
+  - `security.capability` writes and removals require `cred.capable_wrt(&st, CAP_SETFCAP)`
+    (`EPERM`); other `security.*` writes require `CAP_SYS_ADMIN` (`EPERM`); reads are unrestricted;
+  - `system.*` writes require `cred.owns(st)` (owner or `CAP_FOWNER`, `EPERM`); reads are
+    unrestricted.
+
+### POSIX ACLs
+
+- On store and overlay nodes, `system.*` supports only `ACL_ACCESS` and `ACL_DEFAULT` (other
+  `system.*` names return `EOPNOTSUPP`). `acl_entries` requires a 4-byte little-endian version `2`
+  header (`< 4` bytes -> `EINVAL`, other versions -> `EOPNOTSUPP`) and a multiple of 8 bytes of
+  known-tag entries (`EINVAL` otherwise), normalizing base/mask IDs to `u32::MAX`. `acl_valid`
+  requires permissions within `0..=7` and exact tag order `ACL_USER_OBJ` (1), `ACL_USER` (0+),
+  `ACL_GROUP_OBJ` (1), `ACL_GROUP` (0+), `ACL_MASK` (required iff named entries exist, optional
+  otherwise), `ACL_OTHER` (1).
+- `change_acl` ignores `XATTR_CREATE` and `XATTR_REPLACE` and checks in order: read-only mount
+  (`EROFS`), `inode_flags::PROTECTED` (`EPERM`), `is_acl` (`EOPNOTSUPP`), `acl_from_user` (treating
+  both a zero-length slice and a 4-byte header-only v2 value as removal `None`, and translating
+  named user/group IDs to kernel IDs with `EINVAL` for unmapped IDs), non-store/non-overlay node
+  (`EOPNOTSUPP`), symlink (`EOPNOTSUPP`), `ACL_DEFAULT` on non-directory (`EACCES` on set; immediate
+  `Ok(0)` no-op without ownership check, copy-up, or `IN_ATTRIB` on remove), `cred.owns` (`EPERM`),
+  and `acl_valid` (`EINVAL`).
+- On a lower-only overlay inode, removing an ACL when `clear_sgid` is false first probes
+  `store.get_xattr(real, name)` so a missing lower ACL returns `ENODATA` without copying up; when
+  an access-ACL removal must clear `S_ISGID`, it copies up first.
+- Inside one `store.transaction`: `update_mode` is true for `ACL_ACCESS` whenever setting an ACL or
+  removing one on tmpfs or overlay (direct ext4 store removals preserve mode). Setting an access ACL
+  projects `mode_bits` (using `ACL_MASK` as the group class when present, else `ACL_GROUP_OBJ`) into
+  `0o777`; `clear_sgid` strips `S_ISGID` when `update_mode` is true and the caller is neither in
+  `st.gid` nor `CAP_FSETID`-capable over the inode. For `ACL_ACCESS`, only `acl::extended` entries
+  (containing `ACL_USER`, `ACL_GROUP`, or `ACL_MASK`) are stored; base-only access ACLs and
+  removals call `remove_xattr` (converting `ENODATA` to `touch_ctime` on tmpfs when mode did not
+  change, or `Ok(())` otherwise), while default ACLs are stored as-is.
+- `getxattr` rejects `system.*` on symlinks (`EOPNOTSUPP`) and translates stored kernel IDs in
+  `ACL_USER`/`ACL_GROUP` entries into the reader's user namespace (`u32::MAX` / `-1` if unmapped).
+- `acl::allows` evaluates non-owner access for `kernel/cred`: checks `ACL_USER` first (masked by the
+  inode's group class bits), then matching `ACL_GROUP_OBJ`/`ACL_GROUP` entries (masked; any single
+  matching group granting all requested bits suffices), then `ACL_OTHER` only if no group matched.
+- `acl::inherit` installs a parent directory's `default_acl` inside the creation transaction for
+  file creation, `O_TMPFILE`, `mkdir`, `mknod`, and `AF_UNIX` `bind`: directories copy `ACL_DEFAULT`,
+  all created inodes intersect `default` with the requested mode via `apply_mode(..., inherit: true)`,
+  update mode bits, and store `ACL_ACCESS` only if extended. `Store` also calls `apply_mode(...,
+  inherit: false)` on `chmod` and legacy-store reads.
+
+### `security.capability`
+
+- On `setxattr`, after checking `inode_flags::PROTECTED` (`EPERM`), non-empty values first pass
+  `FileCaps::valid_xattr` (a 20-byte v2 or 24-byte v3 header checking revision under
+  `VFS_CAP_REVISION_MASK`, else `EINVAL` before `CAP_SETFCAP` and before overlay copy-up).
+  `permission` then enforces `cred.capable_wrt(&st, CAP_SETFCAP)` (`EPERM`) for both empty and
+  non-empty writes (and before overlay copy-up). For non-empty values, `FileCaps::xattr_to_store`
+  keeps v2 as-is when the writer holds `CAP_SETFCAP` in the initial user namespace, and otherwise
+  stores v3 with the kernel ID of uid 0 (for v2) or the supplied rootid (for v3), returning
+  `EINVAL` if unmapped (also before overlay copy-up). A zero-length write by a caller holding
+  `CAP_SETFCAP` over the inode skips header conversion and is stored empty, causing later reads to
+  fail with `EINVAL`.
+- On `removexattr`, `permission` enforces `cred.capable_wrt(&st, CAP_SETFCAP)` (`EPERM`) before
+  overlay copy-up.
+- On `getxattr`, `FileCaps::xattr_for_reader` returns v3 with the mapped rootid when the stored root
+  maps to a nonzero UID in the reader's user namespace, v2 when `cred.root_owns(root)`, `EOVERFLOW`
+  otherwise, or `EINVAL` if stored bytes are neither valid v2 nor v3.
+
+### Filesystem routing and notifications
+
+- **Overlay**: `readable_ino` reads `ovl.node(o).real()` and rejects private overlay xattrs
+  (`is_private_xattr`) with `EOPNOTSUPP`; `listxattr` filters them out. `setxattr` checks `EROFS`,
+  resolves `real` via `readable_ino`, rejects `PROTECTED` inodes (`EPERM`), validates non-empty
+  `security.capability` headers (`valid_xattr`), checks `permission` on `real`, converts non-empty
+  `security.capability` via `xattr_to_store`, and only then runs `copy_up(..., CopyUp::All)`.
+  `writable_ino` (used by `removexattr` and `change_acl`) checks `EROFS`, rejects private overlay
+  xattrs (`EOPNOTSUPP`), checks `permission` on `real`, and runs `copy_up(..., CopyUp::All)` before
+  modifying the upper inode.
+- **FUSE**: `getxattr` checks `fuse::xattr_permission(..., false)` and clamps `size` to 64 KiB;
+  `listxattr` checks `vfs.fuse_permission(..., 0)`, clamps `size` to 64 KiB, and forwards the
+  daemon's raw list without filtering `trusted.*`. `fuse_change` checks `EROFS` and
+  `fuse::xattr_permission(..., true)`, translates empty/header-only v2 POSIX ACL writes to
+  `FUSE_REMOVEXATTR` and nonempty ACL writes to `FUSE_SETXATTR` with zero flags, passes
+  `security.capability` raw to the daemon, and emits `IN_ATTRIB` under `fuse::key(id)`.
+- **Synthetic (`Node::Pseudo`)**: `getxattr` rejects `system.*` with `EOPNOTSUPP`, runs
+  `permission(..., false)`, then returns `ENODATA` for kernfs nodes (`Fs::Sys`, `Fs::Cgroup`) and
+  `EOPNOTSUPP` for procfs, devpts, nsfs, and mqueue. `listxattr` returns empty (`0`). Writes and
+  removals check `EROFS` first and otherwise return `EOPNOTSUPP`.
+- Successful store, overlay, and FUSE changes call `attrib` to emit `IN_ATTRIB` (skipped for the
+  non-directory default-ACL removal no-op).
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- The syscall dispatcher calls the xattr handlers. The store decodes cached ACLs, credentials
-  apply access ACLs, and namespace creation in the VFS, file and UNIX-socket paths inherits defaults.
+- `kernel/process`: syscall dispatcher invokes `setxattr`, `getxattr`, `listxattr`, `removexattr`.
+- `kernel/store`: `store.rs` decodes/caches `access_acl`/`default_acl`, syncs mode via `apply_mode`,
+  and invokes `acl::inherit`.
+- `kernel/store-host`: `import.rs` validates/normalizes imported ACLs.
+- `kernel/cred`: `cred.rs` calls `acl::allows` for non-owner DAC checks and skips umask when parent
+  `default_acl` is present.
+- `kernel/vfs`, `kernel/files`, `kernel/unix`: pass parent `default_acl` on file/dir/node/socket
+  creation.
 
 ### Outbound
 
-- `kernel/store` (the values), `kernel/vfs` (resolution, mount flags), `kernel/overlay` (copy-up,
-  own attributes), `kernel/fuse` (the daemon's xattr requests), `kernel/cred` (`FileCaps`,
-  capability checks, ID mapping), `kernel/inotify` (`IN_ATTRIB`).
+- `kernel/store`: `attrs`, `get_xattr`, `set_xattr`, `list_xattr`, `remove_xattr`, `set_mode`,
+  `touch_ctime`, `transaction`.
+- `kernel/vfs`: `lookup_at`, `readonly`, `backing_tmpfs_dev`, `attrib_at`, `attrib_fd`.
+- `kernel/overlay`: `is_private_xattr`, `node().real()`, `copy_up`.
+- `kernel/fuse`: `fuse::xattr_permission`, `fuse::set_xattr`, `vfs::fuse::getxattr`,
+  `vfs.fuse_permission`, `vfs::fuse::key`.
+- `kernel/procfs`: `pseudo::stat`, `pseudo::fs_of`.
+- `kernel/cred`: `Cred`, `FileCaps`, `cap::*`, `uid_in`/`gid_in`, `user_ns` ID maps.
+- `kernel/inotify`: `inotify::active`.
 
 ## Invariants and gotchas
 
-- IDs inside stored ACLs and v3 capabilities are kernel IDs; every read converts them for the
-  reader's namespace, so code that copies a value between files must copy the stored form.
+- Stored ACLs and v3 `security.capability` values always contain kernel IDs; every read converts
+  them for the reader's user namespace, so internal copies (such as overlay copy-up or backup
+  export) must copy the raw stored form.
+- `change_acl` checks `backing_tmpfs_dev` to match Linux 6.12's ext4 vs tmpfs/overlay mode, SGID,
+  and ctime semantics; any future filesystem backing store nodes must stay aligned with that
+  distinction.
+- For `listxattr` on non-FUSE targets, `node_of` is currently resolved twice (once checking for
+  `Node::Fuse`, once in the `match` below).
 
 ## Confirmed bugs / technical debt
 
-None recorded.
+- **FUSE `security.capability` is not namespaced:** `fuse_change` forwards `security.capability`
+  bytes unchanged to the FUSE daemon rather than running `cap_convert_nscap` first.
 
 ## Open questions
 
-None recorded.
-
-## To verify
-
-- None beyond the full mapping's: the 6.1 comparisons here were checked from knowledge of the
-  kernel, not against its source.
+- None recorded.

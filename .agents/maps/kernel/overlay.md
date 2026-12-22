@@ -1,269 +1,124 @@
 # kernel/overlay Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/overlay.md` for the paired decision history (decisions from before the split are D39, D40 and D49 in `.agents/decisions/kernel/vfs.md`, and D45 and D46 in `.agents/decisions/kernel/process.md`).
+> See `.agents/decisions/kernel/overlay.md` for the paired decision history (pre-split overlay decisions remain in `.agents/decisions/kernel/vfs.md`).
 >
-> Verified: 2026-11-11 (split out of the kernel/vfs full mapping of 2026-11-10; the boundary was checked against the source at the split)
->
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: persistent copy-up origins, impure directories, inode flags and scoped node holds)
+> Verified: 2026-12-20 (full refresh: 4 research concerns, 15 claims independently verified — 12 confirmed, 3 partial patched, 0 refuted)
 
 ## Responsibilities
 
-`kernel/overlay` is overlayfs (6.1's `fs/overlayfs`), a third kind of VFS node beside store and
-synthetic nodes:
+`kernel/overlay` implements an in-process overlay filesystem (`Node::Overlay(MountId, OvlId)`) layered over `kernel/vfs`'s SQLite-backed `Store` and tmpfs instances, providing:
 
-- mount(2) of type `overlay`: options, layers and their checks, the work directory, read-only
-  instances without an upper layer, and the superblock options mountinfo shows;
-- lookup through the layers (whiteouts, opaque directories), node identity and lifetime, and the
-  sweep of removed nodes;
-- readdir merging, stat, statfs and the overlay's own xattrs;
-- copy-up, and creating, removing and renaming through an overlay;
-- opening files through an overlay and following a file to its copy.
+- overlay superblock creation (`mount(2)` and `fsopen`/`fsconfig`/`fsmount`), mount-option parsing/validation/display, layer pinning (`work/work` scratch directory reset, lower overlap checks), and `MS_RDONLY` enforcement when `upperdir` is absent;
+- merged directory lookup with whiteouts (`S_IFCHR` 0:0), `opaque=y` cutoff, `impure=y` markers, and persistent (`ORIGIN_V1`) or ephemeral (`ORIGIN_EPHEMERAL_V1`) origin-handle validation and caching across layers;
+- copy-up (`CopyUp::{All, Copied, NoData}`) with backing host-object sharing (`Store::try_share`), writable-mmap / host-writer / tmpfs-range isolation guards, lazy `follow_copy_up` and `rehome` descriptor migration, private overlay xattr isolation, and upper tmpfs quota/page accounting;
+- overlay-aware `stat`/`statx`/`getdents64`/`statfs`, open/exec pinning (`Hold`, `OpenFile::ovl`, `ExeFile::ovl`), metadata/xattr/ACL/ioctl updates, creation/hardlink/AF_UNIX socket bind, unlink/rename whiteout creation, mount-point detachment, upper-then-overlay inotify event emission, and post-syscall orphan reclamation / LRU dentry eviction.
 
-Root: `core/kernel/src/vfs/overlay.rs`; the overlay methods of `Vfs` in `vfs/mod.rs` (`new_overlay`
-to `overlay_readdir`, `sweep_overlays`); in `syscall/fs.rs` `open_overlay`, `follow_copy_up`,
-`copy_up`, `unlink_overlay`, `link_overlay` and `rename_overlay`; in `syscall/mount.rs` the overlay
-options (`overlay_layers`, `overlay_dir`) and the node sweep at syscall end.
+Root: `core/kernel/src/vfs/overlay.rs`, overlay hooks in `core/kernel/src/vfs/mod.rs` (`new_overlay`, `overlay_*`, `mapped_tmpfs_dev`, `tmpfs_copy_*`, `detach_overlay_point`, `is_point_in`, `sweep_overlays`, `collect`), and overlay syscall paths in `core/kernel/src/syscall/fs.rs`, `core/kernel/src/syscall/xattr.rs`, `core/kernel/src/syscall/mount.rs` (`overlay_layers`), and `core/kernel/src/syscall/mount/context.rs`.
 
-Outside the module: the walk, attribute and namespace syscalls that branch into this module, and
-the rules every file operation keeps for overlay nodes (`kernel/vfs`); opens (`kernel/files`) and
-truncations (`kernel/fileio`) that branch into it; store transactions,
-objects shared by copy-up and whiteout inodes (`kernel/store`); the mount table, `collect` and
-mountinfo (`kernel/mount`); inotify on overlay nodes (`kernel/inotify`); locks keyed on overlay
-nodes (`kernel/locks`); syscall numbering for the sweep (`kernel/process`); a program's `exe_file`
-holding its node (`kernel/exec`).
+Outside the module: `Store`, SQLite persistence, host object sharing/unsharing, and `HOST_WRITERS` (`kernel/vfs`); tmpfs lifecycle and page/inode quota storage (`kernel/vfs`, `kernel/fileio`); mount namespace tree management and `post_syscall_sweeps` (`kernel/vfs`, `kernel/syscall`); `OpenFile`/`FdTable` (`kernel/fd`); `ExeFile` (`kernel/process`); `Inotify`/`Opened`/`Watches` (`kernel/inotify`); `Mm::writably_maps` (`kernel/mm`).
 
 ## Key types
 
-- `Overlays` (`vfs/overlay.rs`) — `Instance`s by device number (upper and lower roots, the mounter's IDs, the
-  tmpfs instances its layers are in, `Options`, and `origins` mapping copied-up upper inodes to
-  validated lower origins for this mount) and `OvlNode`s by `OvlId` (Linux's
-  overlay dentry: parent and name, upper inode, lower inodes — every merged lower directory for a
-  directory, the topmost otherwise — `origin`, children looked up, LRU `seen` clock, and `touched`
-  syscall stamp), plus orphans stamped with the syscall count and the orphan/live sweep thresholds
-  (`ORPHANS_MIN` = 1024, `NODES_MAX` = 16384, `NODES_TARGET` = 12288). Ids are per kernel, never
-  reused.
-- `overlay::Hold` — an open file's or running program's claim on an overlay node, in one static
-  table for every kernel in the process (a hold in another kernel can only delay a sweep).
-- `Node::Overlay(MountId, OvlId)` (`kernel/vfs`); `OpenFile::ovl`, `ovl_holds` and `ovl_lower`;
-  `fs::Attrs::Overlay`.
+- `Node::Overlay(MountId, OvlId)` (`vfs/mod.rs`) — VFS node for an overlay dentry; `Node::ino()` returns `None` (`OvlNode::real()` yields backing store `Ino`, `Overlays::shown_ino()` yields displayed `st_ino`).
+- `OvlId = u64` (`vfs/overlay.rs`) — monotonically allocated, never-reused node identifier; `overlay::key` / `of_key` reserve top bits `10` (`(1 << 63) | id`) in inode-keyed lock/lease/inotify tables.
+- `Overlays` (`vfs/overlay.rs`) — VFS-owned overlay registry (`instances: HashMap<u64, Instance>` keyed by device number and shared across bind mounts, `nodes: HashMap<OvlId, OvlNode>`, `next`, `clock`, `orphans`, adaptive `sweep_at` / `nodes_sweep_at`, and `sweep_bits` mirrored to `VFS_OVERLAY_SWEEP`).
+- `Instance` (`vfs/overlay.rs`) — per-superblock state (`upper: Option<Ino>`, `lower_roots: Vec<Ino>`, `mounter: (u32, u32)`, `pins: Vec<u64>` of tmpfs devices with upper first, `options: Options`) plus private xattr caches (`origins: RefCell<HashMap<Ino, CachedOrigin>>` storing `Absent | Invalid | Valid(Ino)`, `impure`, `opaque`) that survive `OvlNode` LRU sweeps.
+- `OvlNode` (`vfs/overlay.rs`) — dentry node (`dev`, `parent` where root's parent is itself, `name`, `upper`, `lower: Vec<Ino>`, `origin`, `children`, LRU `seen` clock, `touched: Cell<u64>`). `real()` returns `upper.or(lower.first().copied()).unwrap_or(0)`; `merged()` holds when `lower.len() + usize::from(upper.is_some()) > 1`.
+- `Options` / `UuidMode` / `Verity` (`vfs/overlay.rs`) — parsed mount configuration (`lower`, `data`, `upperdir`, `workdir`, `redirect_dir`, `default_permissions`, `index`, `nfs_export`, `xino`, `metacopy`, `uuid`, `verity`, `volatile`, `userxattr`; `MAX_STACK = 500`).
+- `Hold(OvlId)` & `HELD` (`vfs/overlay.rs`) — process-wide refcount guard preventing `Overlays::sweep` from reclaiming `OvlId` while held by open descriptors, `ExeFile::ovl`, or BKL-releasing operations.
+- `CopyUp` (`vfs/overlay.rs`) — `All` (share backing host file when safe), `Copied` (mandatory byte copy), or `NoData` (empty regular upper for `O_TRUNC` / `truncate(..., 0)`).
+- `OpenFile::ovl`, `ovl_holds`, `ovl_lower` (`fd.rs`) & `ExeFile::ovl` (`process.rs`) — fd/executable overlay pins and retained lower host handle across `follow_copy_up`.
+- `OverlayTmpfsOp` & `CreateParent` (`syscall/fs.rs`) — deferred tmpfs accounting around `remove`/`rename` and AF_UNIX overlay parent creation.
 
 ## Public entry points
 
-- **Instances and nodes**: `Vfs::new_overlay`, `overlay`, `overlay_stat`, `overlay_readdir`,
-  `overlay_upper`, `overlay_remove`, `overlay_rename`, `overlay_child`, `overlay_prefix`,
-  `sweep_overlays`; `Overlays::upper_of` (copy-up), `remove`, `rename`.
-- **Syscall paths**: mount(2) of type `overlay`; `open_overlay`, `follow_copy_up`, `copy_up`,
-  `unlink_overlay`, `link_overlay`, `rename_overlay`; overlay branches of creation, attribute
-  changes and readdir in `kernel/vfs`, of opening in `kernel/files`, of truncate in
-  `kernel/fileio`, of `mmap` in `kernel/mm` (`syscall/mem.rs`), and of xattr calls in
-  `kernel/xattr`.
+- **Mount / options (`vfs/overlay.rs`, `syscall/mount.rs`, `vfs/mod.rs`)**: `Options::{parse, parse_with_pinned_paths, validate_layers, show}`, `FsContextFile::{option, set_layer}`, `overlay_layers`, `reconfigure_super`, `Vfs::new_overlay`, `Vfs::{sb_flags, sb_readonly, readonly, sb_options}`, `Overlays::{add_instance, remove_instance, pinned}`.
+- **Lookup / stat / readdir (`vfs/overlay.rs`, `vfs/mod.rs`, `syscall/fs.rs`)**: `Overlays::{lookup, readdir, stat, shown_ino, real_of, linked}`, `Vfs::{lookup, overlay_stat, overlay_child, overlay_readdir, overlay_prefix}`, `node_stat`, `getdents64`, `statfs_of`.
+- **Copy-up / open / follow (`vfs/overlay.rs`, `syscall/fs.rs`, `syscall/mem.rs`, `syscall/lease.rs`)**: `Overlays::{upper_of, mark_origin_parent}`, `Instance::mark_impure`, `copy_up`, `follow_copy_up`, `open_overlay`, `executing_overlay`, `rehome`, `overlay_upper_charged`, `Vfs::{overlay_upper, mapped_tmpfs_dev, tmpfs_copy_pages, tmpfs_copy_mapped_data, tmpfs_pages}`.
+- **Mutations & metadata (`syscall/fs.rs`, `syscall/xattr.rs`, `syscall/unix.rs`)**: `open_create_target`, `mkdirat`, `mknodat`, `symlinkat`, `link_overlay`, `unlink_overlay`, `rename_overlay`, `truncate`, `fsync`, `fileattr_ioctl`, `Attrs::Overlay` (`chmod`/`chown`/`utimensat`), `setxattr`/`getxattr`/`listxattr`/`removexattr`/`change_acl`, `create_parent_at`, `unix::{bind_addr, find}`, `Vfs::{overlay_remove, overlay_rename, is_point_in, detach_overlay_point}`.
+- **Sweep & teardown (`vfs/overlay.rs`, `syscall/mount.rs`, `syscall/mod.rs`)**: `post_syscall_sweeps`, `sweep_overlays`, `waits_on_files_only`, `Overlays::{wants_sweep, sweep, orphan}`, `Vfs::{sweep_overlays, collect}`.
 
 ## Data flow / lifecycle
 
-### Mounting
+### Option parsing and mount setup
 
-- mount(2) of type `overlay` follows 6.1's `ovl_parse_opt` and `ovl_fill_super`: options split at
-  unescaped commas, empty ones skipped, unknown ones or missing values `EINVAL`, the last of a
-  repeated one wins; `workdir`, `index` and `volatile` without `upperdir` ignored; conflicting
-  `metacopy`, `nfs_export`, `index`, `redirect_dir` and `userxattr` `EINVAL`, the accepted ones
-  changing nothing else. `lowerdir` is split first at unescaped colons (missing, an empty
-  component or over 500 `EINVAL`). Then upper layer and work directory: both or neither, non-empty,
-  upper not on a read-only mount, both on one mount, neither inside the other (`EINVAL`); without
-  an upper layer at least two lower layers (`EINVAL`); each lower layer then resolves, none inside
-  the upper layer or work directory (`ELOOP`). Each layer resolves from the caller's root and cwd,
-  following links, and must be a store directory on a mount of the caller's namespace with no
-  locked mount under it (`EINVAL`, also for synthetic or overlay directories;
-  `clone_private_mount`'s checks). The work directory gets an empty `work` (mode 0, the
-  mounter's; an old one removed) that nothing uses: copy-up builds in place in one store
-  transaction. An instance keeps the tmpfs instances its layers are in from being collected.
-- Without an upper layer it is read-only as a filesystem (`sb_readonly`): `ro` in mountinfo's
-  superblock options (the mount's own flags as given), read-only in `/proc/<pid>/mounts` and
-  statfs; every change is `EROFS` after creation's `EEXIST`, also through a bind remounted
-  read-write, and remounting it read-write is `EROFS`. Superblock options are `lowerdir`,
-  `upperdir`, `workdir` as given, then what differs from 6.1's defaults (`ovl_show_options`;
-  `xino` parsed, never shown), escaped as `seq_show_option` does.
+- `Options::parse_with_pinned_paths` splits unescaped commas (`split_escaped`) taking the last scalar value (`override_creds` or unknown keys -> `EINVAL`; `verity=on|require` -> `EOPNOTSUPP`). `lowerdir=` (`split_lowerdir`) splits on unescaped `:`, starts data-only layers after `::`, forbids regular layers after data-only layers, and caps combined depth below `MAX_STACK = 500`. `lowerdir+` / `datadir+` (`append_layer`) consume pinned `LayerPaths` from `fsconfig` (preserving literal colons) and forbid mixing with `lowerdir=`. Missing `upperdir` clears `workdir`/`index`/`volatile`; `metacopy`/`redirect_dir`/`nfs_export`/`index`/`userxattr` conflicts return `EINVAL`.
+- `Options::validate_layers` is invoked separately by `overlay_layers` (allowing incremental `fsconfig` option entry) to enforce `>= 1` regular lower, `>= 2` combined layers when lower-only, and `metacopy=on` when `data` is non-empty. `Options::show` octal-escapes special chars via `escape_option`, omitting `xino` and `verity`.
+- `overlay_layers` resolves writable `upper`, same-mount disjoint `work` (`!under`), and `Node::Store` directories (`check_mnt`, `!has_locked_children`) for all `lower` and `data` layers (`Node::Overlay` layers are rejected with `EINVAL`), pins tmpfs devices in order (`upper, work, lower, data`), rejects any `lower` or `data` layer `under` `upper` or `work` (`ELOOP`), and recreates `work/work` with mode `0` and `(fsuid, fsgid)` outside tmpfs quota accounting. In `create_mount`, `plan_attach` runs before `overlay_layers` for path mounts (`fsconfig(CMD_CREATE)` creates an anonymous mount attached later). `Vfs::new_overlay` constructs root `OvlNode` with all `lower` roots attached without checking root `opaque=y`. Lower-only superblocks include `MS_RDONLY` in `Vfs::sb_flags` and reject non-readonly `reconfigure_super` with `EROFS`.
 
-### Lookup and node lifetime
+### Merged lookup, whiteouts, opacity, and origin handles
 
-- Lookup (`ovl_lookup`): the upper inode, then each lower directory merged into the parent; a
-  whiteout (char 0:0) is `ENOENT`; a non-directory ends the search and hides what is below a
-  directory; an opaque directory (`trusted.overlay.opaque` = `y`, or `user.overlay.opaque` with
-  `userxattr`, in any layer) ends it after itself. One directory and name give one node, its
-  inodes refreshed on each lookup. An upper origin handle encodes `OVL`, version 1 and a little-endian
-  lower store inode. On a cache miss the inode must be older than the upper, live, of the same type
-  and under a mounted lower root. A non-directory must have one lower link. Invalid handles are ignored.
-  Mounts inside a layer are not seen through the overlay.
-- Node lifetime: active nodes stay cached while referenced; unused live nodes and removed nodes are
-  reclaimed by `sweep_overlays` at the end of a syscall. A removed name (unlink, rmdir, a replacing
-  rename) makes it an orphan no lookup finds; once 1024 orphans gather (then twice as many as the
-  last sweep left), or once total cached nodes exceed `NODES_MAX` (16384; backing off with at least
-  25% / `NODES_HEADROOM` above remaining live nodes when the pinned working set exceeds
-  `NODES_MAX`), `sweep_overlays` runs:
-  - an orphan goes, with every node below it, unless it or a node below is held (`Hold`), is a
-    process's root or cwd, a mount's root, point or recorded file-mount directory (`Mount::at`,
-    `Mount::root_at`, detached ones too via `Vfs::mount_nodes`), watched by inotify, or was
-    removed at or after another thread's syscall began — unless that syscall waits only on files it
-    holds (`waits_on_files_only`: I/O, polls, child and signal waits, sleeps, futexes, locks,
-    receives and accepts, fcntl, ioctl, fsync, copy_file_range, IPC, AIO events), as
-    `kernel/process` numbers syscalls;
-  - when total cached nodes still exceed `NODES_MAX`, unused live leaf nodes are evicted
-    least-recently-used down to `NODES_TARGET` (12288) and detached from their parent's `children`,
-    keeping instance roots, all kept/held/orphan nodes, any node touched at or after `oldest`
-    (every `Overlays::node`/`node_mut`/`add_node` stamps `touched`; `open_overlay` also holds a
-    scoped `Hold` on the node and its original overlay parent across lease breaks and FIFO opens),
-    all ancestors of pinned nodes and surviving orphan subtrees; `Instance::origins` preserves copied-up upper-to-lower inode numbers
-    across eviction for both `stat` and `readdir` while mounted.
-  A sweep gives up for the round when a task's resources or the inotify registry are borrowed. An
-  instance and its nodes go in `kernel/mount`'s `collect` once it has no mount. After an
-  executable's name is removed, opening its procfs exe link reads the pinned host file and keeps
-  the overlay node for metadata and locks. Write opens and truncation still check the mount and
-  executable.
+- `Overlays::lookup` probes `d.upper` first: a whiteout (`S_IFCHR && rdev == 0`) yields `ENOENT`; otherwise `instance.origin` resolves/caches any origin handle and `stop = !st.is_dir() || opaque(c)` stops descent on non-directories or `<prefix>opaque == "y"` (`PrivateXattr::Opaque`, cached in `instance.opaque`). If `!stop`, it scans `d.lower` topmost-first, breaking on whiteout, pushing at most one non-directory when `upper.is_none() && lower.is_empty()`, and stopping after any `opaque` directory.
+- Hits in `d.children` refresh `upper`/`lower`/`origin`/`seen`; misses allocate monotonic `OvlId` via `add_node` (triggering `VFS_OVERLAY_SWEEP` when `nodes.len() > nodes_sweep_at.max(16384)`). Every `node`/`node_mut`/`add_node` call stamps `touched = SYSCALLS`, whereas `real_of`, `linked`, and `sweep` read `nodes` without updating `touched`.
+- Origin handles write `ORIGIN_V1` (`"OVL\x01"`, 12 B) for persistent lowers or `ORIGIN_EPHEMERAL_V1` (`"OVL\x02"`, 28 B carrying `Store::ephemeral_id()`) for ephemeral lowers. `decode_origin` rejects `lower == 0`, `lower == upper`, or `lower > upper` when persistence matches (catching `lower >= upper` across equal-ephemerality inodes). `Instance::validate_origin` verifies `st.kind() == kind`, `st.is_dir() || st.nlink == 1`, and `store.parent` ascent to `lower_roots`, caching `Absent`/`Invalid`/`Valid(Ino)` in `instance.origins`.
+- `Overlays::stat` sets `st.nlink = 1` on merged directories and `st.ino = n.origin` when present, while `node_stat` / `file_stat_attrs` use `real()` for `tmpfs_stat_blocks`, `inode_flags`, and `btime_ns`. `Overlays::readdir` checks `instance.impure` on `d.upper`, merges `d.upper` then `d.lower` into a name-sorted `BTreeMap`, suppresses whiteouts, and resolves `shown_ino` via `d.children` or `instance.origin` when impure/cold. `getdents64` prepends `.` and `..`; `statfs_of` reports `OVERLAYFS_SUPER_MAGIC` using `vfs.store().fs_stats()` even when `upper` is a quota-limited tmpfs.
 
-### readdir, stat and xattrs
+### Copy-up, backing isolation, and tmpfs accounting
 
-- readdir merges the layers' entries sorted by name (even from one layer), the highest layer's
-  entry per name, whiteouts hiding names below, each inode number the one stat shows. Stat is the
-  topmost inode's with the overlay's device number and the inode number of the lower inode a
-  directory, or a file with one lower link, was copied up from. In impure upper directories, including
-  merged ones, readdir resolves upper entries from cached or persisted origins. A cold listing also
-  checks entries in an unmarked directory. Additional upper hard links retain the same number. A merged directory
-  reports one link. Reads, readlink, exec, search permission and xattr reads use the topmost
-  inode; the overlay's own attributes (`trusted.overlay.*`, `user.overlay.*` with `userxattr`) are
-  `EOPNOTSUPP` to get or set (`ovl_own_xattr_get`/`_set`) and hidden from listings. statfs reports
-  overlayfs's magic with the store's capacity, even with the upper layer on a tmpfs.
+- **Admission & isolation (`copy_up`, `rehome`, `follow_copy_up`)**:
+  - Snapshots `overlay_uncopied_chain` beforehand when `inotify::active(k)`.
+  - For regular files with `CopyUp::All`, checks `mm.writably_maps(host.dev, host.ino)` across `k.tasks` and `vfs.store().host_writing(lower)`: if either holds, downgrades to `CopyUp::Copied` (`share = false`).
+  - Calls `overlay_upper_charged(vfs, o, actual)`, then emits upper-layer `IN_CREATE` events via `overlay_copy_up_events`. When `share` remained true and writable `cow: false` open descriptions exist on `lower`, calls `rehome` to reopen them read-only while held (`OpenFile::retired`, `cow = writable && held`, clearing executable cache). Existing overlay fds lazily migrate on I/O, `lseek`, `stat`, `fsync`, `mmap`, and `F_SETLEASE` via `follow_copy_up`, retaining the replaced lower handle in `OpenFile::ovl_lower`. `fsync` catches `ENOENT` from `follow_copy_up` and syncs the retained `fd` via `durable(cx, false)` (WAL sync).
+- **Recursive transaction (`Overlays::upper_of`)**:
+  - Recursively copies missing parents first (one `store.transaction` per ancestor) and sets `record_origin = st.is_dir() || st.nlink == 1`.
+  - In a `store.transaction`, creates the upper inode, populates regular files via `Store::try_share` (returning `Ok(false)` -> byte copy on ephemeral endpoints, linkable `O_TMPFILE` `dst`, or `flock` `EWOULDBLOCK`) or `copy_object` (`NoData` stays empty), copies non-private xattrs and `st.flags`, writes `Origin`, calls `Instance::mark_impure(s, dir)` (which deletes `dir` from `instance.impure` inside the transaction before `upper_of` inserts `true` post-commit), and restores timestamps.
+  - Updates `n.upper`, `n.origin`, clears `n.lower` only for non-directories (directories retain `n.lower`), and sets `instance.opaque` (`upper -> false`) for directories.
+- **Tmpfs accounting (`overlay_upper_charged`, `mapped_tmpfs_dev`)**:
+  - `overlay_upper_tmpfs_dev` inspects `*inst.pins.first()` when `upper` walks to a detached store root. `mapped_tmpfs_dev` resolves `parent.upper`/`parent.lower` layer directories, `tmpfs.unlinked`, or store root for overlay `mmap`s.
+  - When `upper` is on tmpfs, `overlay_upper_charged` overrides `CopyUp::All` -> `Copied` if `vfs.tmpfs_copy_pages` finds `tmpfs_file_ranges` (counting non-hole pages in `0..st.size` via `file.data` + `seek_holes`, excluding unwritten `KEEP_SIZE` reservations), runs `vfs.tmpfs_check` **before** `vfs.overlay_upper`, clones `r.data` runs via `vfs.tmpfs_copy_mapped_data` when `!NoData`, and calls `vfs.tmpfs_charge` **after** `overlay_upper`.
 
-### Copy-up
+### Open, metadata, creation, removal, rename, and inotify ordering
 
-- Copy-up (`Overlays::upper_of`, `ovl_copy_up`): parents first, then the node as its topmost lower
-  inode is (directory; regular file sharing the lower object, as 6.1 clones with reflink; symlink;
-  special file), with mode (set-id bits too), owner, inode flags, non-overlay attributes and times in one store
-  transaction. For a directory or a singly linked lower file it also writes `trusted.overlay.origin`
-  on the upper and `trusted.overlay.impure=y` on the parent before restoring its times. Both use
-  `user.overlay.*` with `userxattr`. Sharing marks both inodes held, so a later write
-  open of either first gives it an object of its own. The syscalls copy up through
-  `syscall::fs::copy_up`, which, as `try_share` does, copies a regular file's data instead
-  (`CopyUp::Copied`) when a writable shared mapping or the Files app could write the lower object in
-  place. A tmpfs upper also copies a lower inode with tracked tmpfs pages. It carries over
-  instantiated pages within EOF and leaves unused reservations in the lower layer. The store also falls
-  back to copying if either object carries a store mapping pin,
-  including a read-only mapping in another kernel. After sharing it rehomes the lower file's descriptions open for writing (`cow`); a rename
-  copies up the files it moves that way first. A non-directory then forgets its lower inodes; a
-  copied-up directory keeps them and stays merged (one link, rename `EXDEV`). A file opened with
-  `O_TRUNC` or truncated to 0 is copied without data. chmod, chown, utimensat (`Attrs::Overlay`),
-  setxattr, removexattr, truncate and write opens check `EROFS` and permission on what the overlay
-  shows (the last two also check `ETXTBSY` against the backing inode and the running overlay node across copy-up), copy up only then, and
-  change the upper inode. utimensat by fd goes by number, never through the open (possibly lower)
-  object.
+- **`open_overlay` & `ExeFile::ovl`**: Takes `Hold` on self (and optional parent dir) before BKL release. Writable/truncating `S_IFREG` opens run `check_overlay_write` (`EROFS` -> `open_permission` -> `O_NOATIME` -> `O_DIRECTORY` -> `executing_overlay` `ETXTBSY`), break leases on `overlay::key(o)`, and call `copy_up` (`NoData` if `O_TRUNC`, else `All`). `open_path_with` sets `OpenFile::ovl`, `OpenFile::mnt`, `Hold` (self + parent), giving `Node::Overlay` precedence in `OpenFile::node` and keying locks/leases on `overlay::key(o)`. `execve` populates `ExeFile::ovl` (`node = None`); `/proc/<pid>/exe` and `/proc/<pid>/fd/<n>` preserve overlay identity (falling back to `OpenExe`/`OpenFd` when unlinked).
+- **Metadata & xattrs**: `truncate`, `fileattr_ioctl` (`FS_IOC_SETFLAGS`), `Attrs::Overlay` (`chmod`/`chown`/`utimensat`), `setxattr`, `removexattr`, and `change_acl` validate all permissions, capabilities (`CAP_LINUX_IMMUTABLE`, `FileCaps::valid_xattr` + `CAP_SETFCAP` + `xattr_to_store` before `copy_up`), and lower `ACL_ACCESS` presence before copying up (`CopyUp::NoData` on `truncate(..., 0)`, else `CopyUp::All`). `listxattr` strips `ovl.is_private_xattr`, and `readable_ino` rejects the active private prefix (`user.overlay.*` when `userxattr == true`, `trusted.overlay.*` when `false`) with `EOPNOTSUPP`.
+- **Create, link, AF_UNIX bind**: `may_create_overlay` checks `MAY_EXEC`, `has_child`, `EROFS`, `may_add_name`; `mknodat` blocks explicit `0:0` whiteouts (`EPERM`). `prepare_create_dir` / `create_parent_at` run `check_overlay_create_tmpfs` (whiteout-aware) and `create_dir` (`overlay_upper_charged`). `create_in` atomically unlinks any upper whiteout and sets `<prefix>opaque = y` on new directories replacing a whiteout (`tmpfs_reserve_name`/`tmpfs_created_name` charge 0 inodes on whiteout replacement). `link_overlay` copies up source (`All`) and marks `impure` when the source has an origin. `open_tmpfile` returns `EOPNOTSUPP`.
+- **Unlink, rename & mount detachment**: `unlink_overlay` and `rename_overlay` validate `is_point_in` (`EBUSY`), snapshot/apply `OverlayTmpfsOp`, copy up moving files/exchange peers, write mounter-owned whiteouts when `lower_has` exists (forbidding moving non-empty-lower directories with `EXDEV`), update `impure`/`opaque`, call `forget_upper` on `rmdir || nlink == 0`, push removed/overwritten `OvlId`s via `orphan`, and run `Vfs::detach_overlay_point` (marking `root_gone` and detaching child mounts while setting `VFS_COLLECT_PENDING`).
+- **Inotify ordering**: Every mutating hook (`open_events` create, `copy_up`, `created_events`, `link_overlay`, `unlink_overlay`, `rename_overlay`, `Attrs` `event_dentry`/`event_fd`) emits upper-store notifications (`IN_CREATE`, `IN_ATTRIB`, `IN_DELETE`, `IN_MOVED_*`, `unlinked`/`renamed`/`deleted`) *before* `overlay::key(o)` notifications. Open/I/O/`truncate`/`ftruncate` and copied destination parents in `create_dir` notify only the overlay key (`Opened` holds one inode key).
 
-### Creating, removing and renaming
+### Post-syscall sweep, LRU eviction, and instance teardown
 
-- Creating (`may_create_overlay`, `check_overlay_create_tmpfs`, `create_dir`, `create_in`):
-  permissions, `EEXIST`, trailing slash, whiteout/`CAP_MKNOD` and upper-layer tmpfs room are
-  checked before copying up parent directories, so refused creations leave parents uncopied. Then
-  the directory is copied up (charging upper-layer tmpfs when applicable via
-  `overlay_upper_charged`), a whiteout of the name does not count as existing and is replaced in
-  the same transaction (net zero tmpfs inodes), and a directory made in its place is opaque
-  (`ovl_create_over_whiteout`); this covers open with `O_CREAT` (the new file is the overlay's
-  node, so it locks with later opens), mkdir, mknod, symlink, link (the file copied up and linked
-  there) and AF_UNIX bind (connect finds the upper inode). mknod of a whiteout through an overlay
-  is `EPERM` (`ovl_mknod`).
-- Removing (`unlink_overlay`, `Overlays::remove`; do_unlinkat's and do_rmdir's order, `may_delete`
-  on what the overlay shows, a mount of the caller's namespace on it — including on a bind mount of
-  the same overlay via `Vfs::is_point_in` — `EBUSY`, rmdir of a directory
-  not shown empty `ENOTEMPTY`): upper-layer tmpfs room for parent copy-up and any new whiteout is
-  checked before removal and charged/refunded afterwards (keeping unlinked-open regular files
-  charged until close); the upper inode goes with the whiteouts left in a directory, a whiteout
-  owned by the mounter replaces it when a lower layer has the name, and `Vfs::overlay_remove`
-  detaches other namespaces' mounts on the removed node (`Vfs::detach_overlay_point`, also marking
-  mounts rooted at it `root_gone`).
-- Renaming (`rename_overlay`, `Overlays::rename`; may_rename's checks on what the overlay shows,
-  mount points `EBUSY`, then `ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY` on the merged
-  view): a directory with lower layers (merged or lower only) is `EXDEV` (6.1 without
-  `redirect_dir`; with `RENAME_EXCHANGE` the destination too), so tools fall back to copying;
-  otherwise both sides are copied up and renamed in the upper layer (with upper-layer tmpfs
-  accounting for parent copy-ups, replaced entries and whiteouts), a whiteout at the new name or
-  left in a replaced directory is removed first, a whiteout is left at the old name when a lower
-  layer has it, a directory moved into a merged one becomes opaque (with exchange, the other
-  too). Link and cross-directory rename mark the receiving upper directory impure in the namespace
-  transaction when the incoming inode has an origin, including the reverse move in an exchange.
-  `Vfs::overlay_rename` detaches other namespaces' mounts on an overwritten destination
-  (`Vfs::detach_overlay_point`) while mounts on the renamed source follow its moved node.
-
-### Opening
-
-- Opening goes through `open_store_with` on the topmost inode; a directory stays an overlay node
-  for getdents, fchdir and `*at` calls. Regular files, devices, FIFOs and `O_PATH`
-  descriptors with a pinned backing file record the node in
-  `OpenFile::ovl`, so `OpenFile::node`, fchmod-like calls and `/proc/<pid>/fd` give the overlay
-  node; fstat of a regular file shows the node's inode number, and of a device or FIFO shows the
-  overlay node's stat and device (`overlay_stat` and `dev_of`, consistent with `stat` across
-  copy-up). `O_DIRECT` is decided by the mount's filesystem, so overlay files pass it even with
-  the upper layer on a tmpfs. A file opened before its copy-up switches to the upper object on its
-  next read, fstat, lseek, copy out or `mmap` (`follow_copy_up`, matching 6.1's `ovl_real_fdget`
-  and `ovl_mmap` calling `ovl_realfile`; a writable one marked `cow` while the upper file is held),
-  keeping the lower object open until close (`OpenFile::ovl_lower`); `mmap` also unshares a
-  copied-up upper object through `mapping_object` / `make_private` before mapping, while a mapping
-  already created before copy-up keeps the lower object isolated (its store mapping pin forces
-  copy-up to copy instead of sharing). Both locks (`lock_ino`) and leases (`lease::key_of`) key on
-  the overlay node (`overlay::key`), with write opens and truncations breaking leases before
-  copy-up. Writes, truncations, fallocate and copy-ups whose upper layer is on tmpfs
-  (`backing_tmpfs_dev`) are checked and charged against that tmpfs instance.
+- `post_syscall_sweeps` runs `collect_released` (invoking `Vfs::collect`), `collect_ipc`, and `sweep_overlays` before `InSyscall` drops (syscalls `exit`, `exit_group`, `rt_sigreturn` bypass `post_syscall_sweeps`).
+- `sweep_overlays` skips if `!wants_sweep()`, skips `cx.task` when computing `oldest` across other BKL-active tasks whose syscall fails `!waits_on_files_only(nr)`, gathers `keep` from tasks' `fs.{root, cwd}`, `vfs.mount_nodes()` (attached + detached mounts), and `k.inotify.watched()` (`overlay::of_key`), and defers cleanly if any `res`, `fs`, or `k.inotify` is already mutably borrowed.
+- `Overlays::sweep`:
+  - **Orphan phase**: Retains orphan subtrees touching `keep`, `Hold::snapshot()`, or `removed_at >= oldest`, deleting unreferenced subtrees from `nodes` and doubling `sweep_at`.
+  - **LRU phase** (when `nodes.len() > NODES_MAX = 16384`): Pins `keep`, `held`, surviving `orphans`, instance roots, `n.touched >= oldest`, their ancestors, and surviving-orphan descendants, then evicts unpinned leaves sorted by `(n.seen, id)` down to `NODES_TARGET = 12288`, setting `nodes_sweep_at = 16384.max(live + max(live / 4, 4096))`.
+- **Instance teardown**: `Vfs::collect` scans both `mounts.list` and `&mounts.detached`, removes unreferenced overlay instances via `Overlays::remove_instance(dev)` (`nodes` and `orphans` pruned by `dev`), and unions `ovl.pinned()` from surviving instances into live tmpfs `dev`s before deleting tmpfs instances. `task::exit` runs `collect_unused` (`Vfs::collect`), without running `sweep_overlays`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/vfs`: the walk, creation, attribute changes, readdir, stat and statfs on overlay nodes;
-  `kernel/files`: opening them; `kernel/fileio`: truncating them; `kernel/xattr`: xattr calls on overlay nodes.
-- `kernel/mount`: mount(2) of type `overlay`, `collect`, mountinfo's superblock options.
-- The syscall dispatcher (the sweep at syscall end; `Task::syscall` numbering, `kernel/process`),
-  `kernel/exec` (`ExeFile` holding a program's node), `kernel/inotify` (overlay keys),
-  `kernel/locks` (`lock_ino`), `kernel/unix` (bind and connect through an overlay).
+- `kernel/vfs` (`vfs/mod.rs` lookup, mount creation/remount/detach, `mapped_tmpfs_dev`, `tmpfs_copy_*`, `Vfs::collect`), `kernel/fileio` (open, copy-up, I/O, fsync, stat, getdents64, truncate, chmod/chown/utimensat, mkdir/mknod/symlink/link/unlink/rename, tmpfs accounting), `kernel/xattr` (xattrs and ACLs), `kernel/unix` (`bind_addr` / `find`), `kernel/mm` (`mmap_file` `follow_copy_up` and `mapped_tmpfs_dev`), `kernel/locks` (`F_SETLEASE` `follow_copy_up`), `kernel/process` (`ExeFile::ovl`), `kernel/procfs` (`/proc/<pid>/{exe,fd}`, `mountinfo`, `statmount`, `/sys/module/overlay/parameters`).
 
 ### Outbound
 
-- `kernel/store`: lookups in each layer, one transaction per copy-up, shared objects, whiteouts,
-  xattrs.
-- `kernel/files`: `open_store`; `kernel/fileio`: `prepare_write`; `kernel/vfs`: the tmpfs instances its layers are
-  in.
-- `kernel/mount` (layer checks, `clone_private_mount`'s rules, `mount_nodes`), `kernel/cred` (permission and
-  ownership on what the overlay shows), every task's root and cwd and the inotify registry for the
-  sweep.
+- `kernel/vfs` (`Store` metadata/xattrs/transactions/`try_share`/`host_writing`/`copy_object`/`ephemeral_id`, `Mount`, `tmpfs_*`, `VFS_OVERLAY_SWEEP`/`VFS_COLLECT_PENDING`), `kernel/inotify` (`active`, `dir_event`, `path_event`, `unlinked`, `renamed`, `deleted`, `watched`), `kernel/mm` (`Mm::writably_maps`), `kernel/fd` (`OpenFile`), `kernel/process` (`SYSCALLS`, `InSyscall`), `kernel/cred` (`Cred`).
 
 ## Invariants and gotchas
 
-- An overlay node's store inodes may be in lower layers that must never change, so `Node::ino` is
-  None for it and nothing may turn an overlay file's store inode back into a `Node::Store`: an
-  open file reaches its node through `OpenFile::ovl`, and every change goes through a copy-up
-  (`create_dir`, `Attrs::Overlay`, the overlay's removal and rename); `store_dir` refuses overlay
-  directories (`EXDEV`). A `Node::Store` of an overlay mount and its upper inode is built only
-  inside one call (`create_parent_at`'s result, the tmpfs accounting helpers, `file_stat`,
-  truncate, `may_create`), for mount flags and accounting, and never stored.
-- Overlay nodes live while their names do, and a removed one while anything may use it: every
-  open file naming one must hold it (`OpenFile::hold`, or the kind's node at creation), as
-  `ExeFile` holds a program's, and every other long-lived holder must be in the sweep's scan.
-  Path-based truncate holds its node from the lease break through copy-up. A syscall that carries an
-  unheld overlay node across a BKL release must stay outside `waits_on_files_only`.
+- `Node::ino()` is `None` for `Node::Overlay`; `OvlNode::real()` addresses store state/flags/blocks/btime, while `shown_ino()` / `Overlays::stat()` expose origin-translated `st_ino`.
+- `Instance` private xattr caches (`origins`, `impure`, `opaque`) outlive `OvlNode` LRU sweeps and drop only on `forget_upper` or `remove_instance`.
+- `Instance::mark_impure` evicts `dir` from `instance.impure` inside `store.transaction` and re-inserts `true` only after commit so rollbacks cannot leave stale `true`; conversely, multi-ancestor `upper_of` commits one `store.transaction` per ancestor while `overlay_upper_charged` posts `tmpfs_charge` only once at the end.
+- `Hold` lives in global `HELD`, so identical `OvlId`s (unlikely since `OvlId` never reuses) across `Kernel` instances share hold counts.
+- `node()`/`node_mut()` bump `touched` (`SYSCALLS`) without altering `seen` (LRU), while `real_of`/`linked`/`sweep` read `nodes` without bumping `touched`.
+- `Options::parse` accepts `redirect_dir`, `index`, `nfs_export`, `xino`, `metacopy`, and `data` layers (`datadir+` / `::`), and `overlay_layers` pins `data` tmpfs devices, yet `OvlNode` lookup/readdir ignore `data` layers, `redirect`, and `metacopy`, and `/sys/module/overlay/parameters/redirect_always_follow` always reports `N`.
+- `create_mount` runs `plan_attach` before `overlay_layers`, and `work/work` resets without `tmpfs_check`/`tmpfs_charge`.
 
 ## Confirmed bugs / technical debt
 
-- **Overlay gaps**, one per line:
-  - an overlay cannot be a layer (Linux accepts one as a lower layer);
-  - removed nodes can outlive their last holder while another path syscall runs. The age guard
-    protects `syscall::proc::exec`'s walked node through unlocked ELF loading, sibling-thread waits
-    and close-on-exec FUSE flushes until `ExeFile::new` installs its hold. A relative FUSE create in
-    `open_path_with` can also retain an overlay start directory for the later `display_path` fallback.
-  - the no-BKL stat never serves overlay paths;
-  - each whiteout has its own SQLite character-device inode (0:0) with no host object; Linux can share one.
-  - a lower layer's `trusted.overlay.redirect` is not followed (sysfs reports
-    `redirect_always_follow` as N; nothing Appine runs writes one).
+- **Direct lower-inode reopen via `/proc/<pid>/fd/<n>` (`syscall/fs.rs` `reopen`)**: Reopening an `O_RDONLY` or `O_PATH` overlay fd (`f.ovl.is_some()`) with write flags or `O_TRUNC` checks `check_overlay_write` against `f.regular_backing()` and reopens the host object with write access via `open_store_with` without calling `copy_up` or `follow_copy_up`, mutating/truncating the lower-layer store inode directly.
+- **`Overlays::sweep` intermediate-child pin gap (`vfs/overlay.rs`)**: Surviving-orphan descendant pinning pushes `child` only when `pinned.insert(child)` succeeds; if an intermediate directory is already in `pinned` (e.g. via `touched >= oldest`), descent stops and deeper unpinned leaves remain evictable under the surviving orphan.
+- **`waits_on_files_only` allowlist gaps (`syscall/mount.rs`)**: Blocking syscalls omitted from the closed allowlist (e.g. `futex_wait` 455, `preadv2` 286, `pwritev2` 287) pin `oldest` while blocked without BKL and stall overlay node eviction.
+- **Rename edge-case divergences (`syscall/fs.rs`, `vfs/overlay.rs`)**: `rename_overlay`/`Overlays::rename` accept distinct hard links with matching `real()` before `RENAME_NOREPLACE` (`0` instead of `EEXIST`), copy up lower regular files before checking `RENAME_NOREPLACE`/`ENOTDIR`/`EISDIR`/`ENOTEMPTY`/`EXDEV`, and OR source/dest trailing slashes while checking only `!src_st.is_dir()` (letting `RENAME_EXCHANGE` swap a directory `src` with a non-directory `dst` carrying a trailing `/`).
+- **Other deviations**:
+  - `getdents64` checks removed-directory `ENOENT` only on `Node::Store`, not `Node::Overlay` (`!linked`), and skips `vfs.accessed` on overlay directories.
+  - `statfs_of` always returns `vfs.store().fs_stats()` for overlays even when `upper` is a quota-limited tmpfs.
+  - `unix::bind_addr` calls `create_parent_at` then whiteout-unaware `tmpfs_reserve`/`tmpfs_created` (`+1` inode check/charge on whiteout replacement).
+  - `overlay_layers` checks `under(lower, upper|work)` (`ELOOP`) but not reverse `under(upper|work, lower|data)`, and `work/work` recreation skips tmpfs quota accounting.
+  - `Vfs::new_overlay` omits root-layer `opaque=y` checks.
+  - `setxattr`/`removexattr` check `XATTR_CREATE`/`XATTR_REPLACE`/`ENODATA` after `copy_up`, and `copy_up` runs `rehome` when `try_share` or `overlay_upper_charged` falls back from `All` to `Copied`.
 
 ## Open questions
 
-- None recorded.
-
-## To verify
-
-- The original full mapping used kernel knowledge for its Linux 6.1 comparisons. The lower-link
-  condition in `ovl_getattr` and stale-origin handling in `ovl_check_origin` have since been checked against source.
+None.

@@ -94,8 +94,8 @@ while i < len(buf):
     name = buf[i + 16:i + 16 + size].rstrip(b"\0").decode()
     events.append(name + " " + "|".join(v for k, v in names.items() if mask & k))
     i += 16 + size
-# 6.8 reports a created file opened before its creation, 6.1 after it
-print("\n".join(sorted(events)))
+# Linux 6.12 and Appine report CREATE before OPEN.
+print("\n".join(events))
 '
 umount sm && echo unmounted
 wait

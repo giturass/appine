@@ -14,7 +14,9 @@
 # (Yama lets only an ancestor read them, and the watcher is not one).
 # <skip> is a gtest filter of tests not to run, ':'-separated (empty for none); the cases keep the
 # reason beside each name. The environment variable ONLY, when set, is a gtest filter of the only
-# tests to run. Without the installed suite the case prints that it is missing.
+# tests to run. For the exact cases in GTEST_OPTIONAL_TESTS (colon-separated), a pass and
+# a successful upstream skip with GTEST_OPTIONAL_REASON compare as "ok or unsupported".
+# Without the installed suite the case prints that it is missing.
 #
 # overlayfs_test, and fs_test's OverlayFs tests, run in the starnix-overlay case, with their
 # layers on a tmpfs.
@@ -127,6 +129,18 @@ for bin in "$@"; do
         *"[  SKIPPED ] $t"*) r=skipped ;;
         *"[  FAILED  ] $t"*) r=failed ;;
         *) r="exit $code" ;;
+        esac
+        case ":${GTEST_OPTIONAL_TESTS:-}:" in
+        *":$t:"*)
+            case "$r:$code" in
+            ok:0) r="ok or unsupported" ;;
+            skipped:0)
+                if [ -n "${GTEST_OPTIONAL_REASON:-}" ] && grep -Fxq "$GTEST_OPTIONAL_REASON" gtest.out; then
+                    r="ok or unsupported"
+                fi
+                ;;
+            esac
+            ;;
         esac
         echo "$t $r"
         # A normal gtest run exiting 0 or 1 always prints a result line; when it falls through here

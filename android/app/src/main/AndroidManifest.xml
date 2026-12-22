@@ -6,6 +6,11 @@
     <!-- Networking for guest programs (socket passthrough) and the mirror speed probe at first start -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Android 17 (API 37) blocks local network addresses for apps targeting 37 unless this
+         runtime permission is granted; the guest's sockets are the app's host sockets, so it covers
+         programs that reach a LAN peer (ping, ssh, SMB, a LAN package mirror) -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
     <!-- The default network's routes go into the guest's routing table (design doc §10) -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
@@ -49,6 +54,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+                android:name=".DisplayActivity"
+                android:label="@string/display_title"
+                android:launchMode="singleTop"
+                android:theme="@style/Theme.Appine.Terminal"
+                android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
+                android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
+                android:exported="false"
+                />
 
         <activity
                 android:name=".SettingsActivity"

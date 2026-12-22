@@ -1,7 +1,7 @@
 # Agent Instructions
 
 These instructions apply to the whole repository, regardless of the coding agent used.
-See `README.md` for development commands and `android/README.md` for Android-specific setup.
+See `docs/development.md` for development commands and `android/README.md` for Android-specific setup.
 
 ## Language
 

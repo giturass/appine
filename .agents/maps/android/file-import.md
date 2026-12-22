@@ -3,44 +3,44 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/android/file-import.md` for the paired decision history (pre-split decisions D4 and D62 stay in `.agents/decisions/android/terminal.md`).
 >
-> Verified: 2026-11-15 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
+> Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: upstream's cancellable, generation-checked import was left out of the upstream merge; the module stays retired)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: retired the picker, worker, controls and tests in favor of host storage)
 
 ## Responsibilities
 
-`android/file-import` is retired. The terminal file-selection, copy-worker and result-presentation
-implementation has been removed, with no active replacement.
+Retired component. `TerminalFiles.kt`, its picker/result UI, import/cancel tab control,
+localized importer strings and `TerminalFilesTest` are removed. Linux programs access
+host-backed `/sdcard` and `/storage/emulated/0`; Settings manages Android authorization.
+Historical decisions remain in `.agents/decisions/android/file-import.md`.
 
 ## Key types
 
-None.
+None active.
 
 ## Public entry points
 
-None.
+None active.
 
 ## Data flow / lifecycle
 
-None.
+File commands use `kernel/fuse`'s host server and `android/native`'s startup attachment.
+Backup and diagnostic file pickers remain independent.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-None.
+None active.
 
 ### Outbound
 
-None.
+None active.
 
 ## Invariants and gotchas
 
-- Upstream still develops this module (`TerminalFiles.kt`, `TerminalFilesTest.kt`, MainActivity's
-  picker and result block, `TabBarView.setImportState` and the import strings). Merges from
-  upstream drop those parts again; the rest of each upstream change is kept.
-- `Native.browseImport` and its JNI and store implementation come from upstream and stay
-  compiled (`android/native`, `kernel/store`), but no Kotlin code calls them here.
+The DocumentsProvider remains separate and browses the guest store rather than host mounts.
+The registry retains this historical module ID for its decision records.
 
 ## Open questions
 

@@ -16,6 +16,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.RouteInfo
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -23,17 +24,149 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.text.format.Formatter
 import android.util.Log
 import android.widget.Toast
 import io.github.mthli.appine.TerminalService.Companion.POLL_MS
 import io.github.mthli.appine.TerminalService.Companion.SAVE_MS
 import io.github.mthli.appine.TerminalService.Companion.TRIM_DELAY_MS
+import java.io.Closeable
+import java.io.IOException
 import java.text.DateFormat
 import java.text.DecimalFormat
 import java.util.Date
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.concurrent.write
+
+/**
+ * Runs per-start guest configuration around a browser endpoint: fresh imports abort on the first
+ * I/O error and close the endpoint, while existing stores report each failure independently and
+ * close the endpoint whenever its guest configuration could not be written.
+ */
+internal fun <B : Closeable> prepareStartBridge(
+    importing: Boolean,
+    onFailure: (String, IOException) -> Unit,
+    openBridge: () -> B,
+    configure: (B?, (String, IOException) -> Unit) -> Boolean,
+): B? {
+    val handleFailure: (String, IOException) -> Unit = { step, e ->
+        if (importing) throw e
+        onFailure(step, e)
+    }
+    val bridge: B? = try {
+        openBridge()
+    } catch (e: IOException) {
+        handleFailure(BrowserBridge.CONFIG_PATH, e)
+        null
+    }
+    try {
+        if (configure(bridge, handleFailure)) return bridge
+        bridge?.close()
+        return null
+    } catch (e: Throwable) {
+        bridge?.close()
+        throw e
+    }
+}
+
+internal class StartedKernel(
+    val handle: Long, val browser: Closeable?, val booted: Boolean, val gpuAvailable: Boolean,
+    val setupError: String?, val guiAvailable: Boolean = false,
+)
+
+/** Main-thread state shared by kernel handoffs and the wake-lock policy. */
+internal class ServiceLifecycle(private val updateWakeLock: () -> Unit) {
+    var destroyed = false
+
+    /** Import or private kernel setup is in progress. */
+    var starting = false
+
+    /** Restart or replacement has detached the old kernel. Its completion owns any pending exit. */
+    var transitioning = false
+    var booting = false
+    var exiting = false
+
+    fun wantsWakeLock(
+        policy: RunPolicy,
+        machine: Long,
+        switching: Boolean,
+        backup: Boolean = false,
+        isBusy: () -> Boolean,
+    ): Boolean {
+        if (destroyed) return false
+        if (backup) return true
+        val transition = exiting || starting || transitioning || booting
+        return when (policy) {
+            RunPolicy.SLEEP -> false
+            RunPolicy.ALWAYS -> machine != 0L || transition
+            RunPolicy.BUSY -> transition || switching || (machine != 0L && isBusy())
+        }
+    }
+
+    fun completeStart(
+        result: Result<StartedKernel>,
+        shutdown: (Long) -> Unit,
+        started: (StartedKernel) -> Unit,
+        failed: (Throwable) -> Unit,
+        exit: (StartedKernel?) -> Unit,
+    ) {
+        starting = false
+        if (destroyed) {
+            updateWakeLock()
+            result.onSuccess { kernel ->
+                kernel.browser?.close()
+                thread(name = "appine-stop") { shutdown(kernel.handle) }
+            }
+        } else if (exiting) {
+            val kernel = result.getOrNull()
+            kernel?.browser?.close()
+            exit(kernel)
+        } else {
+            result.onSuccess(started).onFailure(failed)
+        }
+    }
+
+    fun completeTransition(distro: Rootfs.Distro?, start: (Rootfs.Distro?) -> Unit, finishExit: (Long) -> Unit) {
+        transitioning = false
+        if (destroyed) {
+            updateWakeLock()
+        } else if (distro == null && exiting) {
+            finishExit(0)
+        } else {
+            // After replacement the store is gone, so even a pending exit must finish the import.
+            start(distro)
+        }
+    }
+
+    fun finishExit(handle: Long, worker: Executor, stop: (Long) -> Unit, onStopped: () -> Unit) {
+        if (destroyed) {
+            exiting = false
+            updateWakeLock()
+            if (handle != 0L) thread(name = "appine-stop") { stop(handle) }
+            return
+        }
+        worker.execute {
+            if (handle != 0L) stop(handle)
+            onStopped()
+        }
+    }
+
+    fun completeExit(
+        hasRestore: Boolean, hasListeners: Boolean,
+        clearTabs: () -> Unit, startOrImport: () -> Unit, stopSelf: () -> Unit,
+    ) {
+        exiting = false
+        updateWakeLock()
+        if (destroyed) return
+        if (!hasRestore) clearTabs()
+        if (hasListeners) startOrImport() else stopSelf()
+    }
+}
 
 /** Guest CPU samples only: app rendering and the service's own polling must not keep it awake. */
 internal class GuestActivity {
@@ -103,6 +236,19 @@ internal class ConsoleTracker(
     /** Takes pending kills together with the epoch at which they were observed. */
     fun take(): Pair<Array<String>?, Long> = synchronized(this) {
         takeKills() to epoch
+    }
+
+    /** Runs [block] under the tracker monitor and returns its result paired with the current epoch. */
+    fun <T> withEpoch(block: () -> T): Pair<T, Long> = synchronized(this) {
+        block() to epoch
+    }
+
+    /**
+     * Runs [query] under the tracker monitor only if [isOwned] holds for the current epoch, so a
+     * console closed and reused concurrently cannot be queried on behalf of the older tab.
+     */
+    fun <T> queryIfOwned(isOwned: (Long) -> Boolean, query: () -> T): T? = synchronized(this) {
+        if (!isOwned(epoch)) null else query()
     }
 }
 
@@ -186,6 +332,46 @@ internal class BackgroundImageTrim(
 }
 
 /**
+ * Defers periodic background tab saves briefly while the visible foreground tab is actively
+ * streaming console output, so taking a scrollback transcript and full snapshot under `Tab.term`
+ * does not stutter live output. Bounded by [maxDeferMs] so continuous non-stop output still
+ * persists periodically.
+ */
+internal class PeriodicSaveGate(
+    private val intervalMs: Long = INTERVAL_MS,
+    private val deferMs: Long = DEFER_MS,
+    private val maxDeferMs: Long = MAX_DEFER_MS,
+) {
+    private var deferredSince: Long = -1L
+
+    /**
+     * Decides what periodic save should do at monotonic [now]: returns `(shouldSave, nextDelayMs)`.
+     * Defers by [deferMs] while [foregroundActive] holds up to [maxDeferMs] from the first
+     * deferral, then forces a save and resets to [intervalMs].
+     */
+    fun onTick(foregroundActive: Boolean, now: Long): Pair<Boolean, Long> {
+        if (foregroundActive) {
+            if (deferredSince < 0L) deferredSince = now
+            if (now - deferredSince < maxDeferMs) return false to deferMs
+        }
+        deferredSince = -1L
+        return true to intervalMs
+    }
+
+    /** Clears any pending deferral once an immediate save or detach ran. */
+    fun reset() {
+        deferredSince = -1L
+    }
+
+    companion object {
+        const val INTERVAL_MS = 60_000L
+        const val DEFER_MS = 5_000L
+        const val MAX_DEFER_MS = 30_000L
+        const val ACTIVE_OUTPUT_MS = 1_000L
+    }
+}
+
+/**
  * The foreground service that holds the guest kernel and all terminal sessions (the android/service
  * map). The sessions' lifecycle hangs on the service, not on an Activity: shells keep running after
  * the Activity is closed. The notification shows the number of sessions and offers "Exit all".
@@ -235,19 +421,34 @@ class TerminalService : Service() {
          */
         fun onSettingsChanged() {}
 
-        /** There is something to tell the user ([takeNotice]): a distro switch failed. */
+        /** There is something to tell the user ([takeNotice]): a backup result or switch failure. */
         fun onNotice() {}
 
         /**
-         * About to restart: the guest's `reboot`, or the execution tier or Vulkan GPU setting
-         * changed in Settings. All sessions have ended; the kernel shuts down and starts again
-         * (followed by [onMachineReady]).
+         * About to restart: the guest's `reboot`, or the execution tier, Vulkan GPU, or graphical
+         * display setting changed in Settings. All sessions have ended; the kernel shuts down and
+         * starts again (followed by [onMachineReady]).
          */
         fun onRestarting() {}
+
+        /** Mapped Wayland toplevel count or active window changed; [openedFirst] marks 0 -> >0. */
+        fun onDisplayWindowsChanged(count: Int, activeId: Long, openedFirst: Boolean) {}
+
+        /** The Wayland compositor committed new scene state and needs a VSync render pass. */
+        fun onDisplayFrameRequested() {}
+
+        /** Focused Wayland surface enabled or disabled `zwp_text_input_v3`. */
+        fun onDisplayImeState(active: Boolean) {}
+
+        /** Focused Wayland client copied UTF-8 text into its clipboard selection. */
+        fun onDisplayGuestClipboard(text: String) {}
 
         /** Exit all: the user chose "Exit all" in the notification, or the guest shut down. */
         fun onExitAll() {}
     }
+
+    /** Something to tell the user ([takeNotice]): a long toast or a confirmation dialog. */
+    data class Notice(val text: String, val toast: Boolean = false)
 
     /**
      * A distro switch in Settings (resetting the rootfs is a switch to the same one): the tarball
@@ -259,6 +460,48 @@ class TerminalService : Service() {
         @Volatile var cancelled = false
     }
 
+    internal enum class BackupKind { EXPORT, IMPORT }
+
+    /** An active guest rootfs export or import running on `appine-backup`. */
+    internal class BackupJob(
+        val kind: BackupKind,
+        val cancelFlag: Long,
+    ) {
+        @Volatile var done = 0L
+        @Volatile var total = 0L
+        @Volatile var bytes = 0L
+        @Volatile var percent = -1
+        @Volatile var finalizing = false
+        @Volatile var cancelled = false
+
+        /** True while the job is still in its cancellable streaming phase. */
+        val canCancel: Boolean get() = !cancelled && !finalizing
+
+        fun updateProgress(done: Long, total: Long, bytes: Long) {
+            this.done = done
+            this.bytes = bytes
+            if (kind == BackupKind.EXPORT) {
+                this.total = total
+                percent = percentage(done, total)
+            } else {
+                percent = percentage(bytes, this.total)
+            }
+        }
+
+        fun enterFinalizing() {
+            finalizing = true
+            percent = -1
+        }
+
+        private fun percentage(num: Long, denom: Long): Int =
+            if (denom > 0) ((num * 100) / denom).toInt().coerceIn(0, STREAM_MAX_PERCENT) else -1
+
+        companion object {
+            /** Streaming caps below 100% until post-stream sync, validation and swap finish. */
+            const val STREAM_MAX_PERCENT = 99
+        }
+    }
+
     inner class LocalBinder : Binder() {
         val service: TerminalService get() = this@TerminalService
     }
@@ -266,7 +509,28 @@ class TerminalService : Service() {
     private val binder = LocalBinder()
     private val main = Handler(Looper.getMainLooper())
     private val notifications = Notifications(this)
-    private val privacyChanged: () -> Unit = { settingsChanged() }
+    private val privacyChanged: () -> Unit = {
+        val m = machine
+        if (m != 0L && !Settings.fileAccess(this)) {
+            runCatching { worker.execute { Native.setTrackChangedDirs(m, false) } }
+        }
+        settingsChanged()
+    }
+
+    /** Prevents queueing duplicate poll closures on [worker] while a prior poll is stalled. */
+    private val pollInFlight = AtomicBoolean(false)
+
+    /**
+     * Native VT handle of [current] (0 when none or unstarted), updated on main and rechecked on
+     * [worker] so queued trims never drop images in or synchronously compress a tab the user
+     * returned to while the worker was backed up.
+     */
+    @Volatile
+    private var activeTabHandle = 0L
+
+    /** Mirrors `!listeners.isEmpty()` for [worker] compression checks when UI returns during trim. */
+    @Volatile
+    private var uiVisible = false
 
     /**
      * Releasing caches and stopping the kernel are done in order on this thread: both take the BKL,
@@ -290,10 +554,13 @@ class TerminalService : Service() {
      * Caches are released only when the UI has been hidden for a while and has not come back
      * ([addListener]).
      */
-    private val trimWhenHidden = Runnable { trimMemory() }
+    private val trimWhenHidden = Runnable { trimMemory(includeCurrent = true) }
 
     /** Tracks inactive background tabs so their Kitty images are trimmed even while the UI stays visible. */
     private val backgroundImages = BackgroundImageTrim()
+
+    /** Defers periodic saves briefly when the foreground tab is actively streaming output. */
+    private val periodicSaveGate = PeriodicSaveGate()
 
     /** Trims background tabs whose grace window in [backgroundImages] has expired. */
     private val trimBackgroundImages = Runnable {
@@ -323,65 +590,79 @@ class TerminalService : Service() {
             val rules = loginRules
             val roots = autoRoots
             Native.bklStall(m)?.let { notifications.stall(m, it) }
-            runCatching {
-                worker.execute {
-                    val lines = Native.takeListens(m)
-                    val (kills, killsEpoch) = tracker?.take() ?: (Native.takeKills(m) to 0L)
-                    val power = Native.takePower(m)
-                    val processes = Native.processes(m)
-                    val changedDirs = Native.takeChangedDirs(m)
-                    changedDirs?.let {
-                        Documents.dirsChanged(this@TerminalService, it)
-                    }
-                    roots?.poll(this@TerminalService, changedDirs)
-                    rules?.poll(this@TerminalService)
-                    val cpu = Native.guestCpuTime(m)
-                    val sampledAt = SystemClock.elapsedRealtime()
-                    main.post {
-                        if (machine != m) return@post
-                        guestActivity.sample(cpu, sampledAt, SystemClock.elapsedRealtime())
-                        updateWakeLock()
-                        lines?.forEach(notifications::listen)
-                        kills?.forEach { reportKill(it, killsEpoch) }
-                        when (power) {
-                            Native.POWER_REBOOT -> restart()
-                            Native.POWER_HALT, Native.POWER_OFF -> exitAll()
-                            // Tabs whose shell has ended do not count (restored ones not shown yet
-                            // do: their shell has not started)
-                            else -> if (sessions.none { it.isRunning } && listeners.isEmpty() && processes == 0) exitAll()
+            if (pollInFlight.compareAndSet(false, true)) {
+                val submitted = runCatching {
+                    worker.execute {
+                        try {
+                            val trackDirs = Settings.fileAccess(this@TerminalService)
+                            val needAutoRoots = roots != null && trackDirs &&
+                                Settings.login(this@TerminalService) == ConsolePty.LOGIN_AUTO &&
+                                Rootfs.isReady(this@TerminalService)
+                            val needLoginRules = rules != null && !rules.isRefreshing
+                            val sampleInputs = needAutoRoots || needLoginRules
+                            val (batch, killsEpoch) = tracker?.withEpoch {
+                                Native.poll(m, trackDirs, sampleInputs)
+                            } ?: (Native.poll(m, trackDirs, sampleInputs) to 0L)
+                            val sampledAt = SystemClock.elapsedRealtime()
+                            if (batch != null) {
+                                if (trackDirs) {
+                                    batch.changedDirs?.let {
+                                        Documents.dirsChanged(this@TerminalService, it)
+                                    }
+                                }
+                                roots?.poll(
+                                    this@TerminalService,
+                                    changedDirs = if (trackDirs) batch.changedDirs else null,
+                                    sampledInputs = batch.loginRuleInputs,
+                                    hasSampledInputs = sampleInputs,
+                                )
+                                if (needLoginRules) {
+                                    rules.poll(
+                                        this@TerminalService,
+                                        sampledInputs = batch.loginRuleInputs,
+                                        hasSampledInputs = true,
+                                    )
+                                }
+                            }
+                            val cpu = batch?.cpuTime ?: -1L
+                            val lines = batch?.listens
+                            val kills = batch?.kills
+                            val power = batch?.power ?: Native.POWER_NONE
+                            val processes = batch?.processes ?: -1
+                            main.post {
+                                if (machine != m) return@post
+                                guestActivity.sample(cpu, sampledAt, SystemClock.elapsedRealtime())
+                                updateWakeLock()
+                                lines?.forEach(notifications::listen)
+                                kills?.forEach { reportKill(it, killsEpoch) }
+                                when (power) {
+                                    Native.POWER_REBOOT -> restart()
+                                    Native.POWER_HALT, Native.POWER_OFF -> exitAll()
+                                    // Tabs whose shell has ended do not count (restored ones not shown yet
+                                    // do: their shell has not started)
+                                    else -> if (sessions.none { it.isRunning } && listeners.isEmpty() && processes == 0) exitAll()
+                                }
+                            }
+                        } finally {
+                            pollInFlight.set(false)
                         }
                     }
-                }
+                }.isSuccess
+                if (!submitted) pollInFlight.set(false)
             }
             main.postDelayed(this, POLL_MS)
         }
     }
 
-    /** Shutting down to exit ([exitAll]). */
-    private var exiting = false
+    private val lifecycle = ServiceLifecycle(::updateWakeLock)
 
     /** The browser endpoint for the current kernel, independent of terminal sessions. */
-    private var browserBridge: BrowserBridge? = null
+    private var browserBridge: Closeable? = null
 
     /** Console-lifetime epoch tracker for the current kernel's kill reports. */
     private var consoleTracker: ConsoleTracker? = null
     private var loginRules: Rootfs.LoginRules? = null
     private var autoRoots: Documents.AutoRootsWatcher? = null
-
-    /**
-     * [onDestroy] has run: a thread that outlives the service (a download) must not
-     * post the ongoing notification again, which would then have no service behind it.
-     */
-    private var destroyed = false
-
-    /** A [start] is running: the rootfs is being prepared or the kernel is starting. */
-    private var starting = false
-
-    /**
-     * [restart] or [replace] has let go of the old kernel and not yet called [start]: the wake lock
-     * stays held, and an [exitAll] meanwhile is finished by them.
-     */
-    private var transitioning = false
 
     /**
      * A distro switch whose download finished while the kernel was restarting (a guest reboot):
@@ -395,6 +676,22 @@ class TerminalService : Service() {
 
     /** Whether the running kernel registered a host GPU renderer. */
     var gpuAvailable = false
+        private set
+
+    /** Whether the running kernel started with Wayland graphical display support. */
+    var guiAvailable = false
+        private set
+
+    /** Number of currently mapped Wayland toplevel windows. */
+    var displayWindowCount = 0
+        private set
+
+    /** Active Wayland toplevel window ID, or 0 when no window is mapped. */
+    var displayActiveWindowId = 0L
+        private set
+
+    /** Whether the focused Wayland surface currently has `zwp_text_input_v3` enabled. */
+    var displayImeActive = false
         private set
 
     /** Why the start failed. */
@@ -412,6 +709,10 @@ class TerminalService : Service() {
     internal var switching: Switch? = null
         private set
 
+    /** An active guest rootfs backup export or import ([startExport], [startImport]). */
+    internal var backup: BackupJob? = null
+        private set
+
     /**
      * The distro switch whose download thread has not finished yet. After cancelling, the thread
      * may still be stuck connecting or reading (for at most one timeout), and no new download
@@ -421,7 +722,7 @@ class TerminalService : Service() {
     private var downloader: Switch? = null
 
     /** Something to tell the user that has not been told yet ([Listener.onNotice]). */
-    private var notice: String? = null
+    private var notice: Notice? = null
 
     /**
      * The next tab's [VtSession.id], counting up from the clock, so a notification still shown
@@ -435,7 +736,6 @@ class TerminalService : Service() {
     /** The `PARTIAL_WAKE_LOCK` held while keeping running with the screen off. */
     private var wakeLock: PowerManager.WakeLock? = null
     private val guestActivity = GuestActivity()
-    private var booting = false
 
     /** The tabs. */
     internal val sessions = mutableListOf<VtSession>()
@@ -468,6 +768,7 @@ class TerminalService : Service() {
         set(value) {
             val previous = field
             field = value
+            activeTabHandle = value?.tab ?: 0L
             value?.let(notifications::cancelTab)
             value?.takeIf(::inFront)?.statusSeen()
             if (previous !== value) {
@@ -482,6 +783,10 @@ class TerminalService : Service() {
      * screens go to their views directly.
      */
     private val sessionEvents = object : VtSession.Events {
+        override fun onStarted(session: VtSession) {
+            if (session === current) activeTabHandle = session.tab
+        }
+
         override fun onTitleChanged(session: VtSession) {
             each { it.onSessionsChanged() }
         }
@@ -540,15 +845,22 @@ class TerminalService : Service() {
     }
 
     /**
-     * Tabs are saved every [SAVE_MS] while the kernel runs, and at once when the UI is hidden or
-     * memory is short. Already-trimmed background tabs are also re-trimmed here so unseen tabs
-     * emitting new Kitty images stay capped.
+     * Tabs are saved every [SAVE_MS] while the kernel runs (briefly deferred via [periodicSaveGate]
+     * while the visible foreground tab is actively streaming output), and at once when the UI is
+     * hidden or memory is short. Already-trimmed background tabs are also re-trimmed here so unseen
+     * tabs emitting new Kitty images stay capped.
      */
     private val periodicSave = object : Runnable {
         override fun run() {
-            dropImagesForIds(backgroundImages.trimmedIds())
-            saveTabs()
-            main.postDelayed(this, SAVE_MS)
+            val activeTab = if (listeners.isNotEmpty()) current?.tab?.takeIf { it != 0L } else null
+            val streaming = activeTab != null &&
+                VtNative.recentlyActive(activeTab, PeriodicSaveGate.ACTIVE_OUTPUT_MS)
+            val (shouldSave, nextDelay) = periodicSaveGate.onTick(streaming, SystemClock.elapsedRealtime())
+            if (shouldSave) {
+                dropImagesForIds(backgroundImages.trimmedIds())
+                saveTabs()
+            }
+            main.postDelayed(this, nextDelay)
         }
     }
 
@@ -599,9 +911,10 @@ class TerminalService : Service() {
         // Tabs whose shell has ended stay open but are not running
         val n = sessions.count { it.isRunning }
         val sw = switching
-        val error = startError.takeIf { !exiting && machine == 0L && progress == null }
+        val bk = backup
+        val error = startError.takeIf { !lifecycle.exiting && machine == 0L && progress == null }
         val state = when {
-            exiting -> getString(R.string.stopping)
+            lifecycle.exiting -> getString(R.string.stopping)
             machine == 0L && progress != null -> progress
             error != null -> getString(R.string.start_failed_title)
             n == 0 && machine != 0L -> getString(R.string.background_running)
@@ -617,8 +930,22 @@ class TerminalService : Service() {
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(null, getString(R.string.exit_all), exit).build())
-        if (sw != null) {
+        if (bk != null) {
+            if (!privacyEnabled) {
+                val pct = bk.percent
+                if (pct in 0..100) {
+                    builder.setProgress(100, pct, false)
+                } else {
+                    builder.setProgress(0, 0, true)
+                }
+            }
+            if (bk.canCancel && !lifecycle.exiting) {
+                val cancel = Notifications.serviceAction(this, 4, ACTION_CANCEL_BACKUP)
+                builder.addAction(Notification.Action.Builder(null, getString(R.string.backup_cancel), cancel).build())
+            }
+        }
+        builder.addAction(Notification.Action.Builder(null, getString(R.string.exit_all), exit).build())
+        if (bk == null && sw != null) {
             // A distro switch download: progress on the second line, cancellable from the
             // notification
             val cancel = Notifications.serviceAction(this, 2, ACTION_CANCEL_SWITCH)
@@ -628,7 +955,7 @@ class TerminalService : Service() {
             }
             builder.addAction(Notification.Action.Builder(null, getString(R.string.cancel_download), cancel).build())
         }
-        if (!exiting) {
+        if (!lifecycle.exiting) {
             val toggle = Notifications.serviceAction(this, 3, ACTION_TOGGLE_KEEP_AWAKE)
             val label = getString(Settings.nextRunPolicy(this).label)
             builder.addAction(Notification.Action.Builder(null, label, toggle).build())
@@ -637,7 +964,7 @@ class TerminalService : Service() {
     }
 
     private fun updateNotification() {
-        if (destroyed) return
+        if (lifecycle.destroyed) return
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
     }
 
@@ -675,35 +1002,58 @@ class TerminalService : Service() {
      * was killed in, or that failed, the same distro again, its download reused when it is still
      * in the cache.
      */
-    private fun startOrImport() = start(if (Rootfs.isReady(this)) null else Rootfs.importing(this))
-
-    private class StartedKernel(
-        val handle: Long, val browser: BrowserBridge, val booted: Boolean, val gpuAvailable: Boolean,
-        val setupError: String?,
-    )
+    private fun startOrImport() {
+        Rootfs.recoverSwap(this)
+        start(if (Rootfs.isReady(this)) null else Rootfs.importing(this))
+    }
 
     /** Owns the new handle and browser endpoint until both can be handed to the main thread. */
-    private fun startKernel(tier: Int, gpu: Boolean, importing: Boolean): StartedKernel {
-        val browser = BrowserBridge { url ->
-            machine != 0L && !destroyed && listeners.any { it.onOpenUrl(url) }
-        }
+    private fun startKernel(tier: Int, gpu: Boolean, gui: Boolean, importing: Boolean): StartedKernel {
+        val store = Rootfs.store(this).path
+        val distro = Rootfs.installed(this) ?: Rootfs.Distro.ALPINE
+        var openRcDone = false
+        val browser = prepareStartBridge(
+            importing = importing,
+            onFailure = { step, e ->
+                Log.w(TAG, "cannot prepare $step; continuing startup", e)
+                Diagnostics.record("Per-start configuration skipped ($step):\n${Log.getStackTraceString(e)}")
+            },
+            openBridge = {
+                BrowserBridge { url ->
+                    machine != 0L && !lifecycle.destroyed && listeners.any { it.onOpenUrl(url) }
+                }
+            },
+            configure = { bridge, onFailure ->
+                val prep = Rootfs.prepareStart(
+                    context = this,
+                    store = store,
+                    distro = distro,
+                    gpu = gpu,
+                    gui = gui,
+                    browserConfiguration = bridge?.configuration,
+                    importing = importing,
+                    onFailure = onFailure,
+                )
+                openRcDone = prep.openRcDone
+                prep.browserReady
+            },
+        )
         var handle = 0L
         try {
-            Rootfs.ensureBrowser(this, browser.configuration)
-            Rootfs.updateProfile(this)
-            val store = Rootfs.store(this).path
             // Exclude DocumentsProvider opens while the kernel opens the store.
-            handle = Rootfs.access.write { Native.start(store, tier, gpu) }
+            handle = Rootfs.access.write { Native.start(store, tier, gpu, gui) }
             val gpuAvailable = gpu && Native.hasGpu(handle)
+            val guiAvailable = gui && Native.hasGui(handle)
             var setupError: String? = null
-            val booted = Rootfs.installed(this) == Rootfs.Distro.ALPINE && Rootfs.ensureOpenRc(this, handle, store) { e ->
-                if (importing) throw e
-                Log.w(TAG, "OpenRC setup will retry at the next start", e)
-                setupError = e.message ?: e.toString()
-            }
-            return StartedKernel(handle, browser, booted, gpuAvailable, setupError)
+            val booted = distro == Rootfs.Distro.ALPINE && !openRcDone &&
+                Rootfs.ensureOpenRc(this, handle, store) { e ->
+                    if (importing) throw e
+                    Log.w(TAG, "OpenRC setup will retry at the next start", e)
+                    setupError = e.message ?: e.toString()
+                }
+            return StartedKernel(handle, browser, booted, gpuAvailable, setupError, guiAvailable)
         } catch (e: Throwable) {
-            browser.close()
+            browser?.close()
             if (handle != 0L) Native.stop(handle)
             throw e
         }
@@ -714,45 +1064,35 @@ class TerminalService : Service() {
      * already be deleted).
      */
     private fun start(distro: Rootfs.Distro?) {
+        if (lifecycle.destroyed) return
         startError = null
-        starting = true
+        lifecycle.starting = true
         updateWakeLock()
         if (distro != null) preparing(getString(R.string.preparing, distro.label))
         val tier = tier
         val gpu = gpu
+        val gui = gui
         thread(name = "appine-start") {
             val result = runCatching {
                 if (distro != null) {
                     Rootfs.prepare(this, distro, startMirrorProbes = Rootfs::probeMirrors, progress = { done, total ->
                         val text = getString(R.string.downloading, distro.label, done shr 20, total shr 20)
-                        main.post { preparing(text) }
+                        main.post { if (!lifecycle.destroyed) preparing(text) }
                     })
                 }
-                Rootfs.ensureNetworkConfig(this)
-                Rootfs.ensureContainersConfig(this)
-                Rootfs.ensureLoginTools(this)
-                Rootfs.ensureBashStartup(this)
-                if (gpu) Rootfs.ensureGpuCommand(this)
-                startKernel(tier, gpu, importing = distro != null)
+                startKernel(tier, gpu, gui, importing = distro != null)
             }
             main.post {
-                starting = false
-                if (destroyed) {
-                    result.onSuccess { kernel ->
-                        kernel.browser.close()
-                        thread(name = "appine-stop") { Native.shutdown(kernel.handle) }
-                    }
-                    return@post
-                }
-                if (exiting) {
-                    // OpenRC setup may already have booted this kernel.
-                    progress = null
-                    val kernel = result.getOrNull()
-                    kernel?.browser?.close()
-                    finishExit(kernel?.handle ?: 0L, booted = kernel?.booted == true)
-                    return@post
-                }
-                result.onSuccess(::started).onFailure { startFailed(distro, it) }
+                lifecycle.completeStart(
+                    result,
+                    shutdown = Native::shutdown,
+                    started = ::started,
+                    failed = { startFailed(distro, it) },
+                    exit = { kernel ->
+                        progress = null
+                        finishExit(kernel?.handle ?: 0L, booted = kernel?.booted == true)
+                    },
+                )
             }
         }
     }
@@ -777,7 +1117,41 @@ class TerminalService : Service() {
         autoRoots = Documents.AutoRootsWatcher(m)
         machine = m
         gpuAvailable = kernel.gpuAvailable
-        booting = true
+        guiAvailable = kernel.guiAvailable
+        displayWindowCount = 0
+        displayActiveWindowId = 0L
+        displayImeActive = false
+        if (guiAvailable) {
+            Native.displaySetListener(
+                m,
+                object : DisplayListener {
+                    override fun onWindowsChanged(count: Int, activeId: Long) {
+                        main.post {
+                            if (machine == m) updateDisplayWindows(count, activeId)
+                        }
+                    }
+
+                    override fun onFrameRequested() {
+                        main.post {
+                            if (machine == m) each { it.onDisplayFrameRequested() }
+                        }
+                    }
+
+                    override fun onImeState(active: Boolean, x: Int, y: Int, width: Int, height: Int) {
+                        main.post {
+                            if (machine == m) updateDisplayImeState(active)
+                        }
+                    }
+
+                    override fun onGuestClipboard(text: String) {
+                        main.post {
+                            if (machine == m) each { it.onDisplayGuestClipboard(text) }
+                        }
+                    }
+                },
+            )
+        }
+        lifecycle.booting = true
         guestActivity.reset(SystemClock.elapsedRealtime())
         progress = null
         // The store may have just been imported (first run, distro switch)
@@ -790,7 +1164,7 @@ class TerminalService : Service() {
             return
         }
         updateWakeLock()
-        kernel.setupError?.let(::tell)
+        kernel.setupError?.let { tell(it) }
         Tabs.markRunning(this)
         restore?.let { saved -> restoreTabs(saved) }
         restore = null
@@ -805,7 +1179,7 @@ class TerminalService : Service() {
             val failed = Rootfs.failedServices(this)
             main.post {
                 if (machine != m) return@post
-                booting = false
+                lifecycle.booting = false
                 guestActivity.reset(SystemClock.elapsedRealtime())
                 updateWakeLock()
                 if (failed.isNotEmpty()) notifications.bootFailures(failed)
@@ -861,12 +1235,8 @@ class TerminalService : Service() {
     // User-selected policy; BUSY releases through the poll, ALWAYS has no fixed duration.
     @SuppressLint("WakelockTimeout", "Wakelock")
     private fun updateWakeLock() {
-        val transition = exiting || starting || transitioning || booting
-        val want = when (runPolicy) {
-            RunPolicy.SLEEP -> false
-            RunPolicy.ALWAYS -> machine != 0L || transition
-            RunPolicy.BUSY -> transition || switching != null ||
-                (machine != 0L && guestActivity.isBusy(SystemClock.elapsedRealtime()))
+        val want = lifecycle.wantsWakeLock(runPolicy, machine, switching != null, backup != null) {
+            guestActivity.isBusy(SystemClock.elapsedRealtime())
         }
         val held = wakeLock
         if (want && held == null) {
@@ -895,18 +1265,35 @@ class TerminalService : Service() {
      * Records something to tell the user; a visible UI takes it at once ([takeNotice]), otherwise
      * it waits for the UI to come back.
      */
-    private fun tell(text: String) {
-        notice = text
+    private fun tell(text: String, toast: Boolean = false) {
+        notice = Notice(text, toast)
         each { it.onNotice() }
     }
 
     /** Takes what there is to tell the user (given to one UI only). */
-    fun takeNotice(): String? = notice.also { notice = null }
+    fun takeNotice(): Notice? = notice.also { notice = null }
+
+    /** Reads the current kernel's bindings on the worker and delivers the snapshot on main. */
+    internal fun portMappings(result: (mappings: List<PortMapping>?, lanIp: String?) -> Unit) {
+        val handle = machine
+        if (handle == 0L) {
+            result(null, null)
+            return
+        }
+        worker.execute {
+            val mappings = Native.readPortMappings(handle)
+            val lanIp = if (mappings.isNullOrEmpty()) null else lanAddresses().firstUsableLanIp()
+            main.post {
+                if (machine == handle) result(mappings, lanIp) else result(null, null)
+            }
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_EXIT_ALL -> exitAll()
             ACTION_CANCEL_SWITCH -> cancelSwitch()
+            ACTION_CANCEL_BACKUP -> cancelBackup()
             ACTION_TOGGLE_KEEP_AWAKE -> setRunPolicy(Settings.nextRunPolicy(this))
             // Legacy report PendingIntents still pass through the clipboard privacy check.
             Notifications.ACTION_COPY_REPORT -> notifications.copyReport(intent)
@@ -924,15 +1311,23 @@ class TerminalService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (notifications.createChannels()) updateNotification()
+        val light = lightTheme(newConfig)
+        sessions.forEach { it.setTheme(light) }
     }
+
+    /** Whether the terminal is light: the Settings choice, else the system's mode. */
+    private fun lightTheme(config: Configuration = resources.configuration): Boolean =
+        Settings.terminalLight(this, config)
 
     fun addListener(l: Listener) {
         if (l !in listeners) listeners.add(l)
+        uiVisible = listeners.isNotEmpty()
         main.removeCallbacks(trimWhenHidden)
     }
 
     fun removeListener(l: Listener) {
         listeners.remove(l)
+        uiVisible = listeners.isNotEmpty()
         if (listeners.isEmpty()) {
             main.removeCallbacks(trimWhenHidden)
             main.postDelayed(trimWhenHidden, TRIM_DELAY_MS)
@@ -949,8 +1344,8 @@ class TerminalService : Service() {
      * progress and cancel action are in the notification) until it ends one way or the other.
      */
     private fun stopIfFailed() {
-        if (machine == 0L && startError != null && !starting && !transitioning && !exiting &&
-            switching == null && listeners.isEmpty()
+        if (machine == 0L && startError != null && switching == null && backup == null && listeners.isEmpty() &&
+            !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
         ) {
             stopSelf()
         }
@@ -965,8 +1360,14 @@ class TerminalService : Service() {
      */
     internal fun createSession(account: String = login, cwd: String? = null): VtSession {
         val pty = ConsolePty(machine, ConsolePty.script(this), account, cwd, consoleTracker)
-        val session = VtSession(nextSessionId++, pty, machine, sessionEvents)
+        val resolveAuto: (() -> String)? = if (account == ConsolePty.LOGIN_AUTO) {
+            { Rootfs.loginAccount(this, ConsolePty.LOGIN_AUTO).name }
+        } else {
+            null
+        }
+        val session = VtSession(nextSessionId++, pty, machine, sessionEvents, resolveAuto)
         session.setCursor(cursorStyle, cursorBlink)
+        session.setTheme(lightTheme())
         sessions.add(session)
         sessionsChanged()
         return session
@@ -1023,39 +1424,59 @@ class TerminalService : Service() {
     }
 
     /**
-     * Saves the tabs ([Tabs]): transcripts are taken on the main thread (the emulator changes them
-     * on the main thread); the foreground process's current directory needs the BKL, so it is taken
-     * on [worker] together with the terminals' snapshots and writing the files. Tabs that have
-     * ended are not saved.
+     * Saves the tabs ([Tabs]): the running session list and unshown restored records are captured
+     * on the main thread; transcripts (which can decompress cold scrollback pages), foreground
+     * working directories (which need the BKL), terminal snapshots and writing the files all run
+     * on [worker]. Tabs that have ended are not saved.
      */
     private fun saveTabs() {
         val m = machine
         if (m == 0L) return
         main.removeCallbacks(saveSoon)
+        periodicSaveGate.reset()
         val live = sessions.filter { it.isRunning }
         val taken = live.map { s ->
-            val text = s.transcriptText
             // A restored tab not shown yet: its shell has not started, so save the original copy
-            val old = if (text == null) unshown[s] else null.also { unshown.remove(s) }
-            // The directory and the snapshot are filled in on the worker
-            s to Tabs.Tab(s.login, old?.cwd, text ?: old?.transcript.orEmpty(), old?.snapshot)
+            val old = if (s.tab == 0L) unshown[s] else null.also { unshown.remove(s) }
+            s to old
         }
+        val tracker = consoleTracker
         val index = live.indexOf(current).coerceAtLeast(0)
         runCatching {
             worker.execute {
-                val tabs = taken.map { (session, tab) ->
-                    val console = session.console
-                    val withCwd = if (console >= 0) {
-                        tab.copy(cwd = Native.consoleCwd(m, console), snapshot = snapshotOf(session))
+                val tabs = taken.map { (session, old) ->
+                    val transcript = session.takeTranscript() ?: old?.transcript.orEmpty()
+                    val started = session.tab != 0L
+                    val cwd = if (session.consoleOpen) {
+                        val console = session.console
+                        if (tracker != null) {
+                            tracker.queryIfOwned(
+                                isOwned = { epoch -> session.consoleOpen && session.ownedConsoleAt(console, epoch) },
+                                query = { Native.consoleCwd(m, console) },
+                            )
+                        } else if (console >= 0) {
+                            Native.consoleCwd(m, console)
+                        } else {
+                            null
+                        }
+                    } else if (!started) {
+                        old?.cwd
                     } else {
-                        tab
+                        null
                     }
-                    // An "auto" tab is saved as the account it logged in as: the setting would be
-                    // resolved again at restore and might name another user by then
-                    if (tab.login != ConsolePty.LOGIN_AUTO) return@map withCwd
-                    val account = session.resolvedLogin
-                        ?: Rootfs.loginAccount(this, ConsolePty.LOGIN_AUTO).name.also { session.resolvedLogin = it }
-                    withCwd.copy(login = account)
+                    val snapshot = if (started) snapshotOf(session) else old?.snapshot
+                    // An "auto" tab resolves its account when the console starts so later account
+                    // changes cannot rewrite what this tab logged in as.
+                    val login = if (session.login != ConsolePty.LOGIN_AUTO) {
+                        session.login
+                    } else {
+                        session.resolvedLogin ?: if (!started) {
+                            old?.login ?: ConsolePty.LOGIN_AUTO
+                        } else {
+                            Rootfs.loginAccount(this, ConsolePty.LOGIN_AUTO).name.also { session.resolvedLogin = it }
+                        }
+                    }
+                    Tabs.Tab(login, cwd, transcript, snapshot)
                 }
                 Tabs.save(this, tabs, index)
             }
@@ -1129,19 +1550,22 @@ class TerminalService : Service() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN) {
-            trimMemory()
+            // Save before trimming on the serial worker so compressAll re-compresses any cold
+            // scrollback pages touched by transcript formatting. While the UI is visible, exclude
+            // the foreground tab from synchronous full compression so live output does not freeze
+            // (its incremental vt-compress pass still re-compresses touched pages).
             saveTabs()
+            trimMemory(includeCurrent = listeners.isEmpty())
         }
     }
 
     /**
      * Drops the kernel's rebuildable caches, deletes the oldest Kitty images of every started tab
      * other than [current] (the one shown, or to be shown when the app comes back) down to a few
-     * MiB per screen ([VtNative.dropImages]), and compresses every tab's cold scrollback,
-     * including that of tabs whose output never paused long enough for the idle compression
-     * (`vt.rs`).
+     * MiB per screen ([VtNative.dropImages]), and compresses cold scrollback (skipping [current]
+     * when [includeCurrent] is false so foreground pressure does not stall live output).
      */
-    private fun trimMemory() {
+    private fun trimMemory(includeCurrent: Boolean) {
         val m = machine
         if (m == 0L) return
         val active = current?.takeIf { it in sessions }
@@ -1152,8 +1576,11 @@ class TerminalService : Service() {
         runCatching {
             worker.execute {
                 Native.trimMemory(m)
-                others.forEach(VtNative::dropImages)
-                VtNative.compressAll()
+                for (tab in others) {
+                    if (tab != activeTabHandle) VtNative.dropImages(tab)
+                }
+                val excludeCompression = if (includeCurrent && !uiVisible) 0L else activeTabHandle
+                VtNative.compressAll(excludeCompression)
             }
         }
     }
@@ -1172,7 +1599,11 @@ class TerminalService : Service() {
         val tabs = sessions.filter { it !== active && it.tab != 0L && it.id in ids }.map { it.tab }
         if (tabs.isEmpty()) return
         runCatching {
-            worker.execute { tabs.forEach(VtNative::dropImages) }
+            worker.execute {
+                for (tab in tabs) {
+                    if (tab != activeTabHandle) VtNative.dropImages(tab)
+                }
+            }
         }
     }
 
@@ -1205,12 +1636,28 @@ class TerminalService : Service() {
     fun setFileAccess(on: Boolean) {
         if (on && Settings.privacyMode(this)) return
         Settings.setFileAccess(this, on)
-        if (!on) Documents.revokeAccess(this)
+        if (!on) {
+            Documents.revokeAccess(this)
+            val m = machine
+            if (m != 0L) runCatching { worker.execute { Native.setTrackChangedDirs(m, false) } }
+        }
         Documents.rootsChanged(this)
         settingsChanged()
     }
 
     val fillWide: Boolean get() = Settings.fillWide(this)
+
+    val terminalTheme: String get() = Settings.terminalTheme(this)
+
+    /** The terminal theme was changed in Settings: record it and give every tab the new mode. */
+    fun setTerminalTheme(value: String) {
+        val next = Settings.normalizeTerminalTheme(value)
+        if (next == terminalTheme) return
+        Settings.setTerminalTheme(this, next)
+        val light = lightTheme()
+        sessions.forEach { it.setTheme(light) }
+        settingsChanged()
+    }
 
     fun setFillWide(on: Boolean) {
         Settings.setFillWide(this, on)
@@ -1253,6 +1700,13 @@ class TerminalService : Service() {
         settingsChanged()
     }
 
+    val englishKeyboard: Boolean get() = Settings.englishKeyboard(this)
+
+    fun setEnglishKeyboard(on: Boolean) {
+        Settings.setEnglishKeyboard(this, on)
+        settingsChanged()
+    }
+
     val tier: Int get() = Settings.tier(this)
 
     /** The execution tier was changed in Settings: record it and restart the kernel. */
@@ -1271,6 +1725,29 @@ class TerminalService : Service() {
         restart()
     }
 
+    val gui: Boolean get() = Settings.gui(this)
+
+    /** The experimental Wayland graphical display toggle was changed in Settings: record it and restart the kernel. */
+    fun setGui(on: Boolean) {
+        if (on == gui) return
+        Settings.setGui(this, on)
+        restart()
+    }
+
+    private fun updateDisplayWindows(count: Int, activeId: Long) {
+        val prev = displayWindowCount
+        displayWindowCount = count
+        displayActiveWindowId = activeId
+        val openedFirst = prev == 0 && count > 0
+        each { it.onDisplayWindowsChanged(count, activeId, openedFirst) }
+    }
+
+    private fun updateDisplayImeState(active: Boolean) {
+        if (displayImeActive == active) return
+        displayImeActive = active
+        each { it.onDisplayImeState(active) }
+    }
+
     private fun settingsChanged() {
         updateNotification()
         each { it.onSettingsChanged() }
@@ -1280,7 +1757,213 @@ class TerminalService : Service() {
      * Switching distros or resetting the rootfs is possible: the kernel is running, or the start
      * failed (this is how a broken store is recovered).
      */
-    val canSwitch: Boolean get() = switching == null && downloader == null && (machine != 0L || startError != null)
+    val canSwitch: Boolean
+        get() = switching == null && downloader == null && backup == null && (machine != 0L || startError != null)
+
+    /** Exporting a backup is possible whenever a store exists and no transition or job is active. */
+    val canExport: Boolean
+        get() = Rootfs.isReady(this) && switching == null && downloader == null && backup == null &&
+            !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+
+    /** Importing a backup is possible under the same conditions as switching/resetting. */
+    val canImport: Boolean
+        get() = canSwitch && !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+
+    /**
+     * Shuts down the guest cleanly, streams a PAX `.tar.gz` backup to [uri], and restarts the
+     * guest afterward. Returns true if the backup job started.
+     */
+    fun startExport(uri: Uri): Boolean {
+        if (lifecycle.destroyed || !canExport) return false
+        startBackup(BackupKind.EXPORT, uri)
+        return true
+    }
+
+    /**
+     * Shuts down the guest cleanly, imports and validates a `.tar.gz` backup from [uri] into
+     * `rootfs.tmp`, atomically swaps it into place on success, and restarts the guest. On failure
+     * or cancellation, the existing store stays untouched and restarts cleanly.
+     */
+    fun startImport(uri: Uri): Boolean {
+        if (lifecycle.destroyed || !canImport) return false
+        startBackup(BackupKind.IMPORT, uri)
+        return true
+    }
+
+    /** Signals cancellation to an in-flight backup export or import while still cancellable. */
+    fun cancelBackup() {
+        val job = backup ?: return
+        if (!job.canCancel) return
+        job.cancelled = true
+        Native.cancelFlag(job.cancelFlag)
+        preparing(getString(R.string.backup_cancelling))
+    }
+
+    private fun startBackup(kind: BackupKind, uri: Uri) {
+        val job = BackupJob(kind, Native.newCancelFlag())
+        lifecycle.transitioning = true
+        backup = job
+        startError = null
+        updateWakeLock()
+        val oldHandle = detach()
+        if (kind == BackupKind.IMPORT) {
+            Documents.revokeAccess(this)
+            Documents.rootsChanged(this)
+        }
+        val initial = getString(if (kind == BackupKind.EXPORT) R.string.backup_exporting else R.string.backup_importing)
+        each { it.onRestarting() }
+        preparing(initial)
+        settingsChanged()
+
+        thread(name = "appine-backup") {
+            val result = runCatching { runBackup(job, uri, oldHandle) }
+            main.post { finishBackup(job, result) }
+        }
+    }
+
+    private fun runBackup(job: BackupJob, uri: Uri, oldHandle: Long): Rootfs.Distro? {
+        var lastUiUpdate = 0L
+        var lastPostedPercent = -1
+        val onProgress = BackupProgress { done, total, bytes ->
+            job.updateProgress(done, total, bytes)
+            val now = SystemClock.elapsedRealtime()
+            val hitCap = job.percent == BackupJob.STREAM_MAX_PERCENT && lastPostedPercent != BackupJob.STREAM_MAX_PERCENT
+            if (now - lastUiUpdate >= BACKUP_PROGRESS_MS || hitCap) {
+                lastUiUpdate = now
+                lastPostedPercent = job.percent
+                main.post {
+                    if (backup === job && !lifecycle.destroyed && job.canCancel) {
+                        preparing(formatBackupProgress(job))
+                    }
+                }
+            }
+        }
+        val onFinalizing: () -> Unit = {
+            job.enterFinalizing()
+            main.post {
+                if (backup === job && !lifecycle.destroyed && !job.cancelled) {
+                    preparing(getString(R.string.backup_finalizing))
+                }
+            }
+        }
+        try {
+            if (oldHandle != 0L) Native.shutdown(oldHandle)
+            if (job.cancelled) throw Rootfs.Cancelled()
+            return if (job.kind == BackupKind.EXPORT) {
+                openBackupFd(uri, "w").use {
+                    Rootfs.exportBackup(this, it, job.cancelFlag, onProgress, onFinalizing = onFinalizing)
+                }
+                null
+            } else {
+                job.total = queryDocumentSize(uri)
+                val distro = openBackupFd(uri, "r").use {
+                    Rootfs.importBackup(
+                        context = this,
+                        pfd = it,
+                        cancelFlag = job.cancelFlag,
+                        onProgress = onProgress,
+                        isCancelled = { job.cancelled },
+                        onFinalizing = onFinalizing,
+                    )
+                }
+                Tabs.clear(this)
+                Documents.revokeAccess(this)
+                Documents.rootsChanged(this)
+                distro
+            }
+        } catch (e: Throwable) {
+            if (job.kind == BackupKind.EXPORT) bestEffortDeleteDocument(uri)
+            throw e
+        } finally {
+            Native.freeCancelFlag(job.cancelFlag)
+        }
+    }
+
+    private fun openBackupFd(uri: Uri, mode: String) =
+        contentResolver.openFileDescriptor(uri, mode)
+            ?: throw IOException("Document provider returned no file descriptor")
+
+    private fun finishBackup(job: BackupJob, result: Result<Rootfs.Distro?>) {
+        if (backup === job) backup = null
+        progress = null
+        lifecycle.transitioning = false
+        if (job.kind == BackupKind.IMPORT && result.isSuccess) {
+            Settings.clearLogin(this)
+        }
+        updateWakeLock()
+        settingsChanged()
+        if (lifecycle.destroyed) return
+        if (lifecycle.exiting) {
+            finishExit(0)
+            return
+        }
+        tell(backupResultNotice(job, result), toast = true)
+        preparing(getString(R.string.restarting))
+        startOrImport()
+    }
+
+    private fun backupResultNotice(job: BackupJob, result: Result<Rootfs.Distro?>): String = result.fold(
+        onSuccess = { importedDistro ->
+            if (job.kind == BackupKind.EXPORT) {
+                getString(R.string.backup_export_done)
+            } else {
+                getString(R.string.backup_import_done, (importedDistro ?: Rootfs.Distro.ALPINE).label)
+            }
+        },
+        onFailure = { error ->
+            if (error is Rootfs.Cancelled || job.cancelled) {
+                getString(if (job.kind == BackupKind.EXPORT) R.string.backup_export_cancelled else R.string.backup_import_cancelled)
+            } else {
+                Log.w(TAG, "backup ${job.kind} failed", error)
+                Diagnostics.record("Backup ${job.kind} failed:\n${Log.getStackTraceString(error)}")
+                getString(
+                    if (job.kind == BackupKind.EXPORT) R.string.backup_export_failed else R.string.backup_import_failed,
+                    backupErrorMessage(error),
+                )
+            }
+        },
+    )
+
+    private fun queryDocumentSize(uri: Uri): Long = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (idx >= 0 && cursor.moveToFirst() && !cursor.isNull(idx)) cursor.getLong(idx) else -1L
+        } ?: -1L
+    }.getOrDefault(-1L)
+
+    private fun bestEffortDeleteDocument(uri: Uri) {
+        runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+            .onFailure { Log.w(TAG, "cannot delete partial backup document $uri", it) }
+    }
+
+    private fun formatBackupProgress(job: BackupJob): String = when (job.kind) {
+        BackupKind.EXPORT -> {
+            val pct = job.percent
+            if (pct in 0..100) {
+                getString(R.string.backup_exporting_progress, pct, Formatter.formatShortFileSize(this, job.bytes))
+            } else {
+                getString(R.string.backup_exporting)
+            }
+        }
+        BackupKind.IMPORT -> {
+            val pct = job.percent
+            when {
+                pct in 0..100 -> getString(R.string.backup_importing_progress, pct)
+                job.bytes > 0 -> getString(R.string.backup_importing_bytes, Formatter.formatShortFileSize(this, job.bytes))
+                else -> getString(R.string.backup_importing)
+            }
+        }
+    }
+
+    private fun backupErrorMessage(error: Throwable): String = when (error) {
+        is Rootfs.BackupError -> when (error.failure) {
+            Rootfs.BackupFailure.NO_SPACE -> getString(R.string.backup_error_no_space)
+            Rootfs.BackupFailure.UNSUPPORTED_DISTRO -> getString(R.string.backup_error_unsupported_distro)
+            Rootfs.BackupFailure.WRONG_ARCHITECTURE -> getString(R.string.backup_error_wrong_arch)
+            Rootfs.BackupFailure.INVALID_ARCHIVE -> getString(R.string.backup_error_invalid_archive)
+        }
+        else -> error.message ?: error.toString()
+    }
 
     /**
      * Switches to [distro] (from Settings; resetting the rootfs switches to the installed one). The
@@ -1317,7 +2000,7 @@ class TerminalService : Service() {
                     when {
                         machine != 0L || startError != null -> replace(distro)
                         // The kernel is restarting (a guest reboot): replace once it is up
-                        starting || transitioning -> pendingReplace = distro
+                        lifecycle.starting || lifecycle.transitioning -> pendingReplace = distro
                     }
                 }.onFailure {
                     if (it !is Rootfs.Cancelled) {
@@ -1349,25 +2032,35 @@ class TerminalService : Service() {
      * are done on [worker].
      */
     private fun replace(distro: Rootfs.Distro) {
+        if (lifecycle.destroyed) return
         // The old accounts and path-based document grants belong to the store being removed.
         Settings.clearLogin(this)
         Documents.revokeAccess(this)
         Documents.rootsChanged(this)
-        transitioning = true
+        lifecycle.transitioning = true
         val m = detach()
         startError = null
         preparing(getString(R.string.preparing, distro.label))
         worker.execute {
             if (m != 0L) Native.stop(m)
-            Rootfs.reset(this)
+            val resetResult = runCatching { Rootfs.reset(this) }
             // Revoke again after deletion in case a grant was issued while stopping the old kernel.
             Documents.revokeAccess(this)
             Documents.rootsChanged(this)
             main.post {
-                transitioning = false
-                // Also after "Exit all" meanwhile: the store is gone, so import the chosen distro
-                // (the start then stops it again) rather than leave the next start to import Alpine
-                start(distro)
+                val error = resetResult.exceptionOrNull()
+                if (error != null) {
+                    lifecycle.transitioning = false
+                    if (lifecycle.destroyed) {
+                        updateWakeLock()
+                    } else if (lifecycle.exiting) {
+                        finishExit(0)
+                    } else {
+                        startFailed(distro, error)
+                    }
+                } else {
+                    lifecycle.completeTransition(distro, ::start, ::finishExit)
+                }
             }
         }
     }
@@ -1377,17 +2070,13 @@ class TerminalService : Service() {
      * shut down, then start a new kernel (after which the Activity opens new sessions).
      */
     private fun restart() {
-        if (machine == 0L) return
-        transitioning = true
+        if (lifecycle.destroyed || machine == 0L) return
+        lifecycle.transitioning = true
         val m = detach()
         each { it.onRestarting() }
         worker.execute {
             Native.shutdown(m)
-            main.post {
-                transitioning = false
-                // "Exit all" meanwhile left the rest to here
-                if (exiting) finishExit(0) else start(null)
-            }
+            main.post { lifecycle.completeTransition(null, ::start, ::finishExit) }
         }
     }
 
@@ -1399,21 +2088,23 @@ class TerminalService : Service() {
      * killed as a cached process.
      */
     fun exitAll() {
-        if (exiting) return
-        exiting = true
+        if (lifecycle.destroyed || lifecycle.exiting) return
+        lifecycle.exiting = true
         // Activities release only in onStop, and the shutdown may be faster than that: treat them
         // as already gone, and a UI present after the shutdown means the user opened the app again
         switching?.cancelled = true
         switching = null
         pendingReplace = null
+        cancelBackup()
         each { it.onExitAll() }
         listeners.clear()
+        uiVisible = false
         val m = detach()
         updateNotification()
         // A start, restart or replacement in progress finishes exiting itself once its kernel is up
         // (or has failed): there is nothing to shut down yet, and stopping the service now would
         // leave that kernel running
-        if (starting || transitioning) return
+        if (lifecycle.starting || lifecycle.transitioning) return
         finishExit(m)
     }
 
@@ -1422,20 +2113,14 @@ class TerminalService : Service() {
      * stops the service.
      */
     private fun finishExit(m: Long, booted: Boolean = true) {
-        worker.execute {
-            if (m != 0L) {
-                if (booted) Native.shutdown(m) else Native.stop(m)
-            }
+        lifecycle.finishExit(m, worker, stop = { handle ->
+            if (booted) Native.shutdown(handle) else Native.stop(handle)
+        }) {
             main.post {
-                exiting = false
-                updateWakeLock()
-                // Normal exit: do not restore the tabs next time. Tabs of a killed run that have not
-                // been restored yet (the start never succeeded) are kept for the next start
-                if (restore == null) Tabs.clear(this)
-                // The user opened the app again during the shutdown: start again (importing again
-                // when an import the exit came during failed), otherwise the UI stays at
-                // "Starting…" forever
-                if (listeners.isNotEmpty()) startOrImport() else stopSelf()
+                lifecycle.completeExit(
+                    hasRestore = restore != null, hasListeners = listeners.isNotEmpty(),
+                    clearTabs = { Tabs.clear(this) }, startOrImport = ::startOrImport, stopSelf = ::stopSelf,
+                )
             }
         }
     }
@@ -1449,16 +2134,22 @@ class TerminalService : Service() {
         browserBridge?.close()
         browserBridge = null
         val m = machine
+        if (m != 0L && guiAvailable) Native.displaySetListener(m, null)
         if (watchingNetwork) {
             getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
             watchingNetwork = false
         }
         machine = 0
         gpuAvailable = false
-        booting = false
+        guiAvailable = false
+        displayWindowCount = 0
+        displayActiveWindowId = 0L
+        displayImeActive = false
+        lifecycle.booting = false
         updateWakeLock()
         main.removeCallbacks(poll)
         main.removeCallbacks(periodicSave)
+        periodicSaveGate.reset()
         releaseSessions()
         consoleTracker = null
         loginRules = null
@@ -1482,12 +2173,17 @@ class TerminalService : Service() {
 
     override fun onDestroy() {
         Privacy.removeListener(privacyChanged)
-        destroyed = true
+        lifecycle.destroyed = true
         browserBridge?.close()
         browserBridge = null
         // A download still under way has nothing left to replace
         switching?.cancelled = true
         switching = null
+        backup?.let {
+            it.cancelled = true
+            Native.cancelFlag(it.cancelFlag)
+        }
+        backup = null
         main.removeCallbacks(trimWhenHidden)
         main.removeCallbacks(trimBackgroundImages)
         main.removeCallbacks(poll)
@@ -1499,8 +2195,13 @@ class TerminalService : Service() {
         if (restore == null) Tabs.clear(this)
         if (watchingNetwork) getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
         val m = machine
+        if (m != 0L && guiAvailable) Native.displaySetListener(m, null)
         machine = 0
         gpuAvailable = false
+        guiAvailable = false
+        displayWindowCount = 0
+        displayActiveWindowId = 0L
+        displayImeActive = false
         releaseSessions()
         consoleTracker = null
         loginRules = null
@@ -1509,8 +2210,7 @@ class TerminalService : Service() {
         // guest threads to exit, so not on the main thread
         if (m != 0L) worker.execute { Native.shutdown(m) }
         worker.shutdown()
-        wakeLock?.release()
-        wakeLock = null
+        updateWakeLock()
         super.onDestroy()
     }
 
@@ -1548,10 +2248,12 @@ class TerminalService : Service() {
         private const val POLL_MS = GuestActivity.SAMPLE_MS
         private const val ACTION_EXIT_ALL = "io.github.mthli.appine.EXIT_ALL"
         private const val ACTION_CANCEL_SWITCH = "io.github.mthli.appine.CANCEL_SWITCH"
+        private const val ACTION_CANCEL_BACKUP = "io.github.mthli.appine.CANCEL_BACKUP"
         private const val ACTION_TOGGLE_KEEP_AWAKE = "io.github.mthli.appine.TOGGLE_KEEP_AWAKE"
         private const val WAKE_LOCK_TAG = "appine:keep-awake"
+        private const val BACKUP_PROGRESS_MS = 150L
         private const val TRIM_DELAY_MS = BackgroundImageTrim.DELAY_MS
-        private const val SAVE_MS = 60_000L
+        private const val SAVE_MS = PeriodicSaveGate.INTERVAL_MS
         private const val SAVE_SOON_MS = 2_000L
     }
 }

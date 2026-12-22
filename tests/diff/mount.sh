@@ -150,14 +150,17 @@ print("bad data pointer", mount(b"proc", d, b"proc", 0, 8))
 print("missing target", mount(b"proc", b"/tmp/mnt/none", b"proc"))
 print("bind without source", mount(None, d, None, 0x1000))
 print("bind a missing source", mount(b"/tmp/mnt/none", d, None, 0x1000))
-# Through /proc/self/fd onto deleted files and pipes. Mounting on the /proc/self/fd/<n> entry
-# itself (LTP's mount08) is not compared: from Linux 6.12 on it is ENOENT, and the native VM runs
-# 6.8
+# Bind through proc fd links to a deleted file and a pipe.
 fd = os.open("/tmp/mnt/foo", os.O_RDONLY | os.O_CREAT)
 os.unlink("/tmp/mnt/foo")
 print("on a deleted file", mount(d + b"/version", ("/proc/self/fd/%d" % fd).encode(), None, 0x1000))
 r, w = os.pipe()
 print("on a pipe", mount(d + b"/version", ("/proc/self/fd/%d" % r).encode(), None, 0x1000))
+# mount08: hold the proc entry itself as the mount target.
+for kind in ("fd", "fdinfo"):
+    entry = os.open(f"/proc/self/{kind}/{r}", os.O_PATH | os.O_NOFOLLOW)
+    print("on proc", kind, mount(d + b"/version", f"/proc/self/fd/{entry}".encode(), None, 0x1000))
+    os.close(entry)
 for x in (fd, r, w):
     os.close(x)
 # MNT_EXPIRE: the first call only marks it

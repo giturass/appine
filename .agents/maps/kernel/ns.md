@@ -3,176 +3,59 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/ns.md` for the paired decision history (decisions from before the split are D12, D13, D28, D40 and the id-map half of D32 in `.agents/decisions/kernel/process.md`).
 >
-> Verified: 2026-11-11 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
->
-> Maintained: 2026-11-24 (targeted verification only since the full mapping; latest change: capture the creator’s message queue soft limit in each new user namespace)
+> Verified: 2026-12-16 (full mapping, 10 claims independently verified; 6 confirmed, 3 partial + 1 refuted patched)
 
 ## Responsibilities
 
-`kernel/ns` is the namespace mechanism (namespaces(7); 6.1's `kernel/nsproxy.c`,
-`pid_namespace.c`, `user_namespace.c`, `time/namespace.c` and `ucount.c`):
-
-- the eight kinds and where each is held;
-- creating namespaces at clone and unshare, and unshare's other copies (fd table, fs, semaphore
-  exit);
-- entering them with setns through a namespace file or a pidfd, and the namespace-file ioctls;
-- user namespaces: ID maps and their write rules, translating IDs shown outward, and the
-  capability checks against namespace owners;
-- pid namespaces: global↔local tables, translation at the boundaries, nesting and the dead state;
-- time namespaces: offsets, and the vDSO stubs that bring clock reads to the kernel layer;
-- UTS and cgroup namespaces; namespace counts and the `max_*_namespaces` limits;
-- namespace files (`/proc/<pid>/ns/*`, nsfs) that keep their namespace alive.
-
-Root: `core/kernel/src/nsproxy.rs`, `pidns.rs`, `syscall/ns.rs`, the unshare section of
-`syscall/proc.rs`, the time-namespace offsets at the end of `syscall/misc.rs` (`expiry_in_ns`,
-`to_host_clock`, `add_offset`), and `UserNs` in `cred.rs`.
-
-Outside the module: what each namespace holds — mount trees (`kernel/mount`), network devices,
-addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tree
-(`kernel/cgroup`); clone itself, pid allocation and a pid-namespace init's exit
-(`kernel/process`); credentials and capability sets (`kernel/cred`); the vDSO stubs' mapping
-(`kernel/mm`); the procfs files' structure (`kernel/procfs`).
+Implements all eight Linux namespaces (`mnt`, `user`, `pid`, `uts`, `ipc`, `net`, `cgroup`, `time`): `NsProxy` (`uts`, `ipc`, `net`, `cgroup`, `time`, `time_for_children`), `FsContext`-scoped `MntNs` (`unique_ns_id`), `ThreadGroup`-scoped `PidNs` (`pid_ns_children`, `memfd_noexec` scope), and `Cred`-scoped `UserNs`; per-(user_ns, euid) `Ucounts` limits; `clone`/`unshare`/`setns` validation and commit; `PidNs` global<->local PID tables; `UserNs` ID maps, `setgroups`, `mq_max`, and capability scoping; `TimeNs` clock offsets and vDSO stub patching; and nsfs/`PIDFD_GET_*_NAMESPACE` ioctls. Root: `core/kernel/src/{nsproxy,pidns}.rs`, `UserNs`/`IdMap` + caps in `cred.rs`, `syscall/ns.rs`, `unshare`/clone hooks in `syscall/proc.rs`, `TimeNs` offset helpers in `syscall/misc.rs`, and `/proc` sysctls in `pseudo.rs`.
 
 ## Key types
 
-- `NsProxy` (per task: UTS, IPC, net, cgroup, time, time-for-children), `UtsNs`, `IpcNs`,
-  `CgroupNs`, `TimeNs` (offsets, frozen), `UserNs` (parent, level, owner, uid/gid maps, parent message queue charge limit, setgroups,
-  whether the creator had `CAP_SETFCAP`; held in credentials), `PidNs` (parent, level, owner,
-  global↔local tables, reaper, dead; held per thread group), `MntNs` (held in `FsContext`), `NsRef`
-  (a strong reference to any namespace), `NsSet`; `Counted` (the eight counted kinds and their
-  sysctls) and `Ucounts` (`Kernel::ucounts`: the live namespaces by kind with the (user namespace,
-  user) pairs each counts for, the counts, and each user namespace's `max_*_namespaces`).
+- `nsproxy::NsProxy` — task `Rc` bundle (`UtsNs`, `IpcNs`, `NetNs`, `CgroupNs`, `TimeNs` `time`, `TimeNs` `time_for_children`).
+- `UtsNs` (`hostname`/`domainname` + poll counters), `IpcNs` (`dead: Rc<Cell<bool>>` set on `Drop` so `Kernel::ipcs` reaps orphaned namespaces), `CgroupNs`, `TimeNs` (monotonic/boottime offsets, `frozen`), `NetNs`, `NsRef`.
+- `nsproxy::{Counted, Ucounts}` — live weak-ref namespace counts per `(user_ns_id, euid)` chain + `max_*_namespaces`.
+- `pidns::PidNs` — `parent`, `level` (`0..=32`), `owner`, `memfd_noexec` (`0..=2`), global<->local `Tid` maps, `next` (`RESERVED_PIDS = 300`), `reaper`, `dead`.
+- `cred::{UserNs, IdMap}` — `parent`, `level` (`0..=33`), `owner`, `uid_map`/`gid_map` (max 340 extents), `setgroups`, `parent_could_setfcap`, `mq_max`.
+- `syscall::ns::NsSet` — validated target set for multi-namespace `setns`.
 
 ## Public entry points
 
-- **Syscalls**: `unshare`, `setns`, namespace ioctls (`NS_GET_*`); clone's `CLONE_NEW*` flags go
-  through `new_user_ns`, `new_pid_ns`, `new_mnt_ns`, `new_cgroup_ns`, `check_counts` and `count`.
-- **Kernel-internal**: `syscall::ns::find` (a namespace by kind and id, for nsfs),
-  `PidNs::register`/`unregister`/`vnr`/`find`/`sees`/`set_last_pid`, `TimeNs::offset`,
-  `Cred::enter_user_ns`.
-- **procfs**: `ns_last_pid`, `uid_map`/`gid_map`/`setgroups`, `timens_offsets`,
-  `max_*_namespaces`, `/proc/<pid>/ns/*`.
+- Syscalls: `unshare` (97), `setns` (268), `ns::ioctl` & `ns::pidfd_ioctl` (via `fs::ioctl`), `do_clone` `CLONE_NEW*`.
+- Internal: `syscall::ns::{find, new_user_ns, new_pid_ns, new_mnt_ns, new_cgroup_ns, check_counts, count, chrooted}`, `PidNs::{init, child, memfd_noexec_scope, set_memfd_noexec_scope, register_with_max, unregister, vnr, find, members, is_ancestor_of, levels_from, set_last_pid, last_pid}`, `TimeNs::{offset, offsets_ns}` / `misc::{expiry_in_ns, to_host_clock, add_offset}`, `Cred`/`UserNs` id/cap methods.
+- Procfs/sysctl (`pseudo.rs`): `/proc/<pid>/ns/*`, `uid_map`, `gid_map`, `setgroups`, `timens_offsets`, `ns_last_pid`, `max_*_namespaces`, `memfd_noexec`.
 
 ## Data flow / lifecycle
 
-### Kinds and creation
+### `clone`, `unshare`, `Ucounts` and `setns`
 
-- All eight types exist. UTS, IPC, net, cgroup and time live in the task's `NsProxy`; the mount
-  namespace lives in `FsContext` (tasks sharing a fs share it); the pid namespace belongs to the
-  thread group, with a per-task namespace for children; the user namespace lives in the credentials.
-- clone: a new user namespace is created first (level, count, chroot and mapped-ID checks) and the
-  other `CLONE_NEW*` flags then need `CAP_SYS_ADMIN` in it and pass the namespace counts; then the
-  pid namespace, the pid, the mount namespace on the copied fs, UTS, IPC, net and cgroup; a new
-  time namespace becomes time-for-children, which a non-`CLONE_VM` child enters.
-- unshare: `CLONE_NEWUSER` implies a new thread and fs scope, `CLONE_VM` implies signal handlers,
-  which imply a thread, `CLONE_NEWNS` implies fs; asking for (or implying) a thread, signal
-  handlers or memory is `EINVAL` for a multithreaded caller or one sharing them. All fallible
-  checks and allocations run before any state mutates: it checks `CAP_SYS_ADMIN` and namespace
-  counts (after creating a new user namespace when requested), checks `CLONE_FILES` `nr_open`
-  (`EMFILE`), allocates any new network namespace (`ENOMEM` if no loopback block is free) and
-  creates any new pid namespace, then commits atomically: fd table and fs copies, credentials,
-  mount namespace, pid-for-children, the semaphore exit for `CLONE_SYSVSEM`/`CLONE_NEWIPC`, and a
-  new `NsProxy` (time, cgroup, net, UTS, IPC); a new mount namespace copies the whole mount tree
-  (`kernel/mount`), a new cgroup namespace is rooted at the creator's cgroup.
-- Pid namespaces nest to level 32 and user namespaces to 33 (`ENOSPC` beyond); a new pid
-  namespace's owner must descend from its parent's owner (`EPERM`). Time namespaces follow the
-  Linux 6.2 rule: a new one becomes time-for-children; non-`CLONE_VM` children enter it at fork;
-  threads and vfork children enter at execve. Entering one with offsets, at fork, execve or setns,
-  puts svc stubs over the host vDSO's clock entries in the address space (`Mm::vdso_syscalls`), so
-  clock reads come to the kernel layer, which adds the offsets.
+- `unshare` expands `CLONE_NEWUSER -> THREAD|FS`, `VM -> SIGHAND`, `SIGHAND -> THREAD`, `NEWNS -> FS`, rejecting shared `THREAD|SIGHAND|VM` (`EINVAL`). `new_user_ns` checks `parent.level <= 32` (`ENOSPC`), `Ucounts`, `!chrooted` (`EPERM`), mapped `euid`/`egid`, captures `setfcap`/`mq_max`, enters `UserNs`. Other `CLONE_NEW_*` require resulting `CAP_SYS_ADMIN` + `Ucounts`. `unshare` runs all fallible allocations (`new_pid_ns`, `nr_open` `CLONE_FILES`, `new_net_ns`) before atomic commit (`leave_undo`, `fast_changed`). `CLONE_NEWTIME` updates `time_for_children` (entered on non-`CLONE_VM` `clone` or `execve`).
+- `Ucounts::check` purges dropped weak refs (cleaning dead `UserNs` limits) and checks every `(owner, euid)` ancestor (`threads_max/2` in `INIT_USER_NS`, `i32::MAX` elsewhere).
+- `setns` accepts nsfs fd (`nstype == 0 || match`) or `Pidfd` (`nstype != 0`, `CLONE_NEW_MASK`, live task, `may_ptrace`), validates all targets in Linux order (allowing shared `FsContext` only on multi-flag pidfd `setns`), then commits (`user` sets `dumpable` to `fs.suid_dumpable` and clears `pdeathsig` when `!cred.caps_subset_of(&old)` on privilege gain; `mnt` copies `FsContext` if shared + `fast_changed`; `time` freezes `TimeNs`, calls `vdso_syscalls`, `fast_changed`).
 
-### Namespace limits
+### `UserNs`, `PidNs`, `TimeNs` and ioctls
 
-- Namespace limits (Linux's ucounts): a namespace created by effective user u in user namespace n
-  (for a new user namespace, n is its parent; open_tree's anonymous mount namespaces count too)
-  counts for (n, u), then for (n's parent, n's owner) up to the initial user namespace, and every
-  one of those counts must stay below its user namespace's `max_<kind>_namespaces` (half of
-  threads-max in the initial one, as threads-max is now where Linux fixes it at boot; `INT_MAX`
-  elsewhere), else `ENOSPC`: for a user namespace after the level check and before the chroot and
-  mapping checks, for the others after the `CAP_SYS_ADMIN` check and before any is created. A
-  namespace counts while an `Rc` to it lives; those gone are taken off at the next check (a weak
-  reference per namespace), and a user namespace's limits go with it.
-
-### setns
-
-- setns accepts a namespace file (type 0 or its own) or a pidfd (any non-empty combination of
-  types; the process's main thread must be alive and the caller allowed to ptrace it); every part
-  is validated in Linux order (`validate_nsset`: user, mount, UTS, IPC, pid, cgroup, net, time)
-  before anything switches, then all switch together (entering a user namespace clears `dumpable`
-  and `pdeathsig` when `!new.caps_subset_of(&old)` in `kernel/cred`; entering a mount namespace
-  moves root and cwd to its root, first allocating a private `FsContext` copy when `FsContext` is
-  shared with another task so sibling fs sharers keep their mount namespace, root and cwd).
-
-### User namespaces
-
-- Credentials hold kernel IDs; IDs shown outward (`get*id`, stat, procfs,
-  `SO_PEERCRED`, `si_uid`) are mapped through the viewer's maps, unmapped as 65534. Each map can be
-  written once, and the checks use the credentials the file was opened with (as Linux's
-  `file_ns_capable`), though the target namespace is looked up through the process when written
-  (`ESRCH` once it is reaped; a process that moved meanwhile gets its new namespace written): the
-  opener must be in the namespace or its parent and have `CAP_SYS_ADMIN` in the
-  namespace; mapping the parent's uid 0 needs `CAP_SETFCAP`, which the creator must have had if
-  the opener is inside, or the opener must have in the parent; otherwise the opener, owning the
-  namespace, may write only a single extent of its own euid (or egid after `setgroups` is set to
-  deny), unless both opener and writer have `CAP_SETUID`/`CAP_SETGID` in the parent;
-  `timens_offsets` checks the opener's `CAP_SYS_TIME`. Capability checks come in four forms
-  (`capable` in the initial namespace, `capable_here`, `ns_capable` following Linux `cap_capable`,
-  `capable_wrt`).
-
-### Pid namespaces
-
-- Kernel pids are global; each namespace keeps global↔local tables; syscall
-  arguments are translated at dispatch (pids inside structures and CPU clock ids by their
-  handlers) and results (and wait, siginfo) at exit; invisible results
-  become 0. The first process numbered 1 is the reaper (`kernel/process`'s exit and reaping for its
-  exit); registering into a dead namespace is `ENOMEM`; procfs instances number by the mounting
-  process's namespace, while `ns_last_pid` and loadavg follow the reader.
-
-### Time namespaces
-
-- Monotonic and boottime offsets are added to clock reads (and `/proc/uptime`,
-  sysinfo) and subtracted from absolute waits.
-
-### Namespace files
-
-- `/proc/<pid>/ns/*` link into nsfs; open files and bind mounts hold the namespace
-  (`NsRef`), so `setns` works after its processes exit (`ip netns add`); mqueue and procfs mounts
-  also hold their namespace.
+- Internal PIDs/UIDs/GIDs are global; `uid_out`/`gid_out` map via `UserNs` (`OVERFLOW_ID = 65534` unmapped). `uid_map`/`gid_map` accept one `< 4096` B write at offset 0 (requiring `opener` `CAP_SETUID`/`CAP_SETGID` in parent + `CAP_SYS_ADMIN` in `ns` + `opener` in `ns` or parent, or single self-mapping—requiring `setgroups == "deny"` for `gid_map`—plus `CAP_SETFCAP` for parent UID 0; calls `fast_changed()`).
+- `PidNs::register_with_max` allocates local PIDs in `ns` and non-init ancestors (`RESERVED_PIDS = 300`, `dead -> ENOMEM`); `memfd_noexec_scope` takes ancestor `max` (`set_memfd_noexec_scope >= parent`). `TimeNs` offsets monotonic clocks (`1,4,6`) and boottime clocks (`7,9`) via `add_offset`/`to_host_clock`.
+- `ns::ioctl`: `NS_GET_{USERNS,PARENT,NSTYPE,OWNER_UID}`, `NS_GET_MNTNS_ID`, `NS_GET_{PID,TGID}_{FROM,IN}_PIDNS`, `NS_MNT_GET_{INFO,NEXT,PREV}` (`MNT_NEXT`/`MNT_PREV` check init `pid_ns` + `CAP_SYS_ADMIN` before fd/size check, extensible `_IOC_SIZE >= 16`), `NS_GET_ID -> ENOTTY`. `pidfd_ioctl`: 10 `PIDFD_GET_*_NAMESPACE` (`arg == 0`, live + `may_ptrace_fs`, O_RDONLY CLOEXEC), unknown -> `ENOTTY`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/process`: clone creating namespaces; the dispatcher translating pid arguments and
-  results; wait and the pid-namespace init's exit.
-- `kernel/exec` (the time namespace for children at execve), `kernel/signal` (siginfo pids and
-  uids), `kernel/procfs` (the files above), `kernel/mount` (anonymous namespaces' counts, nsfs
-  binds), `kernel/unix` (`SO_PEERCRED`), `kernel/cred` and every capability check against a
-  namespace owner.
+- `kernel/process` (clone/dispatch/`fast`), `kernel/exec`, `kernel/time`, `kernel/files` (`memfd_create`), `kernel/{procfs,sysctl}`, `kernel/{mount,cred,signal,unix}`.
 
 ### Outbound
 
-- `kernel/mount` (`copy_ns`, `find_ns`, `pinned_ns`, `ns_root`), `kernel/netns` (new network
-  namespaces), `kernel/ipc` (new IPC namespaces, `Ipc::exit`), `kernel/cgroup` (cgroup namespace
-  roots), `kernel/cred` (credentials and capability sets), `kernel/mm` (`vdso_syscalls`),
-  `kernel/process` (thread groups, `fast_changed`, ptrace access for a pidfd's setns).
+- `kernel/{mount,vfs,netns,nft,ipc,cgroup,cred,mm,files,process,signal}` (`vdso_syscalls` in `kernel/mm`).
 
 ## Invariants and gotchas
 
-- Kernel pids and IDs are global inside the kernel; translation happens only at the syscall, procfs
-  and signal boundaries. A new boundary that shows pids or IDs (a syscall result, a file, a message)
-  must translate them or it leaks global numbers.
-
-## Confirmed bugs / technical debt
-
-- None recorded.
+- Kernel PIDs and IDs are always global internally; translation happens only at syscall, procfs, and signal boundaries.
+- Mutations to `MntNs`, active `TimeNs`, `uid_map`, or `gid_map` MUST call `fast_changed()`.
+- `unshare` must finish all fallible checks/allocations before committing any task/group/fs/cred mutation.
+- Pidfd `setns` with `CLONE_NEWNS` + other flags supports shared `FsContext` by cloning a private `FsContext` in `commit`.
+- `IpcNs::drop` sets `dead` so nsfs/mount-pinned IPC namespaces still reap on final drop.
 
 ## Open questions
 
-- None recorded.
-
-## To verify
-
-- The Linux 6.1 comparisons above that rest on kernel behaviour rather than repository source
-  (`new_idmap_permitted`, `create_pid_namespace`'s owner check) were checked from knowledge of the
-  kernel, not against its source.
+None.

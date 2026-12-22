@@ -537,12 +537,18 @@ static void test_sb_busy_and_loop_umount(void)
     CHECK(umount("/tmp/loopmnt") == -1 && errno == EBUSY,
           "umount must fail EBUSY while loop device holds backing file");
     CHECK(ioctl(lfd, LOOP_CLR_FD, 0) == 0, "LOOP_CLR_FD");
-    CHECK(umount("/tmp/loopmnt") == 0, "umount after LOOP_CLR_FD must succeed");
+    errno = 0;
+    CHECK(umount("/tmp/loopmnt") == -1 && errno == EBUSY,
+          "umount must remain EBUSY during single-opener rundown");
+    close(lfd);
+    CHECK(umount("/tmp/loopmnt") == 0, "umount after LOOP_CLR_FD release must succeed");
 
     /* Also verify MNT_DETACH + unbind releases cleanly */
     CHECK(mount("tmpfs", "/tmp/loopmnt", "tmpfs", 0, NULL) == 0, "remount loopmnt");
     img = open("/tmp/loopmnt/img2", O_CREAT | O_RDWR, 0644);
     CHECK(img >= 0 && ftruncate(img, 4096) == 0, "create img2");
+    lfd = open(lpath, O_RDWR);
+    CHECK(lfd >= 0, "reopen %s", lpath);
     CHECK(ioctl(lfd, LOOP_SET_FD, img) == 0, "LOOP_SET_FD 2");
     CHECK(close(img) == 0, "close img2");
     CHECK(umount2("/tmp/loopmnt", MNT_DETACH) == 0, "umount2 MNT_DETACH with loop");

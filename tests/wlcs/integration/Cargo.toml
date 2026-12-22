@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "appine-wlcs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "appine_wlcs"
+crate-type = ["cdylib"]
+
+[dependencies]
+appine-kernel = { path = "../../../core/kernel" }
+appine-wayland = { path = "../../../core/wayland" }
+libc = "0.2"

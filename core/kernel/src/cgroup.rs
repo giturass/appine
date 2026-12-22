@@ -32,12 +32,12 @@
 //! affinity, and `cpu.max`/`cpu.weight`/`memory.low`/`memory.min` are stored without enforcement;
 //! `cgroup.freeze` freezes the processes in the subtree (threads stop before returning to the
 //! guest, and waiting syscalls return as if interrupted by a signal and restart after thaw);
-//! `cgroup.kill` kills the processes in the whole subtree. The files Linux notifies of changes
-//! (`cgroup.events`, `memory.events`, `memory.events.local`, `pids.events`) report them to poll
-//! (`POLLPRI`) and inotify (`IN_MODIFY`) while something watches them ([`notify_changes`]).
+//! `cgroup.kill` kills the processes in the whole subtree. Changes to `cgroup.events` and the
+//! hierarchical and local memory and pids event files on Linux 6.12 reach poll (`POLLERR|POLLPRI`)
+//! and inotify (`IN_MODIFY`) while something watches them ([`notify_changes`]).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::cred::Cred;
@@ -76,7 +76,7 @@ const PIDS: usize = 5;
 
 /// The files in a cgroup directory: name, permission bits, and which controller they belong to
 /// (None is a core file that every cgroup has). Sorted by name (the readdir order).
-pub(crate) const FILES: [(&[u8], u32, Option<usize>); 39] = [
+pub(crate) const FILES: [(&[u8], u32, Option<usize>); 43] = [
     (b"cgroup.controllers", 0o444, None),
     (b"cgroup.events", 0o444, None),
     (b"cgroup.freeze", 0o644, None),
@@ -96,6 +96,7 @@ pub(crate) const FILES: [(&[u8], u32, Option<usize>); 39] = [
     (b"cpu.weight.nice", 0o644, Some(1)),
     (b"cpuset.cpus", 0o644, Some(0)),
     (b"cpuset.cpus.effective", 0o444, Some(0)),
+    (b"cpuset.cpus.exclusive", 0o644, Some(CPUSET)),
     (b"cpuset.cpus.partition", 0o644, Some(0)),
     (b"cpuset.mems", 0o644, Some(0)),
     (b"cpuset.mems.effective", 0o444, Some(0)),
@@ -107,16 +108,22 @@ pub(crate) const FILES: [(&[u8], u32, Option<usize>); 39] = [
     (b"memory.max", 0o644, Some(3)),
     (b"memory.min", 0o644, Some(3)),
     (b"memory.oom.group", 0o644, Some(3)),
-    (b"memory.peak", 0o444, Some(3)),
+    (b"memory.peak", 0o644, Some(3)),
     (b"memory.stat", 0o444, Some(3)),
     (b"memory.swap.current", 0o444, Some(3)),
     (b"memory.swap.events", 0o444, Some(3)),
     (b"memory.swap.high", 0o644, Some(3)),
     (b"memory.swap.max", 0o644, Some(3)),
+    (b"memory.swap.peak", 0o644, Some(MEMORY)),
     (b"pids.current", 0o444, Some(5)),
     (b"pids.events", 0o444, Some(5)),
+    (b"pids.events.local", 0o444, Some(5)),
     (b"pids.max", 0o644, Some(5)),
+    (b"pids.peak", 0o444, Some(5)),
 ];
+
+// Each file has one bit in Cgroup::instantiated.
+const _: () = assert!(FILES.len() <= u64::BITS as usize);
 
 /// The index of interface file `name` in [`FILES`]; None when it is not a cgroup file.
 fn file_index(name: &[u8]) -> Option<usize> {
@@ -153,17 +160,19 @@ pub(crate) struct Cgroup {
     /// Values of the interface files written (the limits), in the format Linux shows; files not
     /// written show their defaults.
     pub values: BTreeMap<&'static [u8], String>,
-    /// Number of forks that failed because of the pids limit (the max of `pids.events`, recorded
-    /// on the forking cgroup or on its nearest ancestor with pids enabled, not propagated upwards,
-    /// as in Linux 6.1).
-    pub pids_events: u64,
+    /// `pids.events`: forks rejected by a pids limit in this subtree.
+    pids_events: u64,
+    /// `pids.events.local`: forks rejected by this cgroup's own limit.
+    pids_events_local: u64,
+    /// `pids.peak`: highest subtree task count charged while the controller was enabled.
+    pids_peak: Cell<u64>,
     /// `memory.events`: the number of times this cgroup and those below it exceeded their limit,
     /// needed to kill a process, and killed one.
     pub mem_events: Events,
     /// `memory.events.local`: counting only this cgroup's own.
     pub mem_events_local: Events,
-    /// `memory.peak`: the largest subtree usage measured (bytes). The root's is measured by the
-    /// OOM killer.
+    /// `memory.peak`: the largest subtree usage measured since reset (bytes). The OOM killer tracks
+    /// the root peak.
     pub mem_peak: Cell<u64>,
     /// Usage at the last `high` event, reset to zero when usage returns to or below `memory.high`.
     mem_high_last: Cell<u64>,
@@ -192,6 +201,8 @@ impl Cgroup {
             instantiated: Cell::new(0),
             values: BTreeMap::new(),
             pids_events: 0,
+            pids_events_local: 0,
+            pids_peak: Cell::new(0),
             mem_events: Events::default(),
             mem_events_local: Events::default(),
             mem_peak: Cell::new(0),
@@ -260,15 +271,36 @@ impl Cgroup {
     }
 }
 
+/// An unlinked directory on the ancestry of an unreaped leader.
+struct RemovedCgroup {
+    parent: u64,
+    name: Vec<u8>,
+    controllers: u32,
+}
+
 /// All cgroups, by id. Ids are never reused.
 pub(crate) struct Cgroups {
     pub map: BTreeMap<u64, Cgroup>,
+    removed: HashMap<u64, RemovedCgroup>,
     next: u64,
     /// Last observation by cgroup and file. Replaced at the next open/watch or pruned
     /// on the next relevant change if the last observer went away.
     observed: HashMap<(u64, &'static [u8]), Observed>,
     /// At least one observed file needs checking.
     pending: Cell<bool>,
+}
+
+impl Cgroups {
+    /// Whether any watched cgroup file has a pending notification for [`notify_changes`].
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_pending(&self) {
+        self.pending.set(true);
+    }
 }
 
 /// A notifying cgroup file being watched: what it showed at the last mutation, whether any
@@ -297,6 +329,7 @@ impl Default for Cgroups {
         let root = Cgroup::new(Vec::new(), None, (0, 0), 0o755);
         Cgroups {
             map: BTreeMap::from([(ROOT, root)]),
+            removed: HashMap::new(),
             next: ROOT + 1,
             observed: HashMap::new(),
             pending: Cell::new(false),
@@ -304,13 +337,13 @@ impl Default for Cgroups {
     }
 }
 
-/// The files whose changes Linux 6.1 notifies (`cgroup_file_notify`: populated and frozen, memory
-/// events, pids events). Linux 6.1 does not notify `cgroup.stat`.
-const NOTIFYING: [&[u8]; 4] = [
+/// Linux 6.12 change notifications for population, freezing, and hierarchical and local limits.
+const NOTIFYING: [&[u8]; 5] = [
     b"cgroup.events",
     b"memory.events",
     b"memory.events.local",
     b"pids.events",
+    b"pids.events.local",
 ];
 
 /// The number inotify keys cgroup file `name` of cgroup `id` by (its directory with an empty
@@ -397,6 +430,7 @@ fn record_change(k: &Kernel, id: u64, name: &'static [u8]) {
 /// immediately on observed ancestors so transient transitions between checkpoints are preserved.
 /// Callers must not hold a mutable borrow on any `ThreadGroup`.
 pub(crate) fn task_changed(k: &Kernel, id: u64) {
+    update_pids_peak(k, id);
     if !k.cgroups.observed.is_empty() {
         for ancestor in k.cgroups.ancestors(id) {
             record_change(k, ancestor, b"cgroup.events");
@@ -587,6 +621,20 @@ impl Cgroups {
         })
     }
 
+    /// Counts controller instances in the subtree, including the one at `id`.
+    fn subsys_count(&self, id: u64, ctl: usize) -> usize {
+        if self.controllers(id) & (1 << ctl) == 0 {
+            return 0;
+        }
+        self.map.get(&id).map_or(0, |g| {
+            1 + g
+                .children
+                .values()
+                .map(|&c| self.subsys_count(c, ctl))
+                .sum::<usize>()
+        })
+    }
+
     /// `id` or one of its ancestors asks to be frozen (`cgroup.freeze`): the processes in it must
     /// stop.
     pub fn freezing(&self, id: u64) -> bool {
@@ -603,27 +651,22 @@ impl Cgroups {
     /// it, the path first goes up with `..` to the common ancestor, like Linux's
     /// `kernfs_path_from_node`.
     pub fn path(&self, id: u64, root: u64) -> String {
-        let up: Vec<u64> = self.ancestors(root).collect();
+        let up: Vec<u64> = self.lineage(root).collect();
         let mut down = Vec::new();
         let mut c = id;
         while !up.contains(&c) {
-            down.push(c);
-            match self.map.get(&c).and_then(|g| g.parent) {
-                Some(p) => c = p,
-                None => break,
-            }
+            let Some((parent, name)) = self.parent_and_name(c) else {
+                break;
+            };
+            down.push(String::from_utf8_lossy(name).into_owned());
+            c = parent;
         }
         let mut parts: Vec<String> = up
             .iter()
             .take_while(|&&a| a != c)
             .map(|_| "..".to_owned())
             .collect();
-        parts.extend(
-            down.iter()
-                .rev()
-                .filter_map(|d| self.map.get(d))
-                .map(|g| String::from_utf8_lossy(&g.name).into_owned()),
-        );
+        parts.extend(down.into_iter().rev());
         format!("/{}", parts.join("/"))
     }
 
@@ -634,9 +677,23 @@ impl Cgroups {
             .unwrap_or(ROOT)
     }
 
-    /// `id` and its ancestors, starting with itself.
+    /// Walk from `id` to the root if `id` is a live cgroup.
     fn ancestors(&self, id: u64) -> impl Iterator<Item = u64> + '_ {
-        std::iter::successors(Some(id), |&c| self.map.get(&c).and_then(|g| g.parent))
+        std::iter::successors(self.map.contains_key(&id).then_some(id), |&c| {
+            self.map[&c].parent
+        })
+    }
+
+    /// Includes removed links for PID charges, dying counts and namespace-relative paths.
+    fn lineage(&self, id: u64) -> impl Iterator<Item = u64> + '_ {
+        std::iter::successors(Some(id), |&c| self.parent_and_name(c).map(|(p, _)| p))
+    }
+
+    fn parent_and_name(&self, id: u64) -> Option<(u64, &[u8])> {
+        if let Some(g) = self.get(id) {
+            return Some((g.parent?, &g.name));
+        }
+        self.removed.get(&id).map(|g| (g.parent, g.name.as_slice()))
     }
 
     pub fn get(&self, id: u64) -> Option<&Cgroup> {
@@ -644,8 +701,7 @@ impl Cgroups {
     }
 }
 
-/// Removes cgroup `id` (Linux's `cgroup_rmdir`): EBUSY while it still has processes or child
-/// cgroups; the root cannot be removed (EBUSY).
+/// Unlink a cgroup. The root, live members and child directories prevent removal (`EBUSY`).
 pub(crate) fn rmdir(k: &mut Kernel, id: u64) -> Result<(), Errno> {
     let g = k.cgroups.map.get(&id).ok_or(Errno::ENOENT)?;
     let Some(parent) = g.parent else {
@@ -654,15 +710,48 @@ pub(crate) fn rmdir(k: &mut Kernel, id: u64) -> Result<(), Errno> {
     if !g.children.is_empty() || populated(k, id) {
         return Err(Errno::EBUSY);
     }
-    let name = g.name.clone();
+    let controllers = k.cgroups.controllers(id);
     for name in NOTIFYING {
         k.cgroups.mark_dirty(id, name);
     }
-    k.cgroups.map.remove(&id);
-    if let Some(p) = k.cgroups.map.get_mut(&parent) {
-        p.children.remove(&name);
+    let g = k.cgroups.map.remove(&id).unwrap();
+    k.cgroups
+        .map
+        .get_mut(&parent)
+        .unwrap()
+        .children
+        .remove(&g.name);
+    if k.groups.values().any(|group| group.borrow().cgroup == id)
+        || k.cgroups.removed.values().any(|child| child.parent == id)
+    {
+        k.cgroups.removed.insert(
+            id,
+            RemovedCgroup {
+                parent,
+                name: g.name,
+                controllers,
+            },
+        );
     }
     Ok(())
+}
+
+/// Discard unlinked ancestry after wait or exit, including groups reaped indirectly.
+pub(crate) fn prune_removed(k: &mut Kernel) {
+    if k.cgroups.removed.is_empty() {
+        return;
+    }
+    let mut retained = HashSet::new();
+    for group in k.groups.values() {
+        let mut id = group.borrow().cgroup;
+        while let Some(g) = k.cgroups.removed.get(&id) {
+            if !retained.insert(id) {
+                break;
+            }
+            id = g.parent;
+        }
+    }
+    k.cgroups.removed.retain(|id, _| retained.contains(id));
 }
 
 // ---- Reading ----
@@ -670,7 +759,12 @@ pub(crate) fn rmdir(k: &mut Kernel, id: u64) -> Result<(), Errno> {
 /// `/proc/<pid>/cgroup`: the process's cgroup, relative to the root `root` of the reader's cgroup
 /// namespace.
 pub(crate) fn proc_cgroup(k: &Kernel, cgroup: u64, root: u64) -> String {
-    format!("0::{}\n", k.cgroups.path(cgroup, root))
+    let suffix = if k.cgroups.removed.contains_key(&cgroup) {
+        " (deleted)"
+    } else {
+        ""
+    };
+    format!("0::{}{suffix}\n", k.cgroups.path(cgroup, root))
 }
 
 /// `/proc/cgroups`: under cgroup v2 every controller's hierarchy is 0 (the JVM uses this to
@@ -739,18 +833,17 @@ pub(crate) fn file(
         ),
         b"cgroup.freeze" => (g.freeze as u8).to_string(),
         b"cpu.idle" | b"cpu.max.burst" | b"cpu.weight.nice" => "0".to_owned(),
-        b"memory.min" | b"memory.low" | b"memory.oom.group" | b"memory.swap.current" => {
-            "0".to_owned()
-        }
+        b"memory.min"
+        | b"memory.low"
+        | b"memory.oom.group"
+        | b"memory.swap.current"
+        | b"memory.swap.peak" => "0".to_owned(),
         b"cgroup.max.depth"
         | b"cgroup.max.descendants"
         | b"memory.high"
         | b"memory.swap.high"
         | b"pids.max" => "max".to_owned(),
-        b"cgroup.stat" => format!(
-            "nr_descendants {}\nnr_dying_descendants 0",
-            k.cgroups.descendants(id)
-        ),
+        b"cgroup.stat" => cgroup_stat(&k.cgroups, id),
         b"cpu.max" => "max 100000".to_owned(),
         b"cpu.weight" => "100".to_owned(),
         b"cpu.stat" => {
@@ -760,14 +853,14 @@ pub(crate) fn file(
                 tasks().fold(Default::default(), |sum, (_, t)| sum + t.cpu())
             };
             format!(
-                "usage_usec {}\nuser_usec {}\nsystem_usec {}\nnr_periods 0\nnr_throttled 0\n\
-                 throttled_usec 0\nnr_bursts 0\nburst_usec 0",
+                "usage_usec {}\nuser_usec {}\nsystem_usec {}\ncore_sched.force_idle_usec 0\n\
+                 nr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
                 cpu.total_ns / 1000,
                 cpu.user_ns() / 1000,
                 cpu.sys_ns / 1000
             )
         }
-        b"cpuset.cpus" | b"cpuset.mems" => String::new(),
+        b"cpuset.cpus" | b"cpuset.cpus.exclusive" | b"cpuset.mems" => String::new(),
         b"cpuset.cpus.effective" => format_cpu_list(effective_cpus(k, id)),
         b"cpuset.mems.effective" => "0".to_owned(),
         b"cpuset.cpus.partition" => "member".to_owned(),
@@ -796,12 +889,49 @@ pub(crate) fn file(
         b"memory.stat" if root => memory_stat(k),
         b"memory.stat" => child_memory_stat(k, id),
         b"memory.swap.events" => "high 0\nmax 0\nfail 0".to_owned(),
-        b"pids.current" => pids_current(k, id).to_string(),
+        b"pids.current" | b"pids.peak" => {
+            let current = pids_current(k, id) as u64;
+            g.pids_peak.set(g.pids_peak.get().max(current));
+            if name == b"pids.peak" {
+                g.pids_peak.get()
+            } else {
+                current
+            }
+            .to_string()
+        }
         b"pids.events" => format!("max {}", g.pids_events),
+        b"pids.events.local" => format!("max {}", g.pids_events_local),
         // Write-only ones (cgroup.kill)
         _ => return Err(Errno::EINVAL),
     };
     Ok(s + "\n")
+}
+
+/// Linux 6.12 `cgroup_stat_show`. Unlinked cgroups pinned by zombies count as dying.
+fn cgroup_stat(cgroups: &Cgroups, id: u64) -> String {
+    let controllers = CONTROLLERS
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, available))| *available);
+    let mut stat = format!("nr_descendants {}", cgroups.descendants(id));
+    for (ctl, (name, _)) in controllers.clone() {
+        write!(stat, "\nnr_subsys_{name} {}", cgroups.subsys_count(id, ctl)).unwrap();
+    }
+    let mut dying = 0;
+    let mut dying_subsys = [0; CONTROLLERS.len()];
+    for (&child, g) in &cgroups.removed {
+        if cgroups.lineage(child).any(|c| c == id) {
+            dying += 1;
+            for (ctl, _) in controllers.clone() {
+                dying_subsys[ctl] += (g.controllers >> ctl) & 1;
+            }
+        }
+    }
+    write!(stat, "\nnr_dying_descendants {dying}").unwrap();
+    for (ctl, (name, _)) in controllers {
+        write!(stat, "\nnr_dying_subsys_{name} {}", dying_subsys[ctl]).unwrap();
+    }
+    stat
 }
 
 /// Lists the names in a controller bitmask in [`CONTROLLERS`] order, separated by spaces.
@@ -851,8 +981,8 @@ fn events(e: &Events) -> String {
     )
 }
 
-/// `memory.stat`, following Linux 6.1's `memory_stat_format` (for a configuration with swap and
-/// transparent huge pages but no zswap), in bytes. Only the host process's anonymous memory can be
+/// `memory.stat`, following Linux 6.12's `memory_stat_format` with swap, zswap and
+/// transparent huge page counters, in bytes. Only the host process's anonymous memory can be
 /// measured (the same as `memory.current`): private and swapped-out memory counts as anon, shared
 /// as shmem (Linux's file includes shmem), all in active_anon; there is no reclaimable page cache,
 /// so inactive_file is 0. .NET's GC computes usage as `memory.current` minus inactive_file, and
@@ -889,6 +1019,8 @@ fn memory_stat_with(anon: u64, shmem: u64, pagetables: u64) -> String {
     }
     put("shmem", shmem);
     for name in [
+        "zswap",
+        "zswapped",
         "file_mapped",
         "file_dirty",
         "file_writeback",
@@ -978,6 +1110,13 @@ pub(crate) fn write(
     if file_mode(name).is_none_or(|m| m & 0o200 == 0) {
         return Err(Errno::EINVAL);
     }
+    // Linux's `memory_peak_write` resets the peak on any non-empty write, including non-UTF-8.
+    if matches!(name, b"memory.peak" | b"memory.swap.peak") {
+        if name == b"memory.peak" && !data.is_empty() {
+            reset_memory_peak(k, id);
+        }
+        return Ok(());
+    }
     let text = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
     let word = text.trim();
     match name {
@@ -1018,6 +1157,30 @@ pub(crate) fn write(
             }
             // Record exact transitions for observed descendants, including empty cgroups.
             freeze_changed(k, id);
+            Ok(())
+        }
+        b"cpuset.cpus.exclusive" => {
+            let limit = appine_hal::host_cpus().len();
+            let mask = parse_cpu_mask(word, limit)?;
+            // Root writes have already failed the nsdelegate check.
+            let parent = k.cgroups.map[&id].parent.unwrap();
+            for &sibling in k.cgroups.map[&parent]
+                .children
+                .values()
+                .filter(|&&s| s != id)
+            {
+                if let Some(value) = k.cgroups.map[&sibling].values.get(name)
+                    && parse_cpu_mask(value, limit)? & mask != 0
+                {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            k.cgroups
+                .map
+                .get_mut(&id)
+                .unwrap()
+                .values
+                .insert(b"cpuset.cpus.exclusive", format_cpu_list(mask));
             Ok(())
         }
         b"cgroup.type" => match word {
@@ -1166,6 +1329,11 @@ fn subtree_control(k: &mut Kernel, id: u64, text: &str, owner: (u32, u32)) -> Re
     }
     let adds_event_files = enable & ((1 << MEMORY) | (1 << PIDS)) != 0;
     for child_id in children {
+        if enable & (1 << PIDS) != 0 {
+            k.cgroups.map[&child_id]
+                .pids_peak
+                .set(pids_current(k, child_id) as u64);
+        }
         let child = k.cgroups.map.get_mut(&child_id).unwrap();
         child.update_controller_files(enable, disable, owner);
         if adds_event_files && k.inotify.borrow().watches(key(child_id, b"")) {
@@ -1177,6 +1345,7 @@ fn subtree_control(k: &mut Kernel, id: u64, text: &str, owner: (u32, u32)) -> Re
         // Drop the disabled controllers' state (Linux's css) and retire their observations.
         if disable & (1 << PIDS) != 0 {
             k.cgroups.mark_dirty(child_id, b"pids.events");
+            k.cgroups.mark_dirty(child_id, b"pids.events.local");
         }
         if disable & (1 << MEMORY) != 0 {
             k.cgroups.mark_dirty(child_id, b"memory.events");
@@ -1187,6 +1356,8 @@ fn subtree_control(k: &mut Kernel, id: u64, text: &str, owner: (u32, u32)) -> Re
         };
         if disable & 1 << PIDS != 0 {
             child.pids_events = 0;
+            child.pids_events_local = 0;
+            child.pids_peak.set(0);
         }
         if disable & 1 << MEMORY != 0 {
             child.mem_events = Events::default();
@@ -1327,17 +1498,11 @@ fn parse_value(name: &[u8], word: &str, old: Option<&str>) -> Result<String, Err
         }
         b"cpuset.cpus" | b"cpuset.mems" => {
             let limit = if name == b"cpuset.cpus" {
-                appine_hal::host_cpus().len() as i64
+                appine_hal::host_cpus().len()
             } else {
                 1
             };
-            for part in word.split(',').filter(|p| !p.is_empty()) {
-                let (a, b) = part.split_once('-').unwrap_or((part, part));
-                let (a, b) = (int(a)?, int(b)?);
-                if a > b || a < 0 || b >= limit {
-                    return Err(Errno::EINVAL);
-                }
-            }
+            parse_cpu_mask(word, limit).map_err(|_| Errno::EINVAL)?;
             word.to_owned()
         }
         b"cpuset.cpus.partition" => match word {
@@ -1384,36 +1549,62 @@ fn may_write_procs(k: &Kernel, cred: &Cred, id: u64) -> Result<(), Errno> {
     cred.permission(&st, crate::cred::MAY_WRITE)
 }
 
-/// Before a forked task is placed into cgroup `dst` (Linux's `pids_can_fork`): the task count of
-/// it and of every ancestor with pids enabled must not exceed `pids.max`; exceeding it is EAGAIN,
-/// recorded in the `pids.events` of the nearest cgroup with pids enabled, with a kernel log
-/// message the first time.
-pub(crate) fn pids_charge(k: &mut Kernel, dst: u64) -> Result<(), Errno> {
-    let enabled = |c: u64| k.cgroups.controllers(c) & 1 << PIDS != 0;
-    let Some(css) = k.cgroups.ancestors(dst).find(|&c| enabled(c)) else {
-        return Ok(());
-    };
-    let over = k.cgroups.ancestors(css).filter(|&c| enabled(c)).any(|c| {
-        let limit = k.cgroups.map[&c].values.get(&b"pids.max"[..]);
-        limit
-            .and_then(|v| v.parse::<usize>().ok())
-            .is_some_and(|max| pids_current(k, c) + 1 > max)
-    });
-    if !over {
-        return Ok(());
+/// Samples subtree task counts after a membership change.
+fn update_pids_peak(k: &Kernel, id: u64) {
+    for c in k.cgroups.ancestors(id) {
+        if let Some(g) = k.cgroups.get(c)
+            && k.cgroups.controllers(c) & (1 << PIDS) != 0
+        {
+            g.pids_peak
+                .set(g.pids_peak.get().max(pids_current(k, c) as u64));
+        }
     }
-    let path = k.cgroups.path(css, ROOT);
-    let g = k.cgroups.map.get_mut(&css).unwrap();
-    g.pids_events += 1;
-    if g.pids_events == 1 {
+}
+
+/// Linux 6.12 `pids_try_charge` raises each watermark up to the first rejecting limit.
+pub(crate) fn pids_charge(k: &mut Kernel, dst: u64) -> Result<(), Errno> {
+    let mut ancestor = Some(dst);
+    while let Some(c) = ancestor {
+        let g = k.cgroups.get(c).ok_or(Errno::ENODEV)?;
+        ancestor = g.parent;
+        if k.cgroups.controllers(c) & (1 << PIDS) == 0 {
+            continue;
+        }
+        let next = pids_current(k, c) as u64 + 1;
+        if g.values
+            .get(&b"pids.max"[..])
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|max| next > max)
+        {
+            pids_event(k, c);
+            return Err(Errno::EAGAIN);
+        }
+        g.pids_peak.set(g.pids_peak.get().max(next));
+    }
+    Ok(())
+}
+
+/// Records a rejection at the limiting cgroup and in its ancestors' hierarchical events.
+fn pids_event(k: &mut Kernel, fail: u64) {
+    let g = k.cgroups.map.get_mut(&fail).unwrap();
+    g.pids_events_local += 1;
+    if g.pids_events_local == 1 {
+        let path = k.cgroups.path(fail, ROOT);
         crate::klog::printk(
             &k.klog,
             crate::klog::level::INFO,
             format_args!("cgroup: fork rejected by pids controller in {path}"),
         );
     }
-    record_change(k, css, b"pids.events");
-    Err(Errno::EAGAIN)
+    record_change(k, fail, b"pids.events.local");
+    // Delegating pids requires it to be enabled at every ancestor.
+    let mut ancestor = Some(fail);
+    while let Some(c) = ancestor {
+        let g = k.cgroups.map.get_mut(&c).unwrap();
+        g.pids_events += 1;
+        ancestor = g.parent;
+        record_change(k, c, b"pids.events");
+    }
 }
 
 // ---- Cpuset ----
@@ -1428,25 +1619,28 @@ pub(crate) fn online_cpus() -> u64 {
     }
 }
 
-/// Parses a validated Linux CPU range list (e.g. `"0,2-3"`) into a 64-bit mask.
-fn parse_cpu_mask(spec: &str) -> u64 {
-    let mut mask = 0u64;
+/// Parses a CPU range list such as "0,2-3", distinguishing malformed and out-of-range CPUs.
+fn parse_cpu_mask(spec: &str, limit: usize) -> Result<u64, Errno> {
+    let limit = limit.min(64);
+    let mut mask = 0;
     for part in spec.split(',').filter(|p| !p.is_empty()) {
-        let (a, b) = part.split_once('-').unwrap_or((part, part));
-        let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else {
-            continue;
-        };
-        if a > b || a >= 64 {
-            continue;
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let first = first.parse::<usize>().map_err(|_| Errno::EINVAL)?;
+        let last = last.parse::<usize>().map_err(|_| Errno::EINVAL)?;
+        if first > last {
+            return Err(Errno::EINVAL);
         }
-        for cpu in a..=b.min(63) {
+        if last >= limit {
+            return Err(Errno::ERANGE);
+        }
+        for cpu in first..=last {
             mask |= 1u64 << cpu;
         }
     }
-    mask
+    Ok(mask)
 }
 
-/// Formats a non-zero CPU bitmask in canonical Linux range-list form (e.g. `"0-3"`, `"0,2-3"`).
+/// Formats a CPU bitmask in canonical Linux range-list form.
 fn format_cpu_list(mask: u64) -> String {
     let mut out = String::new();
     let mut i = 0u32;
@@ -1493,7 +1687,7 @@ fn effective_cpus_within(k: &Kernel, id: u64, online: u64) -> u64 {
             .get(c)
             .and_then(|g| g.values.get(&b"cpuset.cpus"[..]))
         {
-            let req = parse_cpu_mask(spec) & eff;
+            let req = parse_cpu_mask(spec, 64).unwrap_or(0) & eff;
             if req != 0 {
                 eff = req;
             }
@@ -1585,6 +1779,18 @@ pub(crate) fn measure_memory(k: &Kernel, id: u64) -> u64 {
     let used = subtree_rss(k, id);
     if let Some(g) = k.cgroups.get(id) {
         g.mem_peak.set(g.mem_peak.get().max(used));
+    }
+    used
+}
+
+/// Reset the peak to the current whole-app footprint or child subtree usage.
+fn reset_memory_peak(k: &Kernel, id: u64) -> u64 {
+    if id == ROOT {
+        return k.oom.reset_peak();
+    }
+    let used = subtree_rss(k, id);
+    if let Some(g) = k.cgroups.get(id) {
+        g.mem_peak.set(used);
     }
     used
 }
@@ -1727,7 +1933,7 @@ fn pids_current(k: &Kernel, id: u64) -> usize {
         .iter()
         .filter(|&(&tgid, _)| tgid != INIT)
         .map(|(_, g)| g.borrow())
-        .filter(|g| k.cgroups.is_within(g.cgroup, id))
+        .filter(|g| k.cgroups.lineage(g.cgroup).any(|c| c == id))
         .map(|g| g.threads.len() + !g.threads.contains(&g.tgid) as usize)
         .sum()
 }
@@ -1744,6 +1950,14 @@ fn members(k: &Kernel) -> impl Iterator<Item = (Tid, u64)> + '_ {
 mod tests {
     use super::*;
 
+    const PIDS_PEAK: &[u8] = b"pids.peak";
+    const PIDS_EVENTS: &[u8] = b"pids.events";
+    const PIDS_EVENTS_LOCAL: &[u8] = b"pids.events.local";
+
+    fn read(k: &Kernel, id: u64, name: &[u8]) -> String {
+        file(k, id, name, &|tid| tid).unwrap()
+    }
+
     #[test]
     fn controller_notifications_follow_the_file_and_its_lifetime() {
         let shared = crate::kernel::Shared::new(Kernel::new(crate::process::Tier::Interpreter));
@@ -1753,7 +1967,10 @@ mod tests {
         let root_events = observe(&mut k, ROOT, b"memory.events").unwrap();
         let root_local = observe(&mut k, ROOT, b"memory.events.local").unwrap();
         let local = observe(&mut k, child, b"memory.events.local").unwrap();
-        let pids = observe(&mut k, child, b"pids.events").unwrap();
+        let pids = observe(&mut k, child, PIDS_EVENTS).unwrap();
+        let pids_local = observe(&mut k, child, PIDS_EVENTS_LOCAL).unwrap();
+        let root_pids = observe(&mut k, ROOT, PIDS_EVENTS).unwrap();
+        let root_pids_local = observe(&mut k, ROOT, PIDS_EVENTS_LOCAL).unwrap();
 
         memory_event(&mut k, child, |e| e.oom += 1);
         memory_event(&mut k, child, |e| e.oom += 1);
@@ -1772,7 +1989,8 @@ mod tests {
             .insert(b"pids.max", "0".into());
         assert_eq!(pids_charge(&mut k, child), Err(Errno::EAGAIN));
         notify_changes(&mut k);
-        assert_eq!(pids.get(), 2);
+        assert_eq!((pids.get(), pids_local.get()), (2, 2));
+        assert_eq!((root_pids.get(), root_pids_local.get()), (2, 1));
 
         subtree_control(&mut k, ROOT, "-memory", (0, 0)).unwrap();
         notify_changes(&mut k);
@@ -1781,6 +1999,195 @@ mod tests {
         memory_event(&mut k, child, |e| e.max += 1);
         notify_changes(&mut k);
         assert_eq!((local.get(), reopened.get(), root_events.get()), (2, 2, 3));
+
+        subtree_control(&mut k, ROOT, "-pids", (0, 0)).unwrap();
+        notify_changes(&mut k);
+        subtree_control(&mut k, ROOT, "+pids", (0, 0)).unwrap();
+        for (name, retired) in [(PIDS_EVENTS, pids), (PIDS_EVENTS_LOCAL, pids_local)] {
+            assert_eq!(read(&k, child, name), "max 0\n");
+            let fresh = observe(&mut k, child, name).unwrap();
+            assert_eq!((retired.get(), fresh.get()), (2, 1));
+        }
+        assert_eq!(read(&k, ROOT, PIDS_EVENTS), "max 1\n");
+    }
+
+    #[test]
+    fn rejected_charge_records_the_limiting_cgroup_and_keeps_lower_peaks() {
+        let shared = crate::kernel::Shared::new(Kernel::new(crate::process::Tier::Interpreter));
+        let mut k = shared.lock();
+        let cred = Cred::root();
+        let parent = k.cgroups.mkdir(ROOT, b"parent", &cred, 0o755).unwrap();
+        let child = k.cgroups.mkdir(parent, b"child", &cred, 0o755).unwrap();
+        let leaf = k.cgroups.mkdir(child, b"leaf", &cred, 0o755).unwrap();
+        subtree_control(&mut k, ROOT, "+pids", (0, 0)).unwrap();
+        subtree_control(&mut k, parent, "+pids", (0, 0)).unwrap();
+        let pid_ns = crate::pidns::PidNs::init();
+        let writer = Writer {
+            tid: 0,
+            pid_ns: &pid_ns,
+            ns_root: ROOT,
+            opener: &cred,
+            cred: &cred,
+        };
+        let assert_events = |k: &Kernel, id, total, local| {
+            assert_eq!(read(k, id, PIDS_EVENTS), format!("max {total}\n"));
+            assert_eq!(read(k, id, PIDS_EVENTS_LOCAL), format!("max {local}\n"));
+        };
+
+        // The leaf shares the child's controller. Both limits would reject this charge.
+        write(&mut k, &writer, (child, b"pids.max"), b"0").unwrap();
+        write(&mut k, &writer, (parent, b"pids.max"), b"0").unwrap();
+        assert_eq!(pids_charge(&mut k, leaf), Err(Errno::EAGAIN));
+        assert_events(&k, child, 1, 1);
+        assert_events(&k, parent, 1, 0);
+        assert_events(&k, ROOT, 1, 0);
+        assert_eq!(read(&k, child, PIDS_PEAK), "0\n");
+
+        write(&mut k, &writer, (child, b"pids.max"), b"1").unwrap();
+        assert_eq!(pids_charge(&mut k, child), Err(Errno::EAGAIN));
+        assert_events(&k, child, 1, 1);
+        assert_events(&k, parent, 2, 1);
+        assert_events(&k, ROOT, 2, 0);
+        assert_eq!(read(&k, child, b"pids.current"), "0\n");
+        assert_eq!(read(&k, child, PIDS_PEAK), "1\n");
+        assert_eq!(read(&k, parent, PIDS_PEAK), "0\n");
+        assert_eq!(read(&k, ROOT, PIDS_PEAK), "0\n");
+
+        assert_eq!(pids_charge(&mut k, leaf), Err(Errno::EAGAIN));
+        let log = String::from_utf8(k.klog.borrow_mut().read_all(usize::MAX, false)).unwrap();
+        let rejections: Vec<_> = log
+            .lines()
+            .filter_map(|line| {
+                line.split_once("cgroup: fork rejected by pids controller in ")
+                    .map(|(_, path)| path)
+            })
+            .collect();
+        assert_eq!(rejections, ["/parent/child", "/parent"]);
+    }
+
+    #[test]
+    fn pids_peak_follows_membership_and_controller_lifetime() {
+        const TGID: Tid = 210;
+        let shared = crate::kernel::Shared::new(Kernel::new(crate::process::Tier::Interpreter));
+        let mut k = shared.lock();
+        let cred = Cred::root();
+        let pid_ns = crate::pidns::PidNs::init();
+        let writer = Writer {
+            tid: TGID,
+            pid_ns: &pid_ns,
+            ns_root: ROOT,
+            opener: &cred,
+            cred: &cred,
+        };
+        let child = k.cgroups.mkdir(ROOT, b"child", &cred, 0o755).unwrap();
+        let leaf = k.cgroups.mkdir(child, b"leaf", &cred, 0o755).unwrap();
+        let (group, _task, _cpu) = add_test_task(&mut k, TGID, leaf);
+        subtree_control(&mut k, ROOT, "+pids", (0, 0)).unwrap();
+        migrate(&mut k, (TGID, &cred), (ROOT, ROOT), true).unwrap();
+        // The first read comes after the pre-existing task left.
+        assert_eq!(read(&k, child, PIDS_PEAK), "1\n");
+        for id in [ROOT, child] {
+            for name in [PIDS_PEAK, PIDS_EVENTS, PIDS_EVENTS_LOCAL] {
+                assert_eq!(
+                    k.cgroups.get(id).unwrap().attrs(name).unwrap().mode,
+                    mode::S_IFREG | 0o444
+                );
+            }
+            let ns_writer = Writer {
+                ns_root: id,
+                ..writer
+            };
+            assert_eq!(
+                write(&mut k, &ns_writer, (id, PIDS_PEAK), b"1"),
+                Err(Errno::EPERM)
+            );
+        }
+        assert_eq!(
+            write(&mut k, &writer, (child, PIDS_PEAK), b"1"),
+            Err(Errno::EINVAL)
+        );
+        subtree_control(&mut k, ROOT, "-pids", (0, 0)).unwrap();
+        assert_eq!(file(&k, child, PIDS_PEAK, &|t| t), Err(Errno::ENODEV));
+        assert_eq!(
+            write(&mut k, &writer, (child, PIDS_PEAK), b"1"),
+            Err(Errno::ENODEV)
+        );
+        subtree_control(&mut k, ROOT, "+pids", (0, 0)).unwrap();
+        assert_eq!(read(&k, child, PIDS_PEAK), "0\n");
+
+        migrate(&mut k, (TGID, &cred), (leaf, ROOT), true).unwrap();
+        migrate(&mut k, (TGID, &cred), (ROOT, ROOT), true).unwrap();
+        assert_eq!(read(&k, child, PIDS_PEAK), "1\n");
+        migrate(&mut k, (TGID, &cred), (leaf, ROOT), true).unwrap();
+        pids_charge(&mut k, leaf).unwrap();
+        assert_eq!(read(&k, child, PIDS_PEAK), "2\n");
+        group.borrow_mut().threads.push(TGID + 1);
+        task_changed(&k, leaf);
+        k.tasks.remove(&TGID);
+        k.groups.remove(&TGID);
+        task_changed(&k, leaf);
+        assert_eq!(read(&k, child, b"pids.current"), "0\n");
+        assert_eq!(read(&k, child, PIDS_PEAK), "2\n");
+        assert_eq!(read(&k, ROOT, PIDS_PEAK), "2\n");
+        rmdir(&mut k, leaf).unwrap();
+        rmdir(&mut k, child).unwrap();
+        assert_eq!(file(&k, child, PIDS_PEAK, &|t| t), Err(Errno::ENODEV));
+        assert_eq!(
+            write(&mut k, &writer, (child, PIDS_PEAK), b"1"),
+            Err(Errno::ENODEV)
+        );
+    }
+
+    #[test]
+    fn pids_current_and_peak_reads_sample_live_tasks() {
+        const TGID: Tid = 220;
+        let shared = crate::kernel::Shared::new(Kernel::new(crate::process::Tier::Interpreter));
+        let mut k = shared.lock();
+        let child = k
+            .cgroups
+            .mkdir(ROOT, b"child", &Cred::root(), 0o755)
+            .unwrap();
+        subtree_control(&mut k, ROOT, "+pids", (0, 0)).unwrap();
+        let (group, _task, _cpu) = add_test_task(&mut k, TGID, child);
+        let baseline = group.borrow().threads.len();
+
+        // Change the live thread list without a charge or membership hook to isolate the read.
+        for (name, extra) in [(b"pids.current".as_slice(), 1), (PIDS_PEAK, 2)] {
+            group
+                .borrow_mut()
+                .threads
+                .extend((1..=extra).map(|n| TGID + n));
+            let expected = format!("{}\n", baseline + extra as usize);
+            assert_eq!(read(&k, child, name), expected);
+            group.borrow_mut().threads.truncate(baseline);
+            assert_eq!(read(&k, child, PIDS_PEAK), expected);
+        }
+    }
+
+    #[test]
+    fn cgroup_stat_counts_enabled_subsystems_including_self() {
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        let cred = Cred::root();
+        let parent = k.cgroups.mkdir(ROOT, b"p", &cred, 0o755).unwrap();
+        let child = k.cgroups.mkdir(parent, b"q", &cred, 0o755).unwrap();
+        let assert_stat = |k: &Kernel, id, descendants, cpuset, cpu, memory, pids| {
+            assert_eq!(
+                read(k, id, b"cgroup.stat"),
+                format!(
+                    "nr_descendants {descendants}\nnr_subsys_cpuset {cpuset}\nnr_subsys_cpu {cpu}\n\
+                     nr_subsys_memory {memory}\nnr_subsys_pids {pids}\nnr_dying_descendants 0\n\
+                     nr_dying_subsys_cpuset 0\nnr_dying_subsys_cpu 0\nnr_dying_subsys_memory 0\n\
+                     nr_dying_subsys_pids 0\n"
+                )
+            );
+        };
+        assert_stat(&k, ROOT, 2, 1, 1, 1, 1);
+        assert_stat(&k, parent, 1, 0, 0, 0, 0);
+        subtree_control(&mut k, ROOT, "+pids +memory", (0, 0)).unwrap();
+        subtree_control(&mut k, parent, "+pids", (0, 0)).unwrap();
+        assert_stat(&k, ROOT, 2, 1, 1, 2, 3);
+        assert_stat(&k, parent, 1, 0, 0, 1, 2);
+        assert_stat(&k, child, 0, 0, 0, 0, 1);
     }
 
     /// Creating child cgroups: duplicate names (including this cgroup's interface files) are
@@ -1915,8 +2322,18 @@ mod tests {
                 .contains_key(&b"memory.max"[..])
         );
 
+        assert_eq!(
+            write(&mut k, &writer, (child, b"memory.peak"), b"reset"),
+            Err(Errno::ENODEV)
+        );
+        subtree_control(&mut k, ROOT, "+memory", (0, 0)).unwrap();
+
         // Removing the cgroup causes reads/writes on existing files to return ENODEV.
         rmdir(&mut k, child).unwrap();
+        assert_eq!(
+            write(&mut k, &writer, (child, b"memory.peak"), b"reset"),
+            Err(Errno::ENODEV)
+        );
         assert_eq!(file(&k, child, b"pids.max", &|t| t), Err(Errno::ENODEV));
         assert_eq!(
             write(&mut k, &writer, (child, b"pids.max"), b"10\n"),
@@ -1954,11 +2371,7 @@ mod tests {
                 root: Node::ROOT,
                 cwd: Node::ROOT,
                 umask: 0o022,
-                mnt_ns: Rc::new(MntNs {
-                    id: INIT_MNT_NS,
-                    owner: crate::cred::UserNs::init(),
-                    anon: false,
-                }),
+                mnt_ns: MntNs::standalone(INIT_MNT_NS, crate::cred::UserNs::init()),
             })),
             group: group.clone(),
             vfs: None,
@@ -2091,6 +2504,204 @@ mod tests {
             "0\n"
         );
         assert_eq!(task.affinity.get(), 1);
+    }
+
+    #[test]
+    fn swap_peak_and_exclusive_cpus_follow_controller_lifetime() {
+        const PEAK: &[u8] = b"memory.swap.peak";
+        const EXCLUSIVE: &[u8] = b"cpuset.cpus.exclusive";
+        assert_eq!(parse_cpu_mask("63", 128), Ok(1 << 63));
+        assert_eq!(parse_cpu_mask("63-64", 128), Err(Errno::ERANGE));
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        let cred = Cred::root();
+        let pid_ns = crate::pidns::PidNs::init();
+        let writer = Writer {
+            tid: 0,
+            pid_ns: &pid_ns,
+            ns_root: ROOT,
+            opener: &cred,
+            cred: &cred,
+        };
+        let a = k.cgroups.mkdir(ROOT, b"a", &cred, 0o755).unwrap();
+        let b = k.cgroups.mkdir(ROOT, b"b", &cred, 0o755).unwrap();
+        subtree_control(&mut k, ROOT, "+memory +cpuset", (0, 0)).unwrap();
+
+        for (name, default) in [(PEAK, "0\n"), (EXCLUSIVE, "\n")] {
+            assert_eq!(file_mode(name), Some(0o644));
+            for id in [ROOT, a] {
+                assert_eq!(read(&k, id, name), default);
+                let local = Writer {
+                    ns_root: id,
+                    ..writer
+                };
+                assert_eq!(write(&mut k, &local, (id, name), b"1"), Err(Errno::EPERM));
+            }
+            k.cgroups.get(a).unwrap().mark_instantiated(name);
+            k.cgroups.attrs_mut(a, name).unwrap().uid = 1000;
+        }
+        for data in [&b""[..], b"1", &[0xff]] {
+            write(&mut k, &writer, (a, PEAK), data).unwrap();
+            assert_eq!(read(&k, a, PEAK), "0\n");
+        }
+        let set = |k: &mut Kernel, id, data: &[u8]| write(k, &writer, (id, EXCLUSIVE), data);
+        if appine_hal::host_cpus().len() > 1 {
+            set(&mut k, a, b"1,0").unwrap();
+            assert_eq!(read(&k, a, EXCLUSIVE), "0-1\n");
+            assert_eq!(set(&mut k, b, b"1"), Err(Errno::EINVAL));
+        }
+        set(&mut k, a, b"0-0,0").unwrap();
+        assert_eq!(read(&k, a, EXCLUSIVE), "0\n");
+        for (invalid, error) in [
+            (&b"1-0"[..], Errno::EINVAL),
+            (b"abc", Errno::EINVAL),
+            (b"64", Errno::ERANGE),
+        ] {
+            assert_eq!(set(&mut k, a, invalid), Err(error));
+        }
+        assert_eq!(set(&mut k, b, b"0"), Err(Errno::EINVAL));
+        assert_eq!(read(&k, b, EXCLUSIVE), "\n");
+        set(&mut k, a, b" \n").unwrap();
+        assert_eq!(read(&k, a, EXCLUSIVE), "\n");
+        set(&mut k, b, b"0").unwrap();
+        subtree_control(&mut k, ROOT, "-cpuset -memory", (0, 0)).unwrap();
+        for name in [PEAK, EXCLUSIVE] {
+            assert_eq!(write(&mut k, &writer, (a, name), b""), Err(Errno::ENODEV));
+            let group = k.cgroups.get(a).unwrap();
+            assert!(!group.is_instantiated(name));
+            assert!(!group.attrs.contains_key(name));
+        }
+        subtree_control(&mut k, ROOT, "+cpuset +memory", (0, 0)).unwrap();
+        assert_eq!(read(&k, b, EXCLUSIVE), "\n");
+        assert_eq!(read(&k, a, PEAK), "0\n");
+    }
+
+    #[test]
+    fn cgroup_612_stat_and_memory_event_fields() {
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        let child = k
+            .cgroups
+            .mkdir(ROOT, b"child", &Cred::root(), 0o755)
+            .unwrap();
+        subtree_control(&mut k, ROOT, "+memory", (0, 0)).unwrap();
+        memory_event(&mut k, child, |e| {
+            e.oom_kill += 3;
+            e.oom_group_kill += 1;
+        });
+        let events = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 3\noom_group_kill 1\n";
+        for id in [ROOT, child] {
+            assert_eq!(read(&k, id, b"memory.events"), events);
+            let cpu_stat = read(&k, id, b"cpu.stat");
+            assert!(
+                cpu_stat.contains("system_usec 0\ncore_sched.force_idle_usec 0\nnr_periods 0\n")
+            );
+            let stat = read(&k, id, b"memory.stat");
+            let keys: Vec<_> = stat
+                .lines()
+                .map(|line| line.split_once(' ').unwrap().0)
+                .collect();
+            let start = keys.iter().position(|&k| k == "shmem").unwrap();
+            assert_eq!(
+                &keys[start..start + 11],
+                &[
+                    "shmem",
+                    "zswap",
+                    "zswapped",
+                    "file_mapped",
+                    "file_dirty",
+                    "file_writeback",
+                    "swapcached",
+                    "anon_thp",
+                    "file_thp",
+                    "shmem_thp",
+                    "inactive_anon"
+                ]
+            );
+            assert!(stat.contains("\nzswap 0\nzswapped 0\n"));
+        }
+        assert_eq!(read(&k, child, b"memory.events.local"), events);
+        assert_eq!(
+            read(&k, ROOT, b"memory.events.local"),
+            "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+        );
+    }
+
+    #[test]
+    fn memory_peak_reset_tracks_child_usage_and_respects_delegation() {
+        let shared = crate::kernel::Shared::new(Kernel::new(crate::process::Tier::Interpreter));
+        let mut k = shared.lock();
+        let cred = Cred::root();
+        let pid_ns = crate::pidns::PidNs::init();
+        let writer = Writer {
+            tid: 0,
+            pid_ns: &pid_ns,
+            ns_root: ROOT,
+            opener: &cred,
+            cred: &cred,
+        };
+        let child = k.cgroups.mkdir(ROOT, b"child", &cred, 0o755).unwrap();
+        subtree_control(&mut k, ROOT, "+memory", (0, 0)).unwrap();
+        let name = &b"memory.peak"[..];
+        assert_eq!(file_mode(name), Some(0o644));
+        assert_eq!(
+            k.cgroups.get(child).unwrap().attrs(name).unwrap().mode,
+            mode::S_IFREG | 0o644
+        );
+        assert_eq!(
+            write(&mut k, &writer, (ROOT, name), b"1"),
+            Err(Errno::EPERM)
+        );
+        let child_writer = Writer {
+            ns_root: child,
+            ..writer
+        };
+        assert_eq!(
+            write(&mut k, &child_writer, (child, name), b"1"),
+            Err(Errno::EPERM)
+        );
+
+        let (_, task, _cpu) = add_test_task(&mut k, 210, child);
+        let mm = task.res.borrow().mm.clone();
+        let peak = |k: &Kernel| {
+            file(k, child, name, &|t| t)
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let baseline = subtree_rss(&k, child);
+        let bytes = [0x7a; 4096];
+        for data in [b"1\n".as_slice(), b"abc", b"\xff\xfe"] {
+            let addr = mm
+                .borrow_mut()
+                .mmap(
+                    0,
+                    bytes.len() as u64,
+                    appine_engine::prot::READ | appine_engine::prot::WRITE,
+                    crate::mm::flags::MAP_PRIVATE | crate::mm::flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            mm.borrow_mut().write_kernel(addr, &bytes).unwrap();
+            let high = peak(&k);
+            assert!(high >= baseline + bytes.len() as u64);
+            mm.borrow_mut().munmap(addr, bytes.len() as u64).unwrap();
+            assert_eq!(subtree_rss(&k, child), baseline);
+            assert_eq!(peak(&k), high);
+            write(&mut k, &writer, (child, name), b"").unwrap();
+            assert_eq!(peak(&k), high);
+            write(&mut k, &writer, (child, name), data).unwrap();
+            assert_eq!(peak(&k), baseline);
+            assert!(!k.cgroups.get(child).unwrap().values.contains_key(name));
+        }
+    }
+
+    #[test]
+    fn root_peak_reset_samples_the_app_footprint() {
+        let k = Kernel::new(crate::process::Tier::Interpreter);
+        k.oom.peak.set(u64::MAX);
+        let used = reset_memory_peak(&k, ROOT);
+        assert!(used < u64::MAX);
+        assert_eq!(k.oom.peak.get(), used);
     }
 
     #[test]

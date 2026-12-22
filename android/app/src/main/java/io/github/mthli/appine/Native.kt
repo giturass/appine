@@ -1,8 +1,26 @@
 package io.github.mthli.appine
 
 import android.os.Environment
+import android.system.OsConstants
+import android.view.Surface
 import java.io.IOException
 import java.util.function.IntConsumer
+import java.util.function.LongConsumer
+
+internal data class PortMapping(val protocol: String, val phonePort: Int, val guestPort: Int)
+
+internal data class DisplayWindow(val id: Long, val title: String, val appId: String, val active: Boolean)
+
+internal interface DisplayListener {
+    fun onWindowsChanged(count: Int, activeId: Long)
+    fun onFrameRequested()
+    fun onImeState(active: Boolean, x: Int, y: Int, width: Int, height: Int)
+    fun onGuestClipboard(text: String)
+}
+
+internal fun interface BackupProgress {
+    fun onProgress(done: Long, total: Long, bytes: Long)
+}
 
 /**
  * JNI interface of the native library libappine.so, implemented in hosts/android/src/lib.rs.
@@ -37,6 +55,66 @@ internal object Native {
     @JvmStatic
     @Throws(IOException::class)
     external fun syncRootfs(store: String)
+
+    /** Allocates a native cancellation flag handle for backup export/import operations. */
+    @JvmStatic
+    external fun newCancelFlag(): Long
+
+    /** Signals cancellation on a handle returned by [newCancelFlag]. */
+    @JvmStatic
+    external fun cancelFlag(flag: Long)
+
+    /** Releases a handle returned by [newCancelFlag]. */
+    @JvmStatic
+    external fun freeCancelFlag(flag: Long)
+
+    /** Streams stopped store [store] as a PAX `.tar.gz` backup to a duplicate of [fd]. */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun exportRootfs(store: String, fd: Int, cancel: Long, onProgress: BackupProgress?)
+
+    /** Creates store [store] and imports a `.tar.gz` backup from a duplicate of [fd]. */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun importRootfsFd(store: String, fd: Int, cancel: Long, onProgress: BackupProgress?)
+
+    /**
+     * Validates an imported backup store and returns `"alpine"` or `"debian"`, throwing a typed
+     * [IOException] message if unsupported or malformed.
+     */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun validateBackupStore(store: String): String
+
+    /**
+     * Opens [store] once without spawning a background reaper thread and invokes [action]
+     * synchronously with a thread-local session handle for [storeWriteFile] and [storeReadFile].
+     * The store is always closed before this call returns or propagates an exception.
+     */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun withStore(store: String, action: LongConsumer)
+
+    /**
+     * Writes a file using an active [withStore] [session] handle; with [overwrite] false, an
+     * existing file is left alone. New files are owned by [uid] and [gid].
+     */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun storeWriteFile(
+        session: Long,
+        path: String,
+        data: ByteArray,
+        mode: Int,
+        overwrite: Boolean,
+        uid: Int = 0,
+        gid: Int = 0,
+    )
+
+    /** Reads a regular file using an active [withStore] [session] handle (null when missing). */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun storeReadFile(session: Long, path: String): ByteArray?
 
     /**
      * Writes a file in the store; with [overwrite] false, an existing file is left alone. New files
@@ -156,7 +234,8 @@ internal object Native {
     external fun browseWritten(store: String, top: String, path: String)
 
     /**
-     * Starts the kernel; [tier] 0 is the interpreter, 1 is the DBT; [gpu] probes the Venus renderer.
+     * Starts the kernel; [tier] 0 is the interpreter, 1 is the DBT; [gpu] probes the Venus
+     * renderer; [gui] exposes the native Wayland compositor at `/run/appine/wayland-0`.
      * [sharedStorage] is mounted at /storage/emulated/0 and /sdcard; null disables it for isolated tests.
      */
     @JvmStatic
@@ -166,12 +245,158 @@ internal object Native {
         store: String,
         tier: Int,
         gpu: Boolean = false,
+        gui: Boolean = false,
         sharedStorage: String? = Environment.getExternalStorageDirectory().absolutePath,
     ): Long
 
     /** Whether the running kernel registered a host GPU renderer. */
     @JvmStatic
     external fun hasGpu(machine: Long): Boolean
+
+    /** Whether the running kernel started with Wayland graphical display support. */
+    @JvmStatic
+    external fun hasGui(machine: Long): Boolean
+
+    /** Registers or clears the callback receiving Wayland window-list and frame-request events. */
+    @JvmStatic
+    external fun displaySetListener(machine: Long, listener: DisplayListener?)
+
+    /** Attaches or resizes the [Surface] backing the lazy GLES 3.0 display renderer. */
+    @JvmStatic
+    external fun displayAttachSurface(
+        machine: Long,
+        surface: Surface,
+        widthPx: Int,
+        heightPx: Int,
+        density: Float,
+        scaleOverride: Float,
+    )
+
+    /** Detaches the display [Surface], tearing down EGL/GLES and pausing frame callbacks. */
+    @JvmStatic
+    external fun displayDetachSurface(machine: Long)
+
+    /** Drives one VSync render and `wl_surface.frame` callback batch from Android Choreographer. */
+    @JvmStatic
+    external fun displayVsync(machine: Long, timestampMs: Long)
+
+    /** Updates display scaling (`<= 0f` = Auto) and reconfigures outputs and windows. */
+    @JvmStatic
+    external fun displaySetScale(machine: Long, scaleOverride: Float)
+
+    /** Returns mapped Wayland toplevel summaries as `id\ttitle\tappId\tactive`, or null. */
+    @JvmStatic
+    external fun displayWindows(machine: Long): Array<String>?
+
+    fun readDisplayWindows(machine: Long): List<DisplayWindow> {
+        val rows = displayWindows(machine) ?: return emptyList()
+        return rows.mapNotNull { row ->
+            val parts = row.split('\t')
+            if (parts.size != 4) return@mapNotNull null
+            val id = parts[0].toLongOrNull() ?: return@mapNotNull null
+            DisplayWindow(id = id, title = parts[1], appId = parts[2], active = parts[3] == "1")
+        }
+    }
+
+    /** Brings [windowId] to the top of the Wayland focus stack. */
+    @JvmStatic
+    external fun displayActivateWindow(machine: Long, windowId: Long)
+
+    /** Requests graceful close (`xdg_toplevel.close`) for [windowId]. */
+    @JvmStatic
+    external fun displayCloseWindow(machine: Long, windowId: Long)
+
+    /** Injects absolute pointer motion in physical display-view pixels. */
+    @JvmStatic
+    external fun displayPointerMotion(machine: Long, xPx: Float, yPx: Float, timeMs: Int)
+
+    /** Injects relative pointer motion delta in physical display-view pixels (virtual touchpad). */
+    @JvmStatic
+    external fun displayPointerDelta(machine: Long, dxPx: Float, dyPx: Float, timeMs: Int)
+
+    /** Injects a Linux pointer button event (`BTN_LEFT = 0x110`, `BTN_RIGHT = 0x111`, etc.). */
+    @JvmStatic
+    external fun displayPointerButton(machine: Long, button: Int, pressed: Boolean, timeMs: Int)
+
+    /**
+     * Injects an atomic Wayland pointer scroll frame (`source`: 0 = wheel, 1 = finger) carrying
+     * optional horizontal and vertical axis deltas in a single `wl_pointer.frame`.
+     */
+    @JvmStatic
+    external fun displayPointerAxis(
+        machine: Long,
+        dx: Float,
+        dy: Float,
+        discreteX: Int,
+        discreteY: Int,
+        source: Int,
+        timeMs: Int,
+    )
+
+    /**
+     * Signals the end of a pointer scroll sequence (`wl_pointer.axis_stop` + `wl_pointer.frame`)
+     * for the indicated axes.
+     */
+    @JvmStatic
+    external fun displayPointerAxisStop(
+        machine: Long,
+        stopX: Boolean,
+        stopY: Boolean,
+        source: Int,
+        timeMs: Int,
+    )
+
+    /** Shows or hides the software/client pointer cursor layer. */
+    @JvmStatic
+    external fun displaySetCursorVisible(machine: Long, visible: Boolean)
+
+    /** Injects a direct touch event (`action`: 0=DOWN, 1=MOTION, 2=UP, 3=FRAME, 4=CANCEL). */
+    @JvmStatic
+    external fun displayTouch(
+        machine: Long,
+        action: Int,
+        id: Int,
+        xPx: Float,
+        yPx: Float,
+        timeMs: Int,
+    )
+
+    /** Updates XKB modifiers and injects a Linux evdev keyboard event (`linuxKeycode == 0` updates modifiers only). */
+    @JvmStatic
+    external fun displayKey(
+        machine: Long,
+        linuxKeycode: Int,
+        pressed: Boolean,
+        modsMask: Int,
+        lockedMask: Int,
+        timeMs: Int,
+    )
+
+    /** Sends an IME preedit string (`null` clears preedit) via `zwp_text_input_v3`. */
+    @JvmStatic
+    external fun displayImePreedit(
+        machine: Long,
+        text: String?,
+        cursorBeginBytes: Int,
+        cursorEndBytes: Int,
+    )
+
+    /** Commits IME text via `zwp_text_input_v3` or synthesizes `wl_keyboard` ASCII fallback. */
+    @JvmStatic
+    external fun displayImeCommit(machine: Long, text: String, modsMask: Int, timeMs: Int)
+
+    /** Deletes surrounding UTF-16 code units via `zwp_text_input_v3` or Backspace/Delete fallback. */
+    @JvmStatic
+    external fun displayImeDeleteSurrounding(
+        machine: Long,
+        beforeUtf16: Int,
+        afterUtf16: Int,
+        timeMs: Int,
+    )
+
+    /** Updates (`text != null`) or clears (`text == null`) the host clipboard selection offer. */
+    @JvmStatic
+    external fun displaySetClipboard(machine: Long, text: String?)
 
     /**
      * Boots by `/etc/inittab` (the kernel/process map; OpenRC on Alpine): blocks until the sysinit
@@ -234,11 +459,22 @@ internal object Native {
     @JvmStatic
     external fun consoleCwd(machine: Long, console: Int): String?
 
+    /** Live low-port bindings as (IP protocol, phone port, guest port) triples. Takes the BKL. */
+    @JvmStatic
+    private external fun portMappings(machine: Long): LongArray?
+
+    fun readPortMappings(machine: Long): List<PortMapping>? {
+        val rows = portMappings(machine) ?: return null
+        return (rows.indices step 3).map { i ->
+            val protocol = if (rows[i].toInt() == OsConstants.IPPROTO_TCP) "TCP" else "UDP"
+            PortMapping(protocol, phonePort = rows[i + 1].toInt(), guestPort = rows[i + 2].toInt())
+        }
+    }
+
     /**
-     * Takes the ports the guest listened on for the first time on a non-loopback address (design
-     * doc §12 item 7): each entry is `<process name>\t<port>\t<host port>`. Ports below 1024 that
-     * the host refuses have been moved to other ports, and other devices must connect to the one on
-     * the host. Takes the BKL; not called on the main thread.
+     * Drains first listens on non-loopback addresses. Each row contains the guest port, host port,
+     * bind IP (or `*` for a dual-stack wildcard), bound interface index and process name, separated
+     * by tabs. Other devices connect to the host port. Takes the BKL, so call on the worker.
      */
     @JvmStatic
     external fun takeListens(machine: Long): Array<String>?
@@ -283,12 +519,56 @@ internal object Native {
     external fun loginRuleInputs(machine: Long): LongArray?
 
     /**
+     * Enables or disables changed-directory tracking in the running kernel's store; disabling
+     * discards any buffered directories so VFS mutations skip tracking while file access is off.
+     */
+    @JvmStatic
+    external fun setTrackChangedDirs(machine: Long, track: Boolean)
+
+    /**
      * Takes the directories whose entries (create, delete, rename) the guest changed, written as
      * document IDs, so the Files app refreshes them. Recording starts only with the first call.
      * Takes the BKL; not called on the main thread.
      */
     @JvmStatic
     external fun takeChangedDirs(machine: Long): Array<String>?
+
+    internal class PollBatch(
+        val listens: Array<String>?,
+        val kills: Array<String>?,
+        val power: Int,
+        val processes: Int,
+        val cpuTime: Long,
+        val changedDirs: Array<String>?,
+        val loginRuleInputs: LongArray?,
+    )
+
+    @JvmStatic
+    private external fun pollBatch(
+        machine: Long,
+        trackChangedDirs: Boolean,
+        sampleLoginRules: Boolean,
+        scalars: LongArray,
+    ): Array<Any?>?
+
+    /**
+     * Drains periodic poll events and samples kernel statistics under one BKL hold.
+     * Returns null when the kernel handle is unavailable or the native poll failed.
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun poll(machine: Long, trackChangedDirs: Boolean, sampleLoginRules: Boolean): PollBatch? {
+        val scalars = longArrayOf(POWER_NONE.toLong(), -1L, -1L)
+        val raw = pollBatch(machine, trackChangedDirs, sampleLoginRules, scalars) ?: return null
+        return PollBatch(
+            listens = raw[0] as? Array<String>,
+            kills = raw[1] as? Array<String>,
+            power = scalars[0].toInt(),
+            processes = scalars[1].toInt(),
+            cpuTime = scalars[2],
+            changedDirs = raw[2] as? Array<String>,
+            loginRuleInputs = raw[3] as? LongArray,
+        )
+    }
 
     /**
      * Drops caches that can be rebuilt (translations kept in the pool and so on) and commits the

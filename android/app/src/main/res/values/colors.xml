@@ -51,5 +51,9 @@
     <color name="appine_dark_surface_container_highest">#31372F</color>
     <color name="appine_dark_outline">#8C9387</color>
     <color name="appine_dark_outline_variant">#42493F</color>
+    <!-- Light terminal colours (Catppuccin Latte); values-night has the dark pair. Native defaults in
+         hosts/android/src/vt.c use the same values. -->
+    <color name="terminal_background">#ffeff1f5</color>
+    <color name="terminal_foreground">#ff4c4f69</color>
 
 </resources>

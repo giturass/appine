@@ -461,7 +461,7 @@ static void test_creds(void)
         CHECK(setgroups(2, groups) == 0, "setgroups");
         gid_t back[4];
         CHECK(getgroups(4, back) == 2 && back[1] == 20, "getgroups");
-        /* Linux 6.1 check order as root: size/pointer checks after permission check */
+        /* Linux 6.12 check order as root: size/pointer checks after permission check */
         CHECK(syscall(SYS_setgroups, -1, (void *)1) == -1 && errno == EINVAL, "root setgroups(-1)");
         CHECK(syscall(SYS_setgroups, 65537, (void *)1) == -1 && errno == EINVAL, "root setgroups(65537)");
         CHECK(syscall(SYS_setgroups, 0, (void *)1) == 0, "root setgroups(0, badptr)");

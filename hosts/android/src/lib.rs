@@ -21,16 +21,22 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError};
 
+use appine_kernel::errno::Errno;
 use appine_kernel::vfs::browse;
-use appine_kernel::{ExitStatus, HostRoute, Machine, MachineOptions, Power, Stdio, Tier};
+use appine_kernel::vfs::store::Store;
+use appine_kernel::{
+    BackupValidationError, ExitStatus, HostRoute, Machine, MachineOptions, Power, Stdio, Tier,
+};
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JString};
+use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{
-    jboolean, jbooleanArray, jbyteArray, jint, jlong, jlongArray, jobjectArray, jstring,
+    jboolean, jbooleanArray, jbyteArray, jfloat, jint, jlong, jlongArray, jobject, jobjectArray,
+    jstring,
 };
 
 /// Runs the body of a JNI function. A panic in it (a kernel-layer bug outside the calls the kernel
@@ -61,6 +67,8 @@ macro_rules! guarded {
     }};
 }
 
+mod audio;
+mod display;
 mod gpu;
 mod vt;
 
@@ -182,6 +190,228 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_syncRootfs<'l>(
     })
 }
 
+/// Allocates a cancel flag handle for backup export/import operations.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_newCancelFlag<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jlong {
+    guarded!("Native.newCancelFlag", 0, {
+        let id = NEXT_CANCEL_FLAG.fetch_add(1, Ordering::Relaxed);
+        cancel_flags().insert(id, Arc::new(AtomicBool::new(false)));
+        id
+    })
+}
+
+/// Signals an allocated cancel flag; safe to call from any thread or after [`freeCancelFlag`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_cancelFlag<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    flag: jlong,
+) {
+    guarded!("Native.cancelFlag", (), {
+        if let Some(cancel) = cancel_flags().get(&flag) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
+}
+
+/// Releases a cancel flag handle from the handle table. Any in-flight backup operation retains its
+/// cloned `Arc<AtomicBool>` until it returns.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_freeCancelFlag<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    flag: jlong,
+) {
+    guarded!("Native.freeCancelFlag", (), {
+        cancel_flags().remove(&flag);
+    })
+}
+
+/// Streams a stopped store as a PAX `.tar.gz` archive to a duplicated copy of `fd`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_exportRootfs<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    store: JString<'l>,
+    fd: jint,
+    cancel: jlong,
+    on_progress: JObject<'l>,
+) {
+    guarded!("Native.exportRootfs", throws env, (), {
+        let Some(store) = string(&mut env, &store) else {
+            return;
+        };
+        let Some(file) = dup_fd_as_file(&mut env, fd, "export") else {
+            return;
+        };
+        let cancel_flag = lookup_cancel_flag(cancel);
+        let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let result = appine_kernel::export_rootfs(
+            store.as_ref(),
+            writer,
+            &cancel_flag,
+            |done, total, bytes| {
+                notify_backup_progress(&mut env, &on_progress, done, total, bytes);
+            },
+        );
+        if let Err(e) = result {
+            throw_backup_io_error(&mut env, "export", e);
+        }
+    })
+}
+
+/// Creates a new store at `store` and imports a `.tar.gz` archive from a duplicated copy of `fd`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_importRootfsFd<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    store: JString<'l>,
+    fd: jint,
+    cancel: jlong,
+    on_progress: JObject<'l>,
+) {
+    guarded!("Native.importRootfsFd", throws env, (), {
+        let Some(store) = string(&mut env, &store) else {
+            return;
+        };
+        let Some(file) = dup_fd_as_file(&mut env, fd, "import") else {
+            return;
+        };
+        let cancel_flag = lookup_cancel_flag(cancel);
+        let result =
+            appine_kernel::import_rootfs_reader(store.as_ref(), file, &cancel_flag, |bytes| {
+                notify_backup_progress(&mut env, &on_progress, bytes, 0, bytes);
+            });
+        if let Err(e) = result {
+            throw_backup_io_error(&mut env, "import", e);
+        }
+    })
+}
+
+/// Validates an imported backup store and returns `"alpine"` or `"debian"`, throwing a typed
+/// `IOException` message on rejection.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_validateBackupStore<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    store: JString<'l>,
+) -> jstring {
+    guarded!("Native.validateBackupStore", throws env, std::ptr::null_mut(), {
+        let Some(store) = string(&mut env, &store) else {
+            return std::ptr::null_mut();
+        };
+        match appine_kernel::validate_backup_store(store.as_ref()) {
+            Ok(distro) => env
+                .new_string(distro.as_str())
+                .map(JString::into_raw)
+                .unwrap_or(std::ptr::null_mut()),
+            Err(err) => {
+                let message = match err {
+                    BackupValidationError::UnsupportedDistro => {
+                        "backup:unsupported_distro".to_owned()
+                    }
+                    BackupValidationError::WrongArchitecture => {
+                        "backup:wrong_architecture".to_owned()
+                    }
+                    BackupValidationError::InvalidArchive => "backup:invalid_archive".to_owned(),
+                    BackupValidationError::Io(e) => format!("cannot validate backup: {e}"),
+                };
+                throw(&mut env, message);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Opens the store once without a background reaper thread and passes a thread-local session
+/// handle to `action` (`LongConsumer.accept(long)`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_withStore<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    store: JString<'l>,
+    action: JObject<'l>,
+) {
+    guarded!("Native.withStore", throws env, (), {
+        let Some(store) = string(&mut env, &store) else {
+            return;
+        };
+        let r = appine_kernel::with_store(store.as_ref(), |s| {
+            let guard = StoreSessionGuard::new(s);
+            env.call_method(&action, "accept", "(J)V", &[guard.id.into()])
+                .map(drop)
+                .map_err(|_| Errno::EIO)
+        });
+        if let Err(e) = r
+            && !env.exception_check().unwrap_or(true)
+        {
+            throw(&mut env, format!("cannot open {store}: {e}"));
+        }
+    })
+}
+
+/// Writes a file on an active [`Java_io_github_mthli_appine_Native_withStore`] session.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_storeWriteFile<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session: jlong,
+    path: JString<'l>,
+    data: JByteArray<'l>,
+    mode: jint,
+    overwrite: jboolean,
+    uid: jint,
+    gid: jint,
+) {
+    guarded!("Native.storeWriteFile", throws env, (), {
+        let Some(path) = string(&mut env, &path) else {
+            return;
+        };
+        let Ok(data) = env.convert_byte_array(&data) else {
+            return;
+        };
+        let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
+            throw(&mut env, format!("cannot write {path}: invalid uid/gid"));
+            return;
+        };
+        let r = with_store_session(session, |s| {
+            appine_kernel::write_file_in(
+                s,
+                &path,
+                &data,
+                mode as u32,
+                overwrite != 0,
+                uid,
+                gid,
+            )
+        });
+        if let Err(e) = r {
+            throw(&mut env, format!("cannot write {path}: {e}"));
+        }
+    })
+}
+
+/// Reads a regular file on an active [`Java_io_github_mthli_appine_Native_withStore`] session.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_storeReadFile<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session: jlong,
+    path: JString<'l>,
+) -> jbyteArray {
+    guarded!("Native.storeReadFile", throws env, std::ptr::null_mut(), {
+        let Some(path) = string(&mut env, &path) else {
+            return std::ptr::null_mut();
+        };
+        let r = with_store_session(session, |s| appine_kernel::read_file_in(s, &path));
+        read_file_result(&mut env, &path, r)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_writeFile<'l>(
     mut env: JNIEnv<'l>,
@@ -201,14 +431,18 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_writeFile<'l>(
         let Ok(data) = env.convert_byte_array(&data) else {
             return;
         };
+        let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
+            throw(&mut env, format!("cannot write {path}: invalid uid/gid"));
+            return;
+        };
         let r = appine_kernel::write_file(
             store.as_ref(),
             &path,
             &data,
             mode as u32,
             overwrite != 0,
-            uid as u32,
-            gid as u32,
+            uid,
+            gid,
         );
         if let Err(e) = r {
             throw(&mut env, format!("cannot write {path}: {e}"));
@@ -231,18 +465,103 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_readFile<'l>(
         let (Some(store), Some(path)) = (string(&mut env, &store), string(&mut env, &path)) else {
             return std::ptr::null_mut();
         };
-        match appine_kernel::read_file(store.as_ref(), &path) {
-            Ok(data) => env
-                .byte_array_from_slice(&data)
-                .map(JByteArray::into_raw)
-                .unwrap_or(std::ptr::null_mut()),
-            Err(appine_kernel::errno::Errno::ENOENT) => std::ptr::null_mut(),
-            Err(e) => {
-                throw(&mut env, format!("cannot read {path}: {e}"));
-                std::ptr::null_mut()
-            }
-        }
+        let r = appine_kernel::read_file(store.as_ref(), &path);
+        read_file_result(&mut env, &path, r)
     })
+}
+
+fn read_file_result(
+    env: &mut JNIEnv<'_>,
+    path: &str,
+    result: Result<Vec<u8>, Errno>,
+) -> jbyteArray {
+    match result {
+        Ok(data) => env
+            .byte_array_from_slice(&data)
+            .map(JByteArray::into_raw)
+            .unwrap_or(std::ptr::null_mut()),
+        Err(Errno::ENOENT) => std::ptr::null_mut(),
+        Err(e) => {
+            throw(env, format!("cannot read {path}: {e}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Active stack-scoped [`Store`] session bound to the opening thread for the duration of
+/// [`Java_io_github_mthli_appine_Native_withStore`].
+struct ActiveStoreSession {
+    store: *const Store,
+    in_use: bool,
+}
+
+static NEXT_STORE_SESSION: AtomicI64 = AtomicI64::new(1);
+
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
+    static STORE_SESSIONS: std::cell::RefCell<BTreeMap<jlong, ActiveStoreSession>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+struct StoreSessionGuard {
+    id: jlong,
+}
+
+impl StoreSessionGuard {
+    fn new(store: &Store) -> Self {
+        let id = NEXT_STORE_SESSION.fetch_add(1, Ordering::Relaxed);
+        STORE_SESSIONS.with(|sessions| {
+            sessions.borrow_mut().insert(
+                id,
+                ActiveStoreSession {
+                    store: std::ptr::from_ref(store),
+                    in_use: false,
+                },
+            );
+        });
+        Self { id }
+    }
+}
+
+impl Drop for StoreSessionGuard {
+    fn drop(&mut self) {
+        STORE_SESSIONS.with(|sessions| {
+            sessions.borrow_mut().remove(&self.id);
+        });
+    }
+}
+
+fn with_store_session<R>(
+    handle: jlong,
+    f: impl FnOnce(&Store) -> Result<R, Errno>,
+) -> Result<R, Errno> {
+    let ptr = STORE_SESSIONS.with(|sessions| {
+        let mut map = sessions.borrow_mut();
+        let entry = map.get_mut(&handle)?;
+        if entry.in_use {
+            return None;
+        }
+        entry.in_use = true;
+        Some(entry.store)
+    });
+    let Some(ptr) = ptr else {
+        return Err(Errno::EBADF);
+    };
+    struct BusyGuard(jlong);
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            STORE_SESSIONS.with(|sessions| {
+                if let Some(entry) = sessions.borrow_mut().get_mut(&self.0) {
+                    entry.in_use = false;
+                }
+            });
+        }
+    }
+    let _busy = BusyGuard(handle);
+    // SAFETY: `StoreSessionGuard` removes `handle` from this thread's map before the `Store` on
+    // `Native_withStore`'s stack is dropped, `STORE_SESSIONS` is thread-local so no other thread
+    // can observe `ptr`, and `in_use` prevents re-entrant access on the same handle.
+    f(unsafe { &*ptr })
 }
 
 // ---- The host browsing the store (DocumentsProvider, the android/documents map) ----
@@ -489,12 +808,16 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseImport<'l>(
         ) else {
             return std::ptr::null_mut();
         };
+        let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
+            browse_error(&mut env, &format!("import {name} into"), &home, Errno::EINVAL);
+            return std::ptr::null_mut();
+        };
         let r = appine_kernel::browse_changing(store.as_ref(), |s, changes| {
             browse::import_file(
                 s,
                 &browse::decode_path(&home),
                 name.as_bytes(),
-                (uid as u32, gid as u32),
+                (uid, gid),
                 |file| {
                     env.call_method(&writer, "accept", "(I)V", &[file.as_raw_fd().into()])
                         .map(drop)
@@ -542,6 +865,10 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseCreate<'l>(
         ) else {
             return std::ptr::null_mut();
         };
+        let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
+            browse_error(&mut env, "create in", &dir, Errno::EINVAL);
+            return std::ptr::null_mut();
+        };
         let r = appine_kernel::browse_changing(store.as_ref(), |s, changes| {
             browse::create(
                 s,
@@ -549,7 +876,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseCreate<'l>(
                 &browse::decode_path(&dir),
                 name.as_bytes(),
                 directory != 0,
-                (uid as u32, gid as u32),
+                (uid, gid),
                 changes,
             )
         });
@@ -769,6 +1096,7 @@ fn browse_error(env: &mut JNIEnv<'_>, what: &str, path: &str, e: appine_kernel::
 struct RegisteredMachine {
     machine: Arc<Machine>,
     has_gpu: bool,
+    display: Option<Arc<display::AndroidDisplay>>,
 }
 
 /// Handle → Machine (module docs).
@@ -782,6 +1110,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     store: JString<'l>,
     tier: jint,
     gpu: jboolean,
+    gui: jboolean,
     shared_storage: JString<'l>,
 ) -> jlong {
     guarded!("Native.start", throws env, 0, {
@@ -815,7 +1144,16 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             None
         };
         let has_gpu = renderer.is_some();
-        match Machine::start_with_renderer(&options, renderer) {
+        let audio = Some(audio::AndroidAudioBackend::new() as Arc<dyn appine_kernel::audio::AudioBackend>);
+        let display_host = if gui != 0 {
+            Some(display::AndroidDisplay::new(&env))
+        } else {
+            None
+        };
+        let display_backend = display_host
+            .as_ref()
+            .map(|d| Arc::clone(d) as Arc<dyn appine_kernel::display::DisplayBackend>);
+        match Machine::start_with_devices(&options, renderer, audio, display_backend) {
             Ok(m) => {
                 if let Some(path) = shared_storage
                     && let Err(e) = m.mount_shared_storage(&path)
@@ -829,6 +1167,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
                     RegisteredMachine {
                         machine: Arc::new(m),
                         has_gpu,
+                        display: display_host,
                     },
                 );
                 handle
@@ -850,6 +1189,388 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_hasGpu<'l>(
 ) -> jboolean {
     guarded!("Native.hasGpu", 0, {
         jboolean::from(machines().get(&handle).is_some_and(|e| e.has_gpu))
+    })
+}
+
+/// Whether the running kernel started with Wayland graphical display support.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_hasGui<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jboolean {
+    guarded!("Native.hasGui", 0, {
+        jboolean::from(machines().get(&handle).is_some_and(|e| e.display.is_some()))
+    })
+}
+
+/// Registers or clears the Kotlin `DisplayListener` callback for a GUI-enabled kernel.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetListener<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    listener: JObject<'l>,
+) {
+    guarded!("Native.displaySetListener", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_listener(&env, &listener);
+        }
+    })
+}
+
+/// Attaches or resizes the Android `Surface` used by the lazy GLES 3.0 display renderer.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayAttachSurface<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    surface: JObject<'l>,
+    width_px: jint,
+    height_px: jint,
+    density: jfloat,
+    scale_override: jfloat,
+) {
+    guarded!("Native.displayAttachSurface", (), {
+        if let Some(d) = display_of(handle) {
+            d.attach_surface(&env, &surface, width_px, height_px, density, scale_override);
+        }
+    })
+}
+
+/// Detaches the Android `Surface`, tearing down EGL/GLES and pausing frame callbacks.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayDetachSurface<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) {
+    guarded!("Native.displayDetachSurface", (), {
+        if let Some(d) = display_of(handle) {
+            d.detach_surface();
+        }
+    })
+}
+
+/// Drives one VSync frame render and `wl_surface.frame` callback batch from `Choreographer`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayVsync<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    timestamp_ms: jlong,
+) {
+    guarded!("Native.displayVsync", (), {
+        if let Some(d) = display_of(handle) {
+            d.on_vsync(timestamp_ms);
+        }
+    })
+}
+
+/// Updates the display scale override (`<= 0` for Auto) and reconfigures outputs and windows.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetScale<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    scale_override: jfloat,
+) {
+    guarded!("Native.displaySetScale", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_scale(scale_override);
+        }
+    })
+}
+
+/// Returns mapped Wayland toplevel windows as `id\ttitle\tappId\tactive` (`1` or `0`), or null
+/// when display support is unavailable.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayWindows<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jobjectArray {
+    guarded!("Native.displayWindows", std::ptr::null_mut(), {
+        let Some(d) = display_of(handle) else {
+            return std::ptr::null_mut();
+        };
+        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let lines: Vec<String> = d
+            .windows()
+            .into_iter()
+            .map(|w| {
+                format!(
+                    "{}\t{}\t{}\t{}",
+                    w.id,
+                    clean(&w.title),
+                    clean(&w.app_id),
+                    if w.active { 1 } else { 0 },
+                )
+            })
+            .collect();
+        string_array(&mut env, &lines)
+    })
+}
+
+/// Brings the given Wayland window ID to the top of the focus stack.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayActivateWindow<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    window_id: jlong,
+) {
+    guarded!("Native.displayActivateWindow", (), {
+        if let Some(d) = display_of(handle)
+            && window_id > 0
+        {
+            d.activate_window(window_id as u64);
+        }
+    })
+}
+
+/// Sends `xdg_toplevel.close` to the given Wayland window ID.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayCloseWindow<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    window_id: jlong,
+) {
+    guarded!("Native.displayCloseWindow", (), {
+        if let Some(d) = display_of(handle)
+            && window_id > 0
+        {
+            d.close_window(window_id as u64);
+        }
+    })
+}
+
+/// Injects an absolute pointer motion event (physical view pixels).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerMotion<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    x_px: jfloat,
+    y_px: jfloat,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerMotion", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_motion(x_px, y_px, time_ms);
+        }
+    })
+}
+
+/// Injects a relative pointer motion delta (physical view pixels; used by virtual touchpad).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerDelta<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    dx_px: jfloat,
+    dy_px: jfloat,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerDelta", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_delta(dx_px, dy_px, time_ms);
+        }
+    })
+}
+
+/// Injects a pointer button press or release (`BTN_LEFT`, `BTN_RIGHT`, `BTN_MIDDLE`, etc.).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerButton<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    button: jint,
+    pressed: jboolean,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerButton", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_button(button, pressed != 0, time_ms);
+        }
+    })
+}
+
+/// Injects an atomic pointer scroll frame (`source`: `0` = wheel, `1` = finger).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerAxis<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    dx: jfloat,
+    dy: jfloat,
+    discrete_x: jint,
+    discrete_y: jint,
+    source: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerAxis", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_axis(dx, dy, discrete_x, discrete_y, source, time_ms);
+        }
+    })
+}
+
+/// Signals the end of a pointer scroll sequence (`wl_pointer.axis_stop` + `wl_pointer.frame`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerAxisStop<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    stop_x: jboolean,
+    stop_y: jboolean,
+    source: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerAxisStop", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_axis_stop(stop_x != 0, stop_y != 0, source, time_ms);
+        }
+    })
+}
+
+/// Shows or hides the software/client pointer cursor layer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetCursorVisible<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    visible: jboolean,
+) {
+    guarded!("Native.displaySetCursorVisible", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_cursor_visible(visible != 0);
+        }
+    })
+}
+
+/// Injects a direct touch event (`action`: 0=DOWN, 1=MOTION, 2=UP, 3=FRAME, 4=CANCEL).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayTouch<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    action: jint,
+    id: jint,
+    x_px: jfloat,
+    y_px: jfloat,
+    time_ms: jint,
+) {
+    guarded!("Native.displayTouch", (), {
+        if let Some(d) = display_of(handle) {
+            d.touch(action, id, x_px, y_px, time_ms);
+        }
+    })
+}
+
+/// Injects a Linux evdev keyboard event and updates XKB modifier state.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayKey<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    linux_keycode: jint,
+    pressed: jboolean,
+    mods_mask: jint,
+    locked_mask: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayKey", (), {
+        if let Some(d) = display_of(handle) {
+            d.key(linux_keycode, pressed != 0, mods_mask, locked_mask, time_ms);
+        }
+    })
+}
+
+/// Sends an IME preedit string (`null` clears preedit) via `zwp_text_input_v3`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayImePreedit<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    text: JString<'l>,
+    cursor_begin_bytes: jint,
+    cursor_end_bytes: jint,
+) {
+    guarded!("Native.displayImePreedit", (), {
+        let Some(d) = display_of(handle) else {
+            return;
+        };
+        let s = if text.is_null() {
+            None
+        } else {
+            string(&mut env, &text)
+        };
+        d.ime_preedit(s.as_deref(), cursor_begin_bytes, cursor_end_bytes);
+    })
+}
+
+/// Commits IME text via `zwp_text_input_v3` or synthesizes `wl_keyboard` ASCII fallback.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayImeCommit<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    text: JString<'l>,
+    mods_mask: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayImeCommit", (), {
+        let Some(d) = display_of(handle) else {
+            return;
+        };
+        let Some(s) = string(&mut env, &text) else {
+            return;
+        };
+        d.ime_commit(&s, mods_mask, time_ms);
+    })
+}
+
+/// Deletes surrounding UTF-16 code units via `zwp_text_input_v3` or synthesizes Backspace/Delete.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayImeDeleteSurrounding<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    before_utf16: jint,
+    after_utf16: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayImeDeleteSurrounding", (), {
+        if let Some(d) = display_of(handle) {
+            d.ime_delete_surrounding(before_utf16, after_utf16, time_ms);
+        }
+    })
+}
+
+/// Updates (`text != null`) or clears (`text == null`) the host clipboard selection offer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetClipboard<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    text: JString<'l>,
+) {
+    guarded!("Native.displaySetClipboard", (), {
+        let Some(d) = display_of(handle) else {
+            return;
+        };
+        let content = if text.is_null() {
+            None
+        } else {
+            string(&mut env, &text)
+        };
+        d.set_clipboard(content);
     })
 }
 
@@ -1015,6 +1736,9 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_read<'l>(
         let Some(m) = machine(handle) else {
             return -1;
         };
+        if len <= 0 {
+            return 0;
+        }
         let mut buf = vec![0u8; len as usize];
         match m.read_console(console as u32, &mut buf) {
             Ok(n) => {
@@ -1141,9 +1865,104 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_consoleCwd<'l>(
     })
 }
 
-/// Takes the ports the guest listened on for the first time on a non-loopback address (design doc
-/// §12 item 7): each entry is `<process name>\t<port>\t<host port>`; an empty array when there are
-/// none.
+/// Snapshots live low-port bindings as consecutive (IP protocol, host port, guest port) triples.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_portMappings(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) -> jlongArray {
+    guarded!("Native.portMappings", std::ptr::null_mut(), {
+        let Some(rows) = machine(handle).and_then(|m| m.port_mappings()) else {
+            return std::ptr::null_mut();
+        };
+        let values: Vec<_> = rows
+            .into_iter()
+            .flat_map(|(proto, host, guest)| {
+                [jlong::from(proto), jlong::from(host), jlong::from(guest)]
+            })
+            .collect();
+        long_array(&env, &values)
+    })
+}
+
+const LOGIN_RULE_PATHS: &[&[u8]] = &[
+    b"/etc",
+    b"/etc/passwd",
+    b"/etc/group",
+    b"/etc/shadow",
+    b"/var/lib/appine/admins",
+];
+
+fn format_listens(events: &[appine_kernel::ListenEvent]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| {
+            let bind = if e.dual_stack {
+                "*".into()
+            } else {
+                e.address.to_string()
+            };
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                e.port, e.host_port, bind, e.interface, e.comm
+            )
+        })
+        .collect()
+}
+
+fn format_kills(kills: &[appine_kernel::KillReport]) -> Vec<String> {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r', '\u{1e}'], " ");
+    kills
+        .iter()
+        .map(|k| {
+            let console = k.console.map_or(-1, i64::from);
+            let tail = match &k.reason {
+                appine_kernel::KillReason::Bug { report, log, stubs } => {
+                    let join = |lines: &[String]| {
+                        lines
+                            .iter()
+                            .map(|l| clean(l))
+                            .collect::<Vec<_>>()
+                            .join("\u{1e}")
+                    };
+                    format!("bug\t{}\t{}\t{}", clean(report), join(log), join(stubs))
+                }
+                appine_kernel::KillReason::OutOfMemory {
+                    cgroup,
+                    used,
+                    limit,
+                } => format!(
+                    "oom\t{}\t{used}\t{limit}",
+                    clean(cgroup.as_deref().unwrap_or(""))
+                ),
+            };
+            format!("{console}\t{}\t{}\t{tail}", k.pid, clean(&k.comm))
+        })
+        .collect()
+}
+
+fn encode_power(power: Option<Power>) -> jint {
+    match power {
+        None => 0,
+        Some(Power::Reboot) => 1,
+        Some(Power::Halt) => 2,
+        Some(Power::PowerOff) => 3,
+    }
+}
+
+fn encode_rule_stats(stats: Vec<Option<appine_kernel::vfs::store::Stat>>) -> Vec<jlong> {
+    stats
+        .into_iter()
+        .flat_map(|stat| match stat {
+            Some(s) => [s.ino as jlong, s.size as jlong, s.mtime_ns, s.ctime_ns],
+            None => [0; 4],
+        })
+        .collect()
+}
+
+/// Drains first listens as tab-separated guest port, host port, bind IP (or `*` for a dual-stack
+/// wildcard), bound interface index and process name. The final field may contain tabs.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_takeListens<'l>(
     mut env: JNIEnv<'l>,
@@ -1151,12 +1970,10 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeListens<'l>(
     handle: jlong,
 ) -> jobjectArray {
     guarded!("Native.takeListens", std::ptr::null_mut(), {
-        let lines: Vec<String> = machine(handle)
+        let events = machine(handle)
             .map(|m| m.take_listens())
-            .unwrap_or_default()
-            .iter()
-            .map(|e| format!("{}\t{}\t{}", e.comm, e.port, e.host_port))
-            .collect();
+            .unwrap_or_default();
+        let lines = format_listens(&events);
         string_array(&mut env, &lines)
     })
 }
@@ -1174,37 +1991,16 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeKills<'l>(
     handle: jlong,
 ) -> jobjectArray {
     guarded!("Native.takeKills", std::ptr::null_mut(), {
-        let clean = |s: &str| s.replace(['\t', '\n', '\r', '\u{1e}'], " ");
-        let lines: Vec<String> = machine(handle)
-            .map(|m| m.take_kills())
-            .unwrap_or_default()
-            .iter()
-            .map(|k| {
-                let console = k.console.map_or(-1, i64::from);
-                let tail = match &k.reason {
-                    appine_kernel::KillReason::Bug { report, log, stubs } => {
-                        let join = |lines: &[String]| {
-                            lines
-                                .iter()
-                                .map(|l| clean(l))
-                                .collect::<Vec<_>>()
-                                .join("\u{1e}")
-                        };
-                        format!("bug\t{}\t{}\t{}", clean(report), join(log), join(stubs))
-                    }
-                    appine_kernel::KillReason::OutOfMemory {
-                        cgroup,
-                        used,
-                        limit,
-                    } => format!(
-                        "oom\t{}\t{used}\t{limit}",
-                        clean(cgroup.as_deref().unwrap_or(""))
-                    ),
-                };
-                format!("{console}\t{}\t{}\t{tail}", k.pid, clean(&k.comm))
-            })
-            .collect();
-        string_array(&mut env, &lines)
+        let Some(m) = machine(handle) else {
+            return string_array(&mut env, &[]);
+        };
+        let kills = m.take_kills();
+        let lines = format_kills(&kills);
+        let array = string_array(&mut env, &lines);
+        if array.is_null() && !kills.is_empty() {
+            m.restore_kills(kills);
+        }
+        array
     })
 }
 
@@ -1240,12 +2036,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takePower<'l>(
     handle: jlong,
 ) -> jint {
     guarded!("Native.takePower", 0, {
-        match machine(handle).and_then(|m| m.take_power()) {
-            None => 0,
-            Some(Power::Reboot) => 1,
-            Some(Power::Halt) => 2,
-            Some(Power::PowerOff) => 3,
-        }
+        encode_power(machine(handle).and_then(|m| m.take_power()))
     })
 }
 
@@ -1284,24 +2075,27 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_loginRuleInputs<'l>(
     handle: jlong,
 ) -> jlongArray {
     guarded!("Native.loginRuleInputs", std::ptr::null_mut(), {
-        let paths: &[&[u8]] = &[
-            b"/etc",
-            b"/etc/passwd",
-            b"/etc/group",
-            b"/etc/shadow",
-            b"/var/lib/appine/admins",
-        ];
-        let Some(stats) = machine(handle).and_then(|m| m.rootfs_stats(paths).ok()) else {
+        let Some(stats) = machine(handle).and_then(|m| m.rootfs_stats(LOGIN_RULE_PATHS).ok())
+        else {
             return std::ptr::null_mut();
         };
-        let stamps: Vec<_> = stats
-            .into_iter()
-            .flat_map(|stat| match stat {
-                Some(s) => [s.ino as jlong, s.size as jlong, s.mtime_ns, s.ctime_ns],
-                None => [0; 4],
-            })
-            .collect();
+        let stamps = encode_rule_stats(stats);
         long_array(&env, &stamps)
+    })
+}
+
+/// Enables or disables changed-directory tracking in the running kernel's store.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_setTrackChangedDirs<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    track: jboolean,
+) {
+    guarded!("Native.setTrackChangedDirs", (), {
+        if let Some(m) = machine(handle) {
+            m.set_track_changed_dirs(track != 0);
+        }
     })
 }
 
@@ -1321,6 +2115,102 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeChangedDirs<'l>(
             .map(|d| browse::encode_path(d))
             .collect();
         string_array(&mut env, &dirs)
+    })
+}
+
+/// Moves a freshly allocated local JNI reference `raw` into `out[index]` and deletes the local
+/// reference. Returns `false` if `raw` is null or writing the slot failed.
+fn set_raw_object_slot(
+    env: &mut JNIEnv<'_>,
+    out: &JObjectArray<'_>,
+    index: i32,
+    raw: jobject,
+) -> bool {
+    if raw.is_null() {
+        return false;
+    }
+    // SAFETY: `raw` is a freshly allocated local JNI reference from `string_array` / `long_array`.
+    let obj = unsafe { JObject::from_raw(raw) };
+    let set = env.set_object_array_element(out, index, &obj);
+    let _ = env.delete_local_ref(obj);
+    set.is_ok()
+}
+
+/// Drains periodic poll events and samples kernel statistics under one BKL hold.
+/// Writes `[power, processes, cpuTime]` into `scalars` and returns a 4-element `Object[]` of
+/// `[listens, kills, changedDirs, loginRuleInputs]` (leaving empty/skipped slots null).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_pollBatch<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    track_changed_dirs: jboolean,
+    sample_login_rules: jboolean,
+    scalars: JLongArray<'l>,
+) -> jobjectArray {
+    guarded!("Native.pollBatch", std::ptr::null_mut(), {
+        let Some(m) = machine(handle) else {
+            return std::ptr::null_mut();
+        };
+        let stat_paths: &[&[u8]] = if sample_login_rules != 0 {
+            LOGIN_RULE_PATHS
+        } else {
+            &[]
+        };
+        let Some(batch) = m.poll(track_changed_dirs != 0, stat_paths) else {
+            return std::ptr::null_mut();
+        };
+        let build = || -> Option<jobjectArray> {
+            let scalar_vals = [
+                jlong::from(encode_power(batch.power)),
+                batch.processes as jlong,
+                batch.cpu_time_ns.min(jlong::MAX as u64) as jlong,
+            ];
+            env.set_long_array_region(&scalars, 0, &scalar_vals).ok()?;
+            let out = env
+                .new_object_array(4, "java/lang/Object", JObject::null())
+                .ok()?;
+            if !batch.listens.is_empty() {
+                let lines = format_listens(&batch.listens);
+                let arr = string_array(&mut env, &lines);
+                if !set_raw_object_slot(&mut env, &out, 0, arr as jobject) {
+                    return None;
+                }
+            }
+            if !batch.kills.is_empty() {
+                let lines = format_kills(&batch.kills);
+                let arr = string_array(&mut env, &lines);
+                if !set_raw_object_slot(&mut env, &out, 1, arr as jobject) {
+                    return None;
+                }
+            }
+            if !batch.changed_dirs.is_empty() {
+                let dirs: Vec<String> = batch
+                    .changed_dirs
+                    .iter()
+                    .map(|d| browse::encode_path(d))
+                    .collect();
+                let arr = string_array(&mut env, &dirs);
+                if !set_raw_object_slot(&mut env, &out, 2, arr as jobject) {
+                    return None;
+                }
+            }
+            if let Some(stats) = batch.stats {
+                let stamps = encode_rule_stats(stats);
+                let arr = long_array(&env, &stamps);
+                if !set_raw_object_slot(&mut env, &out, 3, arr as jobject) {
+                    return None;
+                }
+            }
+            Some(out.into_raw())
+        };
+        match build() {
+            Some(out) => out,
+            None => {
+                m.restore_kills(batch.kills);
+                std::ptr::null_mut()
+            }
+        }
     })
 }
 
@@ -1380,8 +2270,83 @@ fn machine(handle: jlong) -> Option<Arc<Machine>> {
     machines().get(&handle).map(|entry| entry.machine.clone())
 }
 
+/// The host display backend of a handle; None when stopped or started without GUI support.
+fn display_of(handle: jlong) -> Option<Arc<display::AndroidDisplay>> {
+    machines()
+        .get(&handle)
+        .and_then(|entry| entry.display.clone())
+}
+
 fn machines() -> std::sync::MutexGuard<'static, BTreeMap<jlong, RegisteredMachine>> {
     MACHINES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---- Backup cancel flags ----
+
+static CANCEL_FLAGS: Mutex<BTreeMap<jlong, Arc<AtomicBool>>> = Mutex::new(BTreeMap::new());
+static NEXT_CANCEL_FLAG: AtomicI64 = AtomicI64::new(1);
+
+fn cancel_flags() -> std::sync::MutexGuard<'static, BTreeMap<jlong, Arc<AtomicBool>>> {
+    CANCEL_FLAGS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lookup_cancel_flag(handle: jlong) -> Arc<AtomicBool> {
+    if handle == 0 {
+        return Arc::new(AtomicBool::new(false));
+    }
+    cancel_flags()
+        .get(&handle)
+        .cloned()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(true)))
+}
+
+fn dup_fd_as_file(env: &mut JNIEnv<'_>, fd: jint, op: &str) -> Option<std::fs::File> {
+    let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        throw(env, format!("cannot duplicate {op} fd: {err}"));
+        return None;
+    }
+    // SAFETY: `dup_fd` is a freshly duplicated file descriptor owned solely by this call.
+    Some(unsafe { std::fs::File::from_raw_fd(dup_fd) })
+}
+
+fn notify_backup_progress(
+    env: &mut JNIEnv<'_>,
+    callback: &JObject<'_>,
+    done: u64,
+    total: u64,
+    bytes: u64,
+) {
+    if !callback.is_null()
+        && env
+            .call_method(
+                callback,
+                "onProgress",
+                "(JJJ)V",
+                &[
+                    (done as jlong).into(),
+                    (total as jlong).into(),
+                    (bytes as jlong).into(),
+                ],
+            )
+            .is_err()
+    {
+        let _ = env.exception_clear();
+    }
+}
+
+fn throw_backup_io_error(env: &mut JNIEnv<'_>, op: &str, err: Errno) {
+    match err {
+        Errno::ECANCELED => throw(env, "backup:canceled"),
+        Errno::ENOSPC => throw(env, "backup:nospace"),
+        Errno::EINVAL | Errno::ENOTDIR | Errno::EEXIST | Errno::ENOENT | Errno::EPERM
+            if op == "import" =>
+        {
+            throw(env, "backup:invalid_archive");
+        }
+        other => throw(env, format!("cannot {op} backup: {other}")),
+    }
 }
 
 // ---- JNI values and errors ----

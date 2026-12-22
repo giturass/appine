@@ -31,6 +31,13 @@ internal object VtNative {
      */
     @JvmStatic external fun setCursor(tab: Long, style: Int, blink: Boolean)
 
+    /**
+     * Applies the terminal's light or dark theme: default foreground and background, the light
+     * ANSI palette, the colour scheme programs query (`CSI ? 996 n`), and any mode 2031 report
+     * to write to the console at once (empty when none, null when the tab is gone).
+     */
+    @JvmStatic external fun setTheme(tab: Long, light: Boolean): ByteArray?
+
     /** Shows bytes from the app as if the console had printed them. */
     @JvmStatic external fun print(tab: Long, data: ByteArray)
 
@@ -116,6 +123,12 @@ internal object VtNative {
      */
     @JvmStatic external fun mouse(tab: Long, action: Int, button: Int, mods: Int, x: Float, y: Float, pressed: Boolean): ByteArray?
 
+    /**
+     * Whether the program wants mouse events with Shift held, as set by XTSHIFTESCAPE
+     * (`CSI > Ps s`). False when the program has not requested it.
+     */
+    @JvmStatic external fun mouseShiftCapture(tab: Long): Boolean
+
     /** Encodes focus gained or lost; empty when the program did not ask for focus events. */
     @JvmStatic external fun focus(tab: Long, gained: Boolean): ByteArray?
 
@@ -131,9 +144,9 @@ internal object VtNative {
     /**
      * Starts a selection gesture (Ghostty's double- and triple-click selection) at viewport cell
      * ([x], [y]), pixel ([px], [py]) from the grid's corner: selects the word ([GESTURE_WORD]) or
-     * the line ([GESTURE_LINE]: soft wraps joined, blanks at its ends left out, a prompt left out
-     * when OSC 133 marks it) there, for [gestureDrag] to extend; false when there is none there
-     * (the selection is then cleared).
+     * the line ([GESTURE_LINE]: soft wraps joined, leading and trailing whitespace kept, a prompt
+     * left out when OSC 133 marks it) there, for [gestureDrag] to extend; false when there is none
+     * there (the selection is then cleared).
      */
     @JvmStatic external fun gesturePress(tab: Long, behavior: Int, x: Int, y: Int, px: Float, py: Float): Boolean
 
@@ -290,7 +303,7 @@ internal object VtNative {
      * The primary screen's text with its scrollback (soft wraps joined, trailing blanks trimmed),
      * for saving tabs; null on the alternate screen, when nothing changed the screen since the
      * last transcript (the caller keeps that one: formatting restores the compressed scrollback),
-     * or on failure.
+     * or on failure. Any thread.
      */
     @JvmStatic external fun transcript(tab: Long): String?
 
@@ -309,10 +322,17 @@ internal object VtNative {
     @JvmStatic external fun version(): String?
 
     /**
-     * Compresses every tab's cold scrollback at once (memory trimming); otherwise a tab's is
-     * compressed once its terminal has been idle for a moment.
+     * Whether console output arrived on [tab] within the last [withinMs] milliseconds; lock-free
+     * (does not take the terminal lock or the kernel BKL).
      */
-    @JvmStatic external fun compressAll()
+    @JvmStatic external fun recentlyActive(tab: Long, withinMs: Long): Boolean
+
+    /**
+     * Compresses every tab's cold scrollback at once (memory trimming), skipping [excludeTab] when
+     * nonzero so foreground pressure does not stall the visible tab; otherwise a tab's scrollback
+     * is compressed incrementally once idle.
+     */
+    @JvmStatic external fun compressAll(excludeTab: Long)
 
     /**
      * Deletes [tab]'s oldest Kitty images, with their placements, until each screen's take at

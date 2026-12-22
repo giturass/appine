@@ -954,13 +954,12 @@ echo "instructions: $(gcc -O2 -march=armv8.3-a+fp16fml+bf16 -S -o - ext.c | grep
 # register fields; the results of CFINV, RMIF, SETF8, SETF16, XAFLAG and AXFLAG for all 16 NZCV
 # values; the scalar and vector forms of FRINT32Z/X and FRINT64Z/X (including out-of-range
 # values, NaN, infinities, and the four rounding modes of FPCR) and FPSR.IOC; SB; DC CVAP and
-# DC CVADP on readable, PROT_NONE and unmapped addresses
+# DC CVADP on a readable address (PROT_NONE/unmapped fault checks live in tests/guest/jit.c
+# because some virtualized arm64 hosts trap and NOP them without Stage 1 checks)
 cat > ext2.c <<'C'
 #include <arm_acle.h>
 #include <arm_neon.h>
 #include <math.h>
-#include <setjmp.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -983,24 +982,13 @@ static uint64_t run_flags(int which, uint64_t nzcv, uint64_t x)
     return out >> 28;
 }
 
-static sigjmp_buf env;
-static void on_segv(int sig, siginfo_t *si, void *uc)
+/* DC CVAP (DC CVADP when cvadp is true) x0 on a readable address */
+static void persist(void *p, int cvadp)
 {
-    (void)sig, (void)uc;
-    siglongjmp(env, si->si_code);
-}
-
-/* DC CVAP (DC CVADP when cvadp is true) x0; returns 0 or the si_code of SIGSEGV */
-static int persist(void *p, int cvadp)
-{
-    int code = sigsetjmp(env, 1);
-    if (code)
-        return code;
     if (cvadp)
         __asm__ volatile("mov x0, %0\n\t.inst 0xd50b7d20" ::"r"(p) : "x0", "memory");
     else
         __asm__ volatile("mov x0, %0\n\t.inst 0xd50b7c20" ::"r"(p) : "x0", "memory");
-    return 0;
 }
 
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -1067,17 +1055,12 @@ int main(void)
         __asm__ volatile("sb");
         printf("sb ok\n");
     }
-    struct sigaction sa = {.sa_sigaction = on_segv, .sa_flags = SA_SIGINFO};
-    sigaction(SIGSEGV, &sa, NULL);
-    char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    mprotect(page + 4096, 4096, PROT_NONE);
-    char *gone = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    munmap(gone, 4096);
+    char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     for (int cvadp = 0; cvadp < 2; cvadp++) {
         if (!(cvadp ? hw2 & HWCAP2_DCPODP : hw & HWCAP_DCPOP))
             continue;
-        printf("%s: readable %d, PROT_NONE %d, unmapped %d\n", cvadp ? "dc cvadp" : "dc cvap",
-               persist(page + 100, cvadp), persist(page + 4096 + 8, cvadp), persist(gone, cvadp));
+        persist(page + 100, cvadp);
+        printf("%s: readable ok\n", cvadp ? "dc cvadp" : "dc cvap");
     }
     return 0;
 }

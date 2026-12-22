@@ -43,11 +43,13 @@ There is NO WARRANTY, to the extent permitted by law.";
 
 const USAGE: &str = "usage: appine-run [options] [--] <program> [args...]
        appine-run --rootfs <dir> --import <rootfs.tar.gz>
+       appine-run --rootfs <dir> --export <rootfs.tar.gz>
 
   --tier 0             run in the interpreter (default)
   --tier 1             run in the dynamic binary translator (aarch64 Linux hosts only)
   --rootfs <dir>       resolve <program> in the inode store at <dir>
   --import <tar.gz>    create the inode store at <dir> from a rootfs tarball, then exit
+  --export <tar.gz>    export the inode store at <dir> as a backup tarball, then exit
   --env NAME=VALUE     add a guest environment variable (repeatable)
   --pty                run on an in-process terminal even if stdin is not a tty
   --no-pty             give the guest the host stdin/stdout/stderr directly
@@ -69,6 +71,7 @@ fn main() -> ExitCode {
     let mut options = RunOptions::default();
     let mut stats = false;
     let mut import = None;
+    let mut export = None;
     let mut pty = None;
     let mut envp: Vec<Vec<u8>> = Vec::new();
     while let Some(arg) = args.first().and_then(|a| a.to_str()).map(str::to_owned) {
@@ -131,6 +134,10 @@ fn main() -> ExitCode {
                 Some(v) => import = Some(PathBuf::from(v)),
                 None => return usage_error(),
             },
+            "--export" => match value() {
+                Some(v) => export = Some(PathBuf::from(v)),
+                None => return usage_error(),
+            },
             "--env" => match value() {
                 Some(v) if v.as_bytes().contains(&b'=') => envp.push(v.as_bytes().to_vec()),
                 _ => return usage_error(),
@@ -147,6 +154,9 @@ fn main() -> ExitCode {
         }
     }
 
+    if import.is_some() && export.is_some() {
+        return usage_error();
+    }
     if let Some(tarball) = import {
         let Some(store) = &options.rootfs else {
             return usage_error();
@@ -168,6 +178,39 @@ fn main() -> ExitCode {
                     err.to_string()
                 };
                 eprintln!("appine-run: cannot import {}: {reason}", tarball.display());
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(tarball) = export {
+        let Some(store) = &options.rootfs else {
+            return usage_error();
+        };
+        let file = match std::fs::File::create(&tarball) {
+            Ok(file) => file,
+            Err(err) => {
+                eprintln!("appine-run: cannot create {}: {err}", tarball.display());
+                return ExitCode::from(1);
+            }
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let exported = appine_kernel::export_rootfs(
+            store,
+            std::io::BufWriter::new(file),
+            &cancel,
+            |_, _, _| {},
+        );
+        return match exported {
+            Ok(r) => {
+                eprintln!(
+                    "appine-run: exported {} entries ({} bytes)",
+                    r.entries, r.bytes
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tarball);
+                eprintln!("appine-run: cannot export {}: {err}", tarball.display());
                 ExitCode::from(1)
             }
         };
@@ -356,4 +399,5 @@ fn print_stats(s: &DbtStats) {
     eprintln!("  blocks invalidated  {:>12}", s.invalidated);
     eprintln!("  groups undone       {:>12}", s.ungrouped);
     eprintln!("  fast loops          {:>12}", s.fast_loops);
+    eprintln!("  traces              {:>12}", s.traces);
 }

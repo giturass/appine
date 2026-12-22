@@ -1,9 +1,11 @@
 package io.github.mthli.appine
 
 import android.content.Intent
+import android.os.LocaleList
 import android.view.ContextThemeWrapper
 import android.view.KeyEvent
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -14,9 +16,11 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.Locale
 
 /** Exercises real [SearchBarView] and [ExtraKeysView] focus and input routing on Android. */
 @RunWith(AndroidJUnit4::class)
@@ -154,6 +158,36 @@ class SearchExtraKeysInstrumentedTest {
                 assertEquals(listOf(KeyEvent.KEYCODE_TAB), terminalKeys)
             }
             instrumentation.waitForIdleSync()
+        }
+    }
+
+    @Test
+    fun englishKeyboardSettingUpdatesSearchFieldHintLocales() {
+        val english = LocaleList(Locale.ENGLISH)
+        ActivityScenario.launch<LicensesActivity>(Intent(context, LicensesActivity::class.java)).use { scenario ->
+            scenario.onActivity { activity ->
+                val searchBar = SearchBarView(
+                    ContextThemeWrapper(activity, R.style.Theme_Appine_Terminal),
+                    object : SearchBarView.Target {
+                        override fun search(needle: String) {}
+                        override fun step(older: Boolean) {}
+                        override fun close() {}
+                    },
+                )
+                val field = findEditText(searchBar)
+                fun attrs() = EditorInfo().also(field::onCreateInputConnection)
+
+                assertNull(field.imeHintLocales)
+                assertNull(attrs().hintLocales)
+
+                searchBar.setEnglishKeyboard(true)
+                assertEquals(english, field.imeHintLocales)
+                assertEquals(english, attrs().hintLocales)
+
+                searchBar.setEnglishKeyboard(false)
+                assertNull(field.imeHintLocales)
+                assertNull(attrs().hintLocales)
+            }
         }
     }
 }

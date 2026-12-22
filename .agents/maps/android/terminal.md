@@ -1,458 +1,134 @@
 # android/terminal Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/terminal.md` for the paired decision history (it still holds the pre-split decisions for `android/vt`, `android/vtcore`, `android/vtview`, `android/vtgestures`, `android/vtrender`, `android/licenses`, `android/tabbar`, `android/keys` and the retired `android/file-import`; pre-split privacy decisions and newer license decisions remain in their original android/terminal commits until distilled).
+> See `.agents/decisions/android/terminal.md` for the paired decision history (it still holds the pre-split decisions for `android/vt`, `android/vtcore`, `android/vtview`, `android/vtgestures`, `android/vtrender`, `android/privacy`, `android/licenses`, `android/tabbar`, `android/keys` and `android/file-import`).
 >
-> Verified: 2026-11-14 (full mapping: 5 research concerns; 18 claims checked by 3 independent verifiers — 15 confirmed and 3 partial, corrected below)
+> Verified: 2026-12-17 (full refresh: 17 claims independently verified — 14 confirmed, 3 partial patched, 0 refuted)
 >
-> Maintained: 2026-11-26 (targeted verification of upstream's deferred OSC 52 reads, clipboard dialog lifecycle and search-bar extra-key routing alongside the retained Material controls and continuous terminal backgrounds; upstream's file-import integration is not carried)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored Material controls and frame-colored chrome while retaining themes, GUI and backup flows)
 
 ## Responsibilities
 
-`android/terminal` coordinates the terminal screen around sessions (`android/vt`), native
-terminals (`android/vtcore`), view lifecycle/input/search (`android/vtview`), gestures/selection/
-links (`android/vtgestures`) and rendering (`android/vtrender`).
-It owns activity lifecycle, choosing/closing tabs, shortcuts, search UI, link routing, clipboard
-questions, insets and IME animation, plus shared UI helpers, strings and themes.
+`android/terminal` owns the terminal activity UI, layout/insets, permission prompts, search bar, link routing, and shared UI helpers/resources around `TerminalService` sessions.
 
-Root: `MainActivity.kt`, `TerminalLayout.kt`, `TerminalLinks.kt`, `NotificationPermission.kt`, `BatteryOptimization.kt`, `SearchBarView.kt` and `Ui.kt`
-in `android/app/src/main/java/io/github/mthli/appine/`, and `android/app/src/main/res/` except
-android/privacy's `layout/privacy_shield.xml`, `drawable/privacy_emblem.xml` and `drawable/ic_lock.xml`,
-and android/licenses' `layout/list_item.xml` and `values/ids.xml`.
-
-Controls are `android/tabbar` and `android/keys`. All MainActivity adapters, dialog handling,
-shared strings and themes remain here. `Theme.Appine` is Material 3 DayNight;
-`Theme.Appine.Terminal` inherits the fixed dark theme, with a black window and transparent
-system bars. Shared green light/dark fallback roles support dynamic wallpaper colours from
-Android 12 on. Shared resources include `Widget.Appine.MorePopup`,
-`ThemeOverlay.Appine.CheckPopup` (framework checkbox without its own ripple), `page.xml`,
-`settings_category.xml`, `settings_item.xml`, `settings_navigation.xml` and
-`preference_switch.xml` (MaterialSwitch at AndroidX's `switchWidget` ID). Settings layouts
-preserve AndroidX's standard title, summary, icon and widget IDs. Shared rounded row backgrounds
-and decorative chevrons also serve the license list.
-
-Session ownership, saving and event routing are `android/service`; notifications, fault reports and
-diagnostics are `android/reports`; the Settings screen is `android/settings`; build and notice
-assets are `android/build`; authentication is `android/privacy`, notice UI `android/licenses`.
+Owned Kotlin sources under `android/app/src/main/java/io/github/mthli/appine/`: `MainActivity.kt`, `TerminalLayout.kt`, `TerminalLinks.kt`, `NotificationPermission.kt`, `LocalNetworkPermission.kt`, `BatteryOptimization.kt`, `SearchBarView.kt`, and `Ui.kt`. Owned resources under `android/app/src/main/res/`: all files except `android/privacy`'s `layout/privacy_shield.xml`, `drawable/privacy_emblem.xml`, `drawable/ic_lock.xml` and `android/licenses`'s `layout/list_item.xml`, `values/ids.xml`. Manifest declarations belong to `android/build`.
 
 ## Key types
 
-- `MainActivity` — a `TerminalService.Listener` with a `TerminalLayout` and `TerminalLinks`;
-  adapters `Host : VtView.Host`,
-  `Bar : TabBarView.Target`, `Tabs : TabListView.Target`, `Find : SearchBarView.Target` and `Keys : ExtraKeysView.Target`; the
-  current session and its index, from which its successor is taken; a tab requested by a
-  notification (`EXTRA_TAB`); AndroidX Back's callback while the search bar is open (`closeSearchOnBack`);
-  the open question whether a
-  program may read the clipboard (`clipboardQuestion`).
-- `TerminalLayout` — builds the views with the activity's adapters after dynamic colours are
-  applied: a surface-container column of one bar's place (`TabBarView`, or `SearchBarView` while searching),
-  a shared overlay frame containing a column of optional permission banners (notifications, then battery usage),
-  the black terminal body (`VtView`, status text and `ProgressLine` along its top) and `ExtraKeysView`,
-  with `TabListView` above that column;
-  exposes the root and interactive views, keeps the status view private behind `showStatus` and
-  `showTerminal`, and owns the IME animation callback `keysFollowIme`.
-- `NotificationPermission` — shared notification availability, request history and system-settings
-  navigation for MainActivity and SettingsFragment; callers own their result launchers and visibility.
-- `BatteryOptimization` — checks the package’s Doze exemption, requests it from the terminal
-  and opens system app details from Settings.
-- `TerminalLinks` — activity-scoped link routing through `open`, the guest-file lookup thread and
-  `startViewer`; keeps the activity and its toast callback, with no service or session state.
-- `SearchBarView` — a 48 dp search bar with a tonal `EditText` (without suggestions, IME action
-  Search), the count ("selected/total") and 48 dp vector previous/next/close controls; it
-  shows the count it is given (`setCount`), exposes `hasInputFocus`, handles extra-key actions
-  (`extraKey`, `extraText`, backed by pure `SearchExtraKeys`) while focused, and sends text
-  changes, steps and closing to a `Target` (`search`, `step`, `close`).
-- `Ui.kt` — what the screens and views share (`VtView` too): `LINE_DP` and `line()` (how thick
-  the indicators and the progress line are: 1 dp, at least a pixel), `dp`, `themeColor`
-  (white when the theme lacks the colour), `themeDrawable` and `touchFeedback` (the theme's
-  `selectableItemBackground`); `showPrivate` registers dialog security with android/privacy before showing it.
-  `terminalControlColor` pairs selected text/indicators with on-primary-container and ordinary
-  text with on-surface-variant when contrast reaches 4.5:1, otherwise black or white; `terminalControlTint` pairs icon states. `terminalControlBackground` supplies inset rounded, stateful
-  containers and ripples; `terminalIconButton` adds vector tint, localized descriptions/tooltips
-  and tap feedback. Tab controls and extra keys share them; progress/status marks keep their
-  own theme colours.
-  `monospaceMessage` substitutes a styled value into a localized `^1` template with TextUtils,
-  leaving the explanation in the dialog's normal font.
+| Type | Role |
+| --- | --- |
+| `MainActivity` | `FragmentActivity`, `TerminalService.Listener`, `Privacy.Listener`. Manages service binding, active `VtSession`, `currentIndex`, `requestedTab`, `shortcutKeys`, Back callbacks, dialogs, and toast replacement. |
+| `Host` / `Bar` / `Tabs` / `Find` / `Keys` | Inner target adapters wiring `VtView.Host`, `TabBarView.Target`, `TabListView.Target`, `SearchBarView.Target`, and `ExtraKeysView.Target` to activity state and `Privacy`. |
+| `TerminalLayout` | Builds the terminal view tree, permission banners, status/backup progress overlay, and `ProgressLine`; drives root insets and `keysFollowIme` IME translation. |
+| `SearchBarView` / `SearchExtraKeys` | Hosts the single-line search bar (`Target`: `search`, `step`, `close`), match counter, and pure code-point-safe extra-key routing/editing (`SearchEditState` -> `SearchExtraKeyResult`). |
+| `TerminalLinks` | Dispatches `http`/`https`, `file`, and other schemes for an activity via Custom Tabs, `Documents.fileLink`, or `ACTION_VIEW` with privacy checks and a shared toast callback. |
+| `NotificationPermission` / `LocalNetworkPermission` / `BatteryOptimization` | Shared availability checks, one-time runtime request helpers (`MainActivity` prefs), and system settings fallbacks used by terminal banners and `SettingsActivity`. |
+| `Ui.kt` extensions | Shared `dp`/`line`, theme color/drawable lookups, `terminalBackground`/`terminalControlColor`/`terminalControlTint`/`terminalControlBackground`/`terminalIconButton`, `openPackageSettings`, `activityPreferences`, `requestPermissionOnce`, `monospaceMessage`, and `showPrivate`. |
 
 ## Public entry points
 
-- Launcher activity `MainActivity` (`singleTask`, `adjustResize`, `Theme.Appine.Terminal`, handles
-  most configuration changes itself, the dark mode included, but not density, locale or font
-  scale, which recreate it), started with
-  `EXTRA_TAB` (a `VtSession.id`) by a tab's notification; listener callbacks `onProgress`,
-  `onMachineReady`, `onSessionsChanged`, `onBell`, `onClipboardRead`, `onTabStatus`,
-  `onSettingsChanged`,
-  `onNotice`, `onRestarting`, `onExitAll`, `onOpenUrl`; `onPrivacyUnlocked` from the privacy gate
-  resumes pending notices.
+- Exported `MAIN` / `LAUNCHER` `MainActivity` (`singleTask`, `adjustResize`, `Theme.Appine.Terminal`); reads `MainActivity.EXTRA_TAB` (`"tab"`, `VtSession.id`) on fresh non-history creation and `onNewIntent`.
+- `TerminalService.Listener` callbacks (main thread): `onProgress`, `onMachineReady`, `onSessionsChanged`, `onTabStatus`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onDisplayWindowsChanged`, `onSettingsChanged`, `onNotice`, and `onRestarting`/`onExitAll`.
+- `Privacy.Listener.onPrivacyUnlocked` retries notices and clipboard reads. Activity result contracts handle `RequestPermission`; `dispatchKeyEvent`, `onProvideKeyboardShortcuts`, and `OnBackPressedCallback`s handle key/Back routing.
 
 ## Data flow / lifecycle
 
-### Binding and choosing a tab
+### Launch, configuration, and binding
 
-- `res/xml/locale_config.xml` lists English (`en`, default strings), Simplified Chinese
-  (`zh-CN`, `values-zh-rCN`), Traditional Chinese (`zh-Hant`, `values-b+zh+Hant`), Korean
-  (`ko`, `values-ko`) and Japanese (`ja`, `values-ja`) for the manifest's Android 13+ system
-  language picker. Traditional Chinese uses Taiwan terminology with a script-wide qualifier.
-  All translated string files follow the default file's sections and resource order, omit
-  non-translatable resources and use only `other` for plurals. There is no in-app picker;
-  Android 11–12 keep following the system language. Locale changes use
-  normal activity recreation and the existing service-current tab fallback below.
-  All five locales include the shared-storage permission action's title, granted/required
-  summaries and missing-settings feedback; the action itself belongs to android/settings.
-- `attachBaseContext` applies an override containing only `UI_MODE_NIGHT_YES`, before the window,
-  dynamic colours or views read resources. The terminal's night-qualified resources therefore
-  match its fixed dark theme; other configuration fields and other activities remain independent.
-- `onCreate` applies dynamic colours, reads `EXTRA_TAB` (only when the activity is not being
-  recreated and was not opened from Recents: such an activity still has the intent that first
-  started it), reads the font size (kept in dp as `font_size_dp`, so it scales with a display size
-  change; a pixel size an earlier version kept as `font_size` is converted at the current density
-  and removed), applies the saved Keep screen on choice (off by default), builds `TerminalLayout`
-  (the status line says "Starting…", insets and IME animation are wired there), installs its root
-  edge-to-edge and updates the permission banners without opening system dialogs. `onStart` applies the wide-cell
-  and tab-list visibility settings through `onSettingsChanged`, starts and binds the service; `onServiceConnected` registers the listener and replays
-  the start's result or progress and pending notices; `onStop` unregisters and unbinds.
-- When the kernel is ready the tab shown is, in order: one a notification asked for (`EXTRA_TAB`,
-  from `onCreate` or `onNewIntent`; a tab closed meanwhile is skipped), the activity's own current
-  tab, the service's `current` (the tab the last activity showed, for a new one: recreated, or
-  opened again after Back finished the last on Android 11), the service's `focus` (the restored
-  current tab), each if it still exists, else the last tab; with no
-  sessions a new one opens. A failed start hides the terminal and shows "Cannot start: …";
-  `onRestarting` detaches and shows "Restarting…". `onServiceConnected` calls `onMachineReady` on
-  every bind (each `onStart`) when the kernel runs or failed to start (while it starts, the
-  progress, and `onMachineReady` later from the service), so coming back to the activity (from
-  Settings, a link's app, the background) shows the current tab again, which closes the search
-  bar.
-- Showing a tab sets it as the service's `current` (which takes its notification away), attaches
-  it to the view (`VtView.attach`) and renders the bar; `onRestarting` and `onDestroy` detach it,
-  so sessions never keep a destroyed Activity's view.
-- Closing a tab hangs it up at once; when it was the current one, the tab after it, now in its
-  place, is shown (the one before when it was the last). Closing the last tab while the kernel runs
-  finishes the activity (the service stays).
+- `attachBaseContext` calls `super` and, when `Settings.terminalTheme` forces dark or light, calls `applyOverrideConfiguration` with an empty `Configuration` setting only `uiMode` (`Settings.terminalNightOverride`), keeping orientation and screen dimensions dynamic; `THEME_SYSTEM` leaves the configuration unoverridden. Manifest `configChanges` handles orientation, screen/layout sizes, keyboard/navigation, and `uiMode` in place.
+- `onConfigurationChanged`, `onStart`, `onResume`, and `onSettingsChanged` check `Settings.needsThemeRecreation` (recreating only when the stored theme choice changes or `THEME_SYSTEM` observes a flipped night bit). Locale, density, and font scale use normal recreation.
+- `onCreate` applies `DynamicColors.applyToActivityIfAvailable` before `super.onCreate`, records `appliedTheme` and `appliedLight`, registers the Back callbacks, initializes notification permission and `keepScreenOn`, migrates integer `font_size` pixels to float `font_size_dp` at current density (default `12f`), and builds `TerminalLayout`. After `setContentView`, `updateTerminalBackground(terminalBackground())` initializes the root and control backgrounds and status/navigation icon contrast; `VtView.Host.onBackgroundColor` follows accepted frame background changes. Transparent system bars show that root background. Theme/configuration guards and service binding remain independent.
+- `EXTRA_TAB` is read only when `savedInstanceState == null` and `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` is clear; `onNewIntent` replaces the intent, updates `requestedTab`, and calls `showRequestedTab()`.
+- `onStart` checks theme recreation first (returning before binding so `bound` guards `unbindService`), runs `onSettingsChanged()` (`fillWide`, `englishKeyboard` on both `VtView` and `SearchBarView`, `showTabList`), calls `startForegroundService`, and binds `TerminalService` with `BIND_AUTO_CREATE`.
+- `onServiceConnected` records `service`, registers the listener, replays `onMachineReady` (if `machine != 0` or `startError != null`) or `onProgress`, sets `tabBar.setDisplayVisible(s.displayWindowCount > 0)`, and runs `onNotice()`. Progress and start errors hide `VtView` and show `statusBox`; readiness shows `VtView` and selects a session. Unlocked `onNotice` displays a long toast when `notice.toast` is true or a `showPrivate` alert dialog otherwise.
+- `onResume` refreshes prompts and posts `deliverClipboardRead()`. `onPause` clears `shortcutKeys`, closes the tab list, and in privacy mode cancels `toast` and denies any open clipboard question. `onStop` dismisses `portMappingsDialog` and any clipboard question, unregisters, unbinds if `bound`, and clears `service`. `onDestroy` detaches `layout.screen.attach(null)`.
 
-### Tab controls and activity policy
+### Sessions, tab list, display switcher, and closing
 
-- `android/tabbar` owns bar/list rendering, animations and progress marks. `MainActivity`
-  implements their targets, validates session identity and privacy, opens/closes the list,
-  coordinates focus, Back and accessibility, and performs session/menu actions.
-- Numbered-tab titles use native tooltips owned by `TabBarView`; the activity's shared toast
-  helper remains for extra-key notices and link failures.
-- The list closes on tab switching, search, other bar actions, extra-key input, pause and restart;
-  list close buttons retain it while using the existing busy confirmation.
-- The list starts directly below the top bar and overlays both permission banners, terminal
-  and extra keys; its rows may cover the keys in short viewports. Taps outside its rows dismiss
-  and are consumed, including over the keys. The whole content column is hidden
-  from accessibility while the list is open, and restored when it closes.
-
-- Ctrl+Shift+W, the list’s close buttons, `×` and the menu's "Close other tabs" and "Close all tabs" close at once when none of the tabs
-  they close is busy (its shell has ended, has not started, as in a restored tab never shown, or
-  waits at its prompt as the prompt marks tell, `VtSession.busy`, android/vt's Shell integration),
-  else after a confirmation dialog ("Close this tab?" for one tab, else "Close N tabs?", counting
-  all of them); a shell without prompt marks always counts as busy. Several tabs are closed with the
-  current one last, so no other tab is shown (and its shell started) on the way, and closing all
-  ends like closing the last tab. In an ended tab any input with a line break (Enter) closes it.
-- The close dialog's button closes only the tabs still open, and dismissing it or the clipboard
-  question gives the terminal the focus.
-- Its dialogs (close, notices, the clipboard question, the paste confirmation) and its menu (⋮, a
-  `PopupMenu` placed like a
-  toolbar's overflow menu) are Material 3 in the theme's dark colours, from the wallpaper on
-  Android 12 and later (`DynamicColors`). The terminal body, tab/search bars, extra keys, permission
-  banners and system-inset backdrop share the accepted frame's default background, initially black.
-  MainActivity receives `Host.onBackgroundColor` and updates layout surfaces and system-bar icon
-  brightness; selected controls retain filled primary containers and paired text roles. Status text uses BodyLarge typography.
-- "Keep screen on" is available even without a current tab and applies to the whole terminal
-  window. Its right-side checkbox reflects the activity's choice, persisted as `keep_screen_on`
-  in the activity's private preferences, so recreating or reopening the activity keeps it.
-  The choice sets or clears `FLAG_KEEP_SCREEN_ON`: only the visible terminal window keeps the
-  screen lit; opening Settings or leaving the app allows the system's normal screen timeout.
-  It is independent of the service's screen-off run policy and partial wake lock. The popup's
-  context uses `ThemeOverlay.Appine.CheckPopup`, removing the checkbox's own background while
-  retaining the menu row's press feedback and the overflow menu's placement.
+- `showRequestedTab` holds nonnegative `requestedTab` until `machine != 0`, then resolves and consumes it (even on miss). Otherwise `onMachineReady` selects the first live match among: activity `current`, `service.current`, `service.focus`, or `sessions.last()`, calling `newSession()` if empty.
+- `newSession()` requires `machine != 0` and passes `current?.cwd()` (null selects login home) to `service.createSession`. `Host.onGrid` starts the current shell once grid dimensions exist.
+- `show(session, keepTabList)` closes the tab list unless `keepTabList`, always closes search, updates `current` (dismissing any prior session's clipboard question on identity change), jumps `progressLine`, sets `service.current`, attaches and focuses `VtView`, calls `renderTabs()`, and calls `deliverClipboardRead()`.
+- `renderTabs()` snapshots `service.sessions`, updates `currentIndex`, renders `tabBar` and an open `tabList` (closing `tabList` if empty). `onDisplayWindowsChanged(count, activeId, openedFirst)` updates `tabBar.setDisplayVisible(count > 0)` and launches `DisplayActivity` (`FLAG_ACTIVITY_REORDER_TO_FRONT`) when `openedFirst` is true while resumed and unlocked; `Bar.openDisplay` also launches `DisplayActivity` when unlocked and `guiAvailable && displayWindowCount > 0`.
+- `onTabStatus()` refreshes `tabBar`, `tabList`, and `progressLine` (`jump = false`). `onBell()` forwards to `VtView.bell()`. `onRestarting()` dismisses `portMappingsDialog`, closes list and search, clears `current`, hides `□`, resets `progressLine`, detaches `VtView`, and shows "Restarting…". `onExitAll()` calls `finish()`.
+- `confirmClose` closes idle targets immediately and prompts once (singular title or quantity plural) if any target has `VtSession.busy`, filtering out sessions removed while open and refocusing `VtView` on dismissal. `close(targets)` sorts `current` last so closing multiple tabs does not attach/start intermediate tabs; when `current` disappears, `onSessionsChanged` selects `sessions.getOrNull(currentIndex.coerceAtMost(lastIndex))` with `keepTabList = true`, or finishes the activity when `sessions` becomes empty with `machine != 0`.
+- `toggleTabList` requires unlocked state and nonempty sessions; opening updates `updateTabListControls` (setting `IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS` on `content` and highlighting `⧉`) and enables `closeTabListOnBack`. Closing restores `IMPORTANT_FOR_ACCESSIBILITY_AUTO`, disables Back callback, and refocuses `VtView` only if the list held focus.
+- Overflow `⋮` opens `PopupMenu` (`Gravity.END`, `ThemeOverlay.Appine.CheckPopup`, `Widget.Appine.MorePopup`): Find (requires `current != null`), Clear screen (requires native `tab != 0 && !altScreen`), Reset terminal (requires `tab != 0`), Close other/all tabs (snapshotted at menu open), Keep screen on (`keep_screen_on` pref, toggling `FLAG_KEEP_SCREEN_ON`), Port mappings, and Settings (`SettingsActivity`). `showPortMappings` opens a `showPrivate` dialog fetching a snapshot (`port_mapping_row`: protocol, Linux port -> phone port), displays `phone_lan_ip` and Copy IP when nonempty with a LAN IP (rechecking privacy on copy, showing `address_copied` toast on API < 33, and dismissing), and guards callbacks against dismissal or service replacement.
 
 ### Permission banners
 
-- The notification and battery banners share a 48 dp row on the terminal background below the top
-  bar, including during search. Each localized 14 dp message is start-aligned with 16 dp horizontal
-  padding and fallback line spacing disabled. It ellipsizes in narrow windows and fills the
-  clickable space before a separate 48 dp vector close control. Both actions use background
-  touch feedback and tap haptics; the close control has a localized description and tooltip.
-- The notification banner appears while notifications are disabled. Closing it persists `dismissed_notification_prompt` in MainActivity preferences;
-  recreating or relaunching the activity does not show it again. Closing does not request
-  permission or alter authorization history. The tab list hides both buttons from accessibility
-  while covering the banner through the existing container-level policy.
-- `NotificationPermission` shares the authorization flow between the banner and Settings' Android
-  notification action (android/settings). It retains `requested_notifications` in the original
-  `MainActivity` preference file, so requests from either page and prior versions share history.
-  Startup and privacy unlock never request permission. Tapping either entry checks the privacy gate.
-  On Android 13+, a first request uses the caller's activity-result launcher; a prior attempt
-  or the system's denial rationale state routes to app notification settings. Android 11–12 use
-  settings when notifications are off. An updated installation without request history is treated
-  as already requested, preserving older versions' possible permanent denial. A dismissed
-  permission dialog also counts as an attempt; only another tap opens settings.
-- Navigation uses `ACTION_APP_NOTIFICATION_SETTINGS` with `EXTRA_APP_PACKAGE`, falling back to
-  `ACTION_APPLICATION_DETAILS_SETTINGS` if the first activity is missing. Permission results and
-  `onResume` refresh each entry's visibility. Granting removes both entries; revoking restores the
-  Settings entry and restores the banner only if it was never dismissed. Individual disabled
-  channels do not show either entry.
-- The battery banner appears while `PowerManager.isIgnoringBatteryOptimizations` is false and
-  disappears on dismissal or grant. Its separate `dismissed_battery_prompt` preference leaves
-  the notification banner and Settings action available under their own visibility rules.
-  A tap requests the exemption with `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` and the package
-  URI. If that activity is missing, it opens app details, the same destination as the Settings
-  action. Both paths check privacy and the live exemption before launch. Resume rereads the
-  system state. The guest screen-off policy remains a separate preference.
+- `TerminalLayout` stacks three `48 dp` (`14 dp` text, `16 dp` horizontal padding, `KEYBOARD_TAP` haptics) banners above the terminal: notification, battery, and local network. Each banner shows when `!granted()` and its `MainActivity` pref flag (`dismissed_notification_prompt`, `dismissed_battery_prompt`, `dismissed_local_network_prompt`) is false; unlocked dismissal persists the flag independently of request history (`requested_notifications`, `requested_local_network`).
+- `NotificationPermission.initialize` seeds `requested_notifications` (`lastUpdateTime > firstInstallTime` on upgrades if unset). Unlocked `enable` requests `POST_NOTIFICATIONS` once on Android 13+ (when not granted, not attempted, and `!shouldShowRequestPermissionRationale`) via `requestPermissionOnce`, else opens `ACTION_APP_NOTIFICATION_SETTINGS` (falling back to `ACTION_APPLICATION_DETAILS_SETTINGS`).
+- `BatteryOptimization` checks `isIgnoringBatteryOptimizations` and launches `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (falling back to `ACTION_APPLICATION_DETAILS_SETTINGS`).
+- `LocalNetworkPermission.granted` returns true below Android 17 (API 37); on API 37+ `enable` calls `requestPermissionOnce` for `ACCESS_LOCAL_NETWORK` (same `NEARBY_DEVICES` group; one grant covers all guest sockets) before falling back to `ACTION_APPLICATION_DETAILS_SETTINGS`.
 
-### Extra-key integration
+### Search and extra-key focus
 
-- `android/keys` supplies `ExtraKeysView` and modifier state. `MainActivity.Keys` checks
-  `Privacy.locked`, closes the tab list and routes via `SearchExtraKeys`: while `SearchBarView`
-  has input focus (`hasInputFocus`), extra keys go to `SearchBarView.extraKey`/`extraText` (and
-  consume one-shot modifiers) so nothing leaks to the terminal; otherwise they go to `VtView`.
-  Opening or closing search cancels active extra-key repeats (`ExtraKeysView.cancelPresses`).
-  `Host` exposes `ctrl`, `alt`, `shift` and `modifiersUsed`.
-- `TerminalLayout` owns insets and IME translation; the key view chooses its own row layout.
+- `openSearch` (Find or `Ctrl+Shift+F` with `current != null`) closes the tab list, cancels held extra keys, swaps `tabBar` for equal-height `searchBar` (preserving terminal row count), focuses and selects all retained query text, posts `showSoftInput`, triggers `VtView.search`, and enables `closeSearchOnBack`.
+- `SearchBarView` disables suggestions, extract UI, and fullscreen IME; `setEnglishKeyboard` sets `imeHintLocales` (`Locale.ENGLISH` or null) and restarts input on change. Counts display `selected/total` (`0/0` on miss, empty when needle is empty). Field hardware Enter / numpad Enter / IME Search step older (Shift reverses); buttons request `KEYBOARD_TAP`.
+- `Keys.key` and `Keys.text` route through `SearchExtraKeys`: returns if locked, closes the tab list, and when `SearchBarView.hasInputFocus` is true routes into `SearchBarView.extraKey`/`extraText` and always calls `modifiersUsed()` (clearing one-shots, keeping locked modifiers) without leaking to `VtView`.
+- In focused search, extra Escape closes even with Ctrl/Alt; other Ctrl/Alt combos and terminal-only keys are consumed; Up/Down step; Left/Right collapse selection or step by Unicode code point (`Character.offsetByCodePoints`); Home/End move to ends (Shift extends from anchor); Del removes selection or preceding code point; text strips CR/LF and replaces selection or inserts at caret.
+- Closing search (`×`, Escape, `closeSearchOnBack`, tab switch, or `onRestarting`) cancels repeats, clears `VtView` search marks, restores `tabBar`, refocuses `VtView`, and retains the field's text.
 
-### Hardware-keyboard shortcuts
+### Hardware shortcuts, volume keys, layout, and IME animation
 
-- Taken by the activity (`dispatchKeyEvent`) before the terminal sees them, together with the
-  matching key release, when the key event (from a hardware keyboard, or an IME sending key events)
-  has Ctrl without Alt or Meta: Ctrl+Shift+T opens a tab, Ctrl+Shift+W asks to close a busy tab and closes an idle one immediately,
-  Ctrl+Shift+F opens the search bar (these once per press; repeats are swallowed), Ctrl+Tab and
-  Ctrl+Shift+Tab show the next and the previous one, going round and repeating while held (and
-  swallowed when there is nothing to switch to), and Ctrl+Shift+↑ and ↓ scroll to the previous and
-  the next prompt, repeating while held (Ghostty's `jump_to_prompt` keys on Linux; on the alternate
-  screen, which has no prompts, and without a terminal they reach the program). They also work with
-  the search bar's text focused, and are listed in the system's keyboard shortcuts screen (Meta+/;
-  the tab ones under Tabs, Find and the two prompt jumps under Terminal). The extra keys' modifiers
-  do not make shortcuts: with them these keys reach the program.
+- `dispatchKeyEvent` consumes everything while locked. While `tabList.isVisible`, `searchBar.isVisible`, or `KEYCODE_ESCAPE in shortcutKeys`, it intercepts Escape (closing list first, else search) and tracks it in `shortcutKeys`. First key-downs for shortcuts (`!Alt && !Meta && Ctrl`) or active volume switches add the key code to `shortcutKeys` (cleared in `onPause`); matching `ACTION_UP`s are removed and swallowed before `VtView` can emit Kitty key releases.
+- Shortcuts (`onProvideKeyboardShortcuts`): `Ctrl+Shift+T` (new tab, first press), `Ctrl+Shift+W` (`confirmClose`, first press), `Ctrl+Shift+F` (`openSearch`, first press), `Ctrl+Tab` / `Ctrl+Shift+Tab` (wraparound `switchBy`, repeats allowed), `Ctrl+Shift+Up`/`Down` (`jumpToPrompt`, repeats allowed; passes through on alternate screen or `tab == 0`). Volume Up/Down cycles tabs when `Settings.volumeKeysSwitchTabs` is on and `sessions.size >= 2` (emitting `KEYBOARD_TAP`, consuming repeats while in `shortcutKeys`, falling through to system volume otherwise).
+- `TerminalLayout` stacks `bars` (`tabBar` / `searchBar`) above `overlay`, which layers `content` (banners, weighted `body` containing `VtView`, centered `statusBox` with `status`, `statusProgress` `LinearProgressIndicator`, and `statusCancel` outlined `MaterialButton`, and top `1 dp` `ProgressLine`) beneath full-size `TabListView`.
+- With decor fitting off, root insets apply `(systemBars | displayCutout | ime)` padding with `maxOf(room.bottom, mandatorySystemGestures().bottom)` so extra keys clear landscape cutouts and gesture strips without shifting `tabBar` downward; `clipToPadding = false` on `root`, and `clipChildren = false` on `overlay` and `content`, allow `keysFollowIme` (`DISPATCH_MODE_STOP`) to translate extra keys smoothly from their drawn bottom (`keys.bottom + keys.translationY`) to their end layout across interruptions without regridding every frame.
 
-### The volume keys
+### Input, clipboard, links, imports, and shared UI
 
-- While Settings has them switch tabs (`Settings.volumeKeysSwitchTabs`, on by default, read at
-  each press), the activity (`dispatchKeyEvent`) takes a volume key's press when there is another
-  tab to show: volume up shows the previous tab and volume down the next, going round as Ctrl+Tab
-  does, once per press; the key's repeats and release are swallowed with it, so holding it neither
-  switches again nor changes the volume. With a single tab (or none, as while the kernel starts) or
-  the setting off, the press, its repeats and its release go to the system, which changes the
-  volume; programs never get the volume keys either way (`VtView` leaves system keys alone). Open
-  dialogs and the ⋮ menu are windows of their own, where the volume keys change the volume.
-- A successful volume-key switch requests `KEYBOARD_TAP` feedback through the terminal view,
-  matching the bars. Repeats, releases and presses left to system volume control do not request it.
-
-### Finding text
-
-- "Find" (⋮) or Ctrl+Shift+F, with a current tab, puts the search bar in the tab bar's place
-  (the tab bar is gone, the place keeps its 48 dp, so the terminal keeps its rows) and brings the
-  keyboard up on its text, which is kept from the last search and selected, so typing replaces it;
-  that text is searched for again at once. Every change of the text searches anew in the tab shown
-  (`VtView.search`; query, steps and scroll-bar marks are android/vtview's Search, frame progress
-  and cell highlights android/vtrender's). Empty text searches for nothing and clears the count.
-- No match is selected until a step: `↑`, Enter or the keyboard's Search key selects the next match
-  above (towards older output; the first step selects the newest), `↓` or Shift+Enter the one
-  below, going round at either end (`VtView.searchStep`). The count reads "selected/total" as the
-  view reports it (`Host.onSearchCount`), the selected one counted from the newest, 0 before a step; text that is not found reads "0/0".
-- `×`, Esc in the text, or Back (after Back has hidden the keyboard) closes the bar: the search
-  ends and its marks go (`VtView.endSearch`), the tab bar comes back, the terminal takes the focus
-  and the viewport stays where the search left it. Showing a tab (another one, Ctrl+Tab or a volume
-  key while searching, or the same one again when the activity comes back, see Binding and choosing a tab) or
-  a restart closes it too, as a search belongs to the tab it was opened in.
-- Tapping the terminal (or pressing a mouse on it) while the bar is open gives the keyboard back to
-  the terminal and leaves the bar and its marks, at which point extra keys resume targeting the
-  terminal. While the search bar has focus, extra keys act on it instead (Esc closes, `↑`/`↓` step
-  matches, `←`/`→`/Home/End move or Shift-extend the selection, symbols replace any selection or
-  insert at the cursor, and Ctrl/Alt combos or terminal-only keys like Tab/F1–F12/PgUp/PgDn are
-  consumed without reaching the terminal).
-- The search bar's `↑`, `↓` and `×` click listeners request the same `KEYBOARD_TAP` feedback
-  as the tab bar and extra keys; Enter, Escape and the IME's Search action bypass those listeners.
-
-### Insets and the IME
-
-- The content is edge-to-edge with the root padded by system-bar, display-cutout and IME insets
-  (from Android 15 the window reaches into the cutout, which in landscape is at a side). As the IME
-  shows or hides, the root is laid out for the end at once (the terminal regrids once, at the
-  start) and the extra keys are drawn moving from their old place to the new one along the IME
-  animation's curve (`TerminalLayout.keysFollowIme`), rising through the IME's room or sinking over the
-  terminal's new rows; an animation that interrupts another starts from where the keys are drawn.
-
-### Links and the clipboard question
-
-- `onOpenUrl` receives a validated guest web URL from the service's kernel-wide browser bridge.
-  With window focus it calls `TerminalLinks.openBrowser`; otherwise it returns false. Its Boolean
-  acknowledges Android accepting the intent; the guest receives a failure when it is refused.
-- The view reports a link to open (`Host.onLink`: a tap or Ctrl+click on one, or the menu's Open
-  link; which links count and which schemes open are `android/vtgestures`'s). The activity delegates to
-  `TerminalLinks.open`, which opens HTTP and HTTPS links with AndroidX Custom Tabs, without binding
-  a browser package or session, and other
-  non-file schemes (such as mail) with plain `ACTION_VIEW`; both carry `CATEGORY_BROWSABLE`.
-  `startViewer` passes the Custom Tabs launch options and returns false with a toast if no app handles the link.
-  A `file:` link (`ls --hyperlink`) is looked up off
-  the main thread through the Files app's provider (`Documents.fileLink`) and opened as its
-  document, typed by it and with read access granted: a directory in the Files app, a file in the
-  app the system picks. A link from another host, to an existing file while file access is off,
-  or to nothing in the store gets a toast instead, as does a link no app takes. The disabled-file
-  hint names the localized "Allow other apps to access files" setting in all five locales,
-  matching Settings' consent dialog.
-  The lookup result returns on the UI thread and is ignored if its activity is destroyed or locked.
-- The service offers a tab's first OSC 52 read to the activity. Pending reads belong to the
-  session (`android/vt`). The activity retries after showing the tab, resuming, gaining window
-  focus, unlocking privacy or dismissing a clipboard question. Only the current service tab in
-  a resumed, focused, unlocked activity may read the first clipboard item's text.
-- Empty or non-text content receives an empty answer immediately. For text, one `showPrivate`
-  dialog previews up to 300 characters and asks Allow or Deny for that session's batch.
-  Returning text requires Allow while resumed and unlocked. Switching tabs, stopping, or
-  pausing with privacy mode enabled denies an open question. A deferred dismissal callback
-  checks the dialog's identity before answering.
+- `Host.onInput` rechecks `Privacy.locked`; writes to running `current` or closes an ended `current` on CR/LF. `Host.onFocus(session, data)` writes mode-1004 focus bytes to the supplied running session when unlocked. `Host.onZoom(fontPx)` persists `fontPx / density`.
+- `onClipboardRead(sessionId)` verifies `current?.id == sessionId` and `service?.current === session`; if `clipboardQuestion` is already open it returns `promptActive`, otherwise claims `session.clipboardReads.beginPrompt` (requiring `RESUMED`, `hasWindowFocus()`, unlocked, cancelling session deadline). Empty/missing item 0 replies `""`; nonempty `coerceToText` opens one `showPrivate` dialog previewing `truncatePreview(text, 300)` (surrogate-safe). Dismissal checks `clipboardQuestion === dialog`, answers full text only if Allow succeeded and `RESUMED && !locked` (else null -> empty reply), refocuses `VtView`, and retries `deliverClipboardRead()`. `dismissClipboardQuestion` denies only an open prompt on session switch, stop, or privacy pause.
+- `Host.onLink` -> `TerminalLinks.open`: case-insensitive `http`/`https` opens an unpinned `CustomTabsIntent` (`CATEGORY_BROWSABLE`); `file:` spawns `appine-link` to call `Documents.fileLink` and opens via `ACTION_VIEW` with read grant (checking `!isDestroyed && !locked` on UI thread, toasting remote/hidden/missing); other schemes launch browsable `ACTION_VIEW`. `onOpenUrl` (guest browser bridge) requires `!locked && hasWindowFocus()`.
+- Linux file commands access host shared storage through the native `/sdcard` and `/storage/emulated/0` mounts. The terminal file picker, import/cancel tab control, retained copy worker, result dialog, and copy-path action are retired; backup and diagnostic pickers remain separate.
+- `Ui.kt` & shared `res/`: `terminalBackground()` keeps the light/dark terminal defaults. Muted `terminalControlColor(false, backgroundColor)` uses `colorOnSurfaceVariant` at contrast >= 4.5:1, otherwise the higher-contrast black/white; selected text pairs `colorOnPrimaryContainer` with a filled `colorPrimaryContainer`. `terminalControlBackground` draws 12 dp Material corners inset 4 dp with a ripple; `terminalIconButton` uses vector icons, 12 dp padding, haptics and accessible tooltips. `Theme.Appine` supplies green Material role colors and night aliases; `Theme.Appine.Terminal` inherits its DayNight behavior with terminal window background, transparent system bars and contrast enforcement disabled. The shared page toolbar has minimum height 72 dp and title/subtitle roles; settings layouts, `MaterialSwitch`, locales and diagnostic/backup resource contracts remain shared.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `TerminalService`: listener callbacks (`onProgress`, `onMachineReady`, `onSessionsChanged`,
-  `onBell`, `onClipboardRead`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`,
-  `onExitAll`, `onOpenUrl`) and the notification intent with `EXTRA_TAB`.
-- android/vtview and android/vtgestures: `VtView.Host` (`onGrid`, `onInput`, `onZoom`, the extra
-  keys' `ctrl`, `alt`, `shift` and `modifiersUsed`, `onLink`, `onSearchCount`, `onBackgroundColor`).
-- android/settings and android/licenses use the shared page frame, themes and view helpers;
-  Settings also uses the preference switch widget, NotificationPermission and BatteryOptimization. android/privacy uses the shared theme and helpers.
-- android/privacy: `onPrivacyUnlocked` resumes deferred terminal UI work.
+- `android/build`: `AndroidManifest.xml` declares `MainActivity`, themes, and XML configs (`DisplayActivity` and `NotificationActivity` also use `Theme.Appine.Terminal`).
+- `android/service`: calls `TerminalService.Listener`; foreground notification launches `MainActivity` (without `EXTRA_TAB`). `android/reports`: tab notifications supply `EXTRA_TAB`. `android/privacy`: triggers `onPrivacyUnlocked`.
+- `android/vtview` / `android/vtgestures`: call `VtView.Host` and `Ui.kt` (`themeDrawable`, `monospaceMessage`, `showPrivate`).
+- `android/tabbar` / `android/keys`: call `MainActivity` adapters and `Ui.kt` (`dp`, `line`, `themeColor`, `themeDrawable`, `terminalBackground`, `terminalControlColor`, `touchFeedback`) plus shared `strings.xml`.
+- `android/display`: uses `Ui.kt` (`dp`, `line`, `themeColor`, `touchFeedback`, `showPrivate`), `Theme.Appine.Terminal`, and shared `strings.xml`.
+- `android/settings` / `android/licenses`: use `layout/page.xml`, `Ui.kt` helpers, and shared `strings.xml`; `android/settings` also uses `layout/preference_switch.xml` and the three permission helpers; `android/reports`, `android/documents`, `android/service`, `android/setup` also use shared `strings.xml`.
+- `android/tests`: `SearchExtraKeysInstrumentedTest`, `TerminalInputTest`, `MainActivityTest`, and `DisplayTest` exercise `SearchBarView`/`SearchExtraKeys` and `MainActivity`.
 
 ### Outbound
 
-- android/vtview: `VtView` (`attach`, `setFontSize`, `setFillWide`, `press` and `type` from the
-  extra keys, `search`, `searchStep`, `endSearch`, `jumpToPrompt`, `bell`, `altScreen`).
-- android/vt: `VtSession` (`busy`, `cwd()`, `title`, `progress`, `status`, `describe`, `clear`,
-  `reset`, `answerClipboardRead`); `ProgressLine` draws the tab's `Progress`.
-- `TerminalService` (`createSession`, with the current tab's directory for a new tab,
-  `removeSession`, `current`, `focus`, `sessions`), `Settings.fillWide`,
-  `volumeKeysSwitchTabs` and `showTabList`; `Documents.fileLink`
-  (android/documents).
-- `android/tabbar`: tab bar/list and `ProgressLine`; `android/keys`: extra keys and modifiers.
-- android/privacy: `Privacy.locked` guards input, clipboard, browser launches and
-  toasts; `Ui.showPrivate` delegates dialog-window security to `Privacy.protect`.
-- Material Components 1.14.0 with AppCompat and androidx.activity (the shared themes and page
-  layouts, `MainActivity`'s dialogs and menus); androidx.core's insets and animation compat;
-  androidx.browser's Custom Tabs for web links; the app the system picks for a link.
+- `android/service`: `TerminalService` (machine, sessions, `current`/`focus`, notices, backup state/cancel, port mappings, `guiAvailable`, `displayWindowCount`).
+- `android/display`: `MainActivity.openDisplay` launches `DisplayActivity`.
+- `android/vt` / `android/vtview` / `android/vtgestures` / `android/vtcore`: `VtSession`, `VtView` (attach, grid, input/focus, bell, search, prompt jumps, zoom), and `truncatePreview`.
+- `android/tabbar` / `android/keys`: `TabBarView`, `TabListView`, `ProgressLine`, and `ExtraKeysView`.
+- `android/documents` / `android/privacy` / `android/settings`: `Documents.fileLink`, `Privacy.locked`/`protect`, and `SettingsActivity` / `Settings`.
+- AndroidX / Material / Platform: `FragmentActivity`, `DynamicColors`, `OnBackPressedCallback`, `ActivityResultContracts`, `WindowInsetsCompat`/`WindowInsetsAnimationCompat`, `CustomTabsIntent`, `ClipboardManager`, `InputMethodManager`, `PowerManager`, `NotificationManager`.
+
+`Host.onBackgroundColor` updates the layout and fixed controls only after an accepted frame;
+resize-rejected frames cannot recolor chrome. The tab-list overlay retains its raised Material surface.
 
 ## Invariants and gotchas
 
-- Programs never receive Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Shift+F, Ctrl+Tab or Ctrl+Shift+Tab
-  typed on a hardware keyboard with Ctrl held but neither Alt nor Meta (the tab shortcuts), nor
-  Ctrl+Shift+↑ and ↓ on the primary screen
-  (the prompt jumps, taken even when there are no prompts); the release of the shortcut's key is
-  swallowed too, so the Kitty protocol sees no release without a press. Other releases are never
-  matched to presses: Ctrl+Shift+C/V's, a Shift+arrow's (or Page Up or Down, Home or End) that
-  moved a selection, or Esc's when the IME took the press, reach the program alone.
-- A taken shortcut or volume key is remembered (`shortcutKey`) until its release, which is
-  swallowed; a volume key's repeats are taken only while it is the remembered key, so a press
-  left to the system keeps its repeats and release there and the volume changes as usual.
-- Android honours at most 200 dp of back-gesture exclusion on each edge of a window; the tab
-  bar's 48 dp and the scrolling extra keys' 40 or 80 dp share that allowance with selection handles
-  at the edge.
-- `MainActivity` is a `FragmentActivity` on a Material theme: Material dialogs and AppCompat's
-  `PopupMenu` take the theme. Its inflater leaves unqualified XML tags as framework widgets;
-  explicitly constructed or named AppCompat widgets support their own APIs and attributes. The text
-  selection handles `VtView` draws read framework attributes, which AppCompat forwards to the
-  Material 3 colours (the handles are the primary colour). The system floating text menu has its
-  own theme and resources: on S23 Android 16 its surface/text follow configuration night mode
-  while its ripple follows the theme. A fixed dark theme alone does not force `uiMode` to night;
-  MainActivity's early configuration override aligns them and survives configuration updates.
-  Keep the override limited to night mode so locale, font scale, density and window size still update.
-  Theme.Material3 does not set the system bars' colours, which Android applies up to version 14,
-  so `Theme.Appine.Terminal` sets them transparent and disables contrast scrims. It explicitly uses dark fallback
-  roles because notification and privacy dialogs also use this theme in light configurations.
-- `TerminalLayout` must be built after dynamic colours are applied and assigned before attaching
-  its root to the window: its view adapters access the activity's layout once input, grid and
-  search callbacks begin. Initialize system-bar appearance only after `setContentView` creates
-  the window decor; an unattached layout root does not initialize `PhoneWindow`'s controller.
-  The activity still detaches the session on restart and destruction.
-- The system lays the window out with the IME's end insets as its animation starts, when it hides
-  as well as when it shows, so without a `WindowInsetsAnimation` callback the extra keys jump
-  there at once. The keys rising with the IME are drawn inside the root's bottom padding, which
-  already holds the IME's room, so the root must not clip to its padding (`clipToPadding` off) or
-  they stay hidden until they reach the terminal. The content column and shared overlay frame
-  also disable `clipChildren` so translated keys can pass their bottom edges; the tab list is
-  drawn after the column and stays above the keys wherever they overlap.
-- No activity handles `density`: every view is sized in dp when built. Settings and the license
-  pages also recreate for dark mode (android/settings and android/licenses).
-- The privacy gate is android/privacy's. Keep checks at the final input and clipboard sinks,
-  including delayed IME/paste callbacks; pausing with privacy mode enabled cancels activity toasts and denies the open clipboard
-  question. Dialogs use `showPrivate`.
-- An activity the system recreates (a configuration change it does not handle, or after killing
-  the app) or that is opened from Recents gets the intent that first started it, so `EXTRA_TAB`
-  is read in `onCreate` only without a saved state and without
-  `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`; otherwise a notification's tab would come back to the
-  front. A recreated `MainActivity` drops ordinary dialogs, the search bar and the extra keys'
-  modifiers/page.
-- Back uses `OnBackPressedDispatcher` with `closeSearchOnBack` enabled only during search and
-  `closeTabListOnBack` only while the tab list is open. List callbacks carry the session, never
-  a position; the activity checks it still exists before selecting or confirming its close. Dismissing
-  the list clears its data and recycled rows so it does not retain sessions closed through other controls.
+- Apply `DynamicColors.applyToActivityIfAvailable` before building `TerminalLayout`, and assign `layout` before attaching `root` so `onGrid`/input/search callbacks see initialized views.
+- Keep `applyOverrideConfiguration` limited to `uiMode` on forced themes so manifest `configChanges` handles rotation/resize without pinning screen dimensions, and guard `onStart` service binding with `bound` when recreating early for theme changes.
+- Intents carry `VtSession.id`, while list/focus actions pass `VtSession` identity; `currentIndex` is solely for choosing a replacement when `current` closes.
+- Window focus gates `onClipboardRead` claims while an open preview dialog holds focus itself; settling a batch depends on `clipboardQuestion === dialog` identity and `RESUMED && !locked` at dismissal.
+- `showPrivate` protects the dialog window, while `MainActivity` separately checks `Privacy.locked` at every final input, focus, clipboard, link, import, port-copy, and display-launch action; new activity toasts cancel the previous toast and are suppressed while locked.
+
+- Completed `file:` link lookups check `isDestroyed` and `Privacy.locked` on the UI thread regardless of intervening tab switches.
+- Keep placeholder order (`%1$s`, `%2$d`, `^1`, positional port args) and all five `values*/strings.xml` locales synchronized because `lintDebug` treats missing/mismatched translations as errors.
 
 ## Open questions
 
-- Should "Close other tabs" name the tab when only one other tab is open?
-- Should the clipboard question offer to remember the answer for the tab (Ghostty asks every time)?
-- Should typing in the search bar select the newest match at once, as Chrome's find bar does,
-  rather than wait for a step, as Ghostty does?
+- Should a single-target "Close other tabs" confirmation identify the affected tab?
+- Should a clipboard read answer ever be remembered for a session?
+- Should entering a search query select its newest match before the first step?
 
 ## To verify
 
-- Continuous backgrounds and readable controls during OSC 11 changes, tab/search transitions,
-  permission banners and IME animations still need physical-device verification.
-
-- Shared-storage copy passed aapt2 compilation and key/placeholder checks in all five locales;
-  device wrapping and native-speaker review remain unverified.
-
-- The 48 dp shared bar height and square controls passed source/layout review. The Material 3
-  terminal/page design and importer removal passed CI debug/release assembly/lint and
-  signed-APK verification for source `daf981e18859524310cd0f59632bc83ec30a3a0c`
-  ([Release](https://github.com/giturass/appine/actions/runs/44607898415),
-  [Android](https://github.com/giturass/appine/actions/runs/44607893291)).
-  Runtime layout, resized touch targets,
-  wallpaper palettes, large fonts, TalkBack and IME/focus behavior need fresh device verification;
-  earlier device and build results below concern the prior styling.
-
-- System per-app language selection: verify all five languages and returning to the system
-  default on Android 13+, including retaining the current terminal tab across recreation.
-  Resource compilation, lint and translation key/placeholder checks passed for the three added
-  locales. Native-speaker review, device layout checks, language switching and vendor settings
-  UI remain unverified.
-
-- Tab-list coverage of the notification banner passed API 34 checks with notifications disabled
-  and enabled: the first row stays flush below the top bar, taps over the banner select a row
-  without opening settings, and dismissal restores the banner's action and accessibility node.
-  The covered banner is excluded from the compressed accessibility tree; TalkBack speech remains
-  unverified. Debug assembly and lint passed.
-
-- Notification permission and the dismissible banner: debug assembly and lint passed.
-  API 34 covered start-aligned layout, separate accessible close action, persisted dismissal
-  after relaunch/revocation, Settings first request and denial, system-settings grants and return,
-  shared banner routing, direct dialog grants and tab-list suppression of both banner actions
-  in the compressed accessibility tree. Held-touch screenshots confirmed feedback on each button.
-  Vendor settings screens, the missing-handler fallback, Android 11–12 and TalkBack remain
-  unverified for this flow.
-
-- Tab-list coverage and hit routing over the extra keys passed API 34 checks in a short viewport;
-  a tap on exposed keys below a shorter list dismisses without activating the key. Opening the
-  list with the IME visible and then hiding the IME retained the terminal input connection.
-  Debug assembly and lint passed; frame-by-frame IME animation clipping and TalkBack traversal
-  after the hierarchy change remain unverified.
-
-- Bar/list clicks and volume-key tab switches use the extra keys' feedback constant; their physical
-  feel and device touch-feedback settings still need real-device verification.
-
-- The terminal's night override compiles and passes lint; the system selection menu's surface,
-  text and ripple on S23, including after switching system dark mode while the activity is alive,
-  still need device verification. Settings and licenses should continue following the system.
-- Guest launcher → Chrome CustomTabActivity → Back, plus background refusal with exit 1, were
-  checked on API 34; a complete Codex OAuth login and its callback remain unverified.
-- Earlier runtime checks here used emulators (a Pixel 4a API 34, and the outer display of a Pixel
-  10 Pro Fold API 37 for the cutout and the IME), with Gboard in English and input from adb; not on
-  real phones, tablets or foldables. Unverified beyond that:
-  - App Links, browsers without Custom Tabs and missing
-    handlers; links with other mail apps, viewers and file managers, and `mailto` at all;
-  - the cutout insets and the keys following the IME with other IMEs;
-  - the search bar's Back callback on Android 16;
-  - the volume keys as real buttons (tried with adb key events: presses, a long press, the
-    setting off and on, with three tabs; not with a single tab) and under vendor volume handling;
-  - Back finishing the activity on Android 11 (a new activity's tab was tried after removing the
-    task, a font scale change and a display size change on API 34).
+- Physical-device layout and gesture checks: interrupted `keysFollowIme` animations, landscape side cutouts, gesture-pill clearance (visible and hidden), Back with active search, multi-window/split-screen `DisplayActivity` auto-open, and `TabListView` TalkBack traversal.
+- Hardware keyboards and audio/feedback: chord and volume-key delivery, held repeats, and physical haptic behavior across vendor keyboards and OEM settings.
+- System integrations: vendor notification/battery/API 37 `ACCESS_LOCAL_NETWORK` dialogs and settings fallbacks, external link viewers / Custom Tabs, and OAuth/browser callback flows.
+- Multi-window and lifecycle races: clipboard focus timing and import-result delivery across focus changes, privacy unlock, and recreation.
+- Localization and theming: language switching, tab restoration, translated label wrapping at large font scales (including `backup_finalizing` and display labels in `zh-Hant`/`ja`/`ko`), and `statusCancel` / control / selection-menu contrast under device wallpaper palettes.

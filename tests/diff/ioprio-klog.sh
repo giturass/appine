@@ -1,6 +1,6 @@
 # docker-run-options: --cap-add SYS_NICE --cap-add SYSLOG
 # IO priorities (ioprio_set, ioprio_get, ionice), syslog(2), and the queries of adjtimex and
-# clock_adjtime (block/ioprio.c, kernel/printk/printk.c and kernel/time/ntp.c of Linux 6.1). The
+# clock_adjtime (block/ioprio.c, kernel/printk/printk.c and kernel/time/ntp.c of Linux 6.12). The
 # native side adds CAP_SYS_NICE (the RT class needs it) and CAP_SYSLOG, like root in Appine; it
 # has no CAP_SYS_TIME, and changing the clock in Appine is also treated as lacking it. The
 # contents of the kernel log, the buffer size, and NTP's offset, freq and maxerror differ between
@@ -97,8 +97,12 @@ static void ioprio(void)
     show("fresh raw", get(PROCESS, 0));
     show("bad class", set(PROCESS, 0, V(4, 0)));
     show("none with data", set(PROCESS, 0, V(0, 1)));
-    /* Levels 8 and above are EINVAL on 6.1; from 6.5 on the high bits of data are a hint
-       (IOPRIO_PRIO_HINT) and newer kernels accept them, so they are not compared */
+    int hinted[] = { V(2, (1 << 3) | 3), V(2, 0x1fff), V(0, 8), V(1, 16) };
+    for (size_t i = 0; i < sizeof hinted / sizeof hinted[0]; i++) {
+        show("set hint", set(PROCESS, 0, hinted[i]));
+        show("  raw", get(PROCESS, 0));
+    }
+    show("none with hint and level", set(PROCESS, 0, V(0, 9)));
     show("check before lookup", set(PROCESS, 99999, V(4, 0)));
     show("no such thread", set(PROCESS, 99999, V(2, 1)));
     show("bad which", set(0, 0, V(2, 1)));

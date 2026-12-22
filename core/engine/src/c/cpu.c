@@ -24,16 +24,65 @@ static struct {
     unsigned n;
 } spare = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
+#ifdef DBT_SUPPORTED
+/* Clear only the filled jump-cache entries on hot reset/reuse paths (like appine_cpu_tlb_flush)
+ * to avoid per-spawn MADV_DONTNEED TLB shootdowns and host page faults on untouched tail pages. */
+void dbt_clear_jump_cache(struct appine_cpu *cpu)
+{
+    struct appine_cpu_jc_ext *ext = dbt_cpu_jc_ext(cpu);
+    for (unsigned w = 0; w < JC_SIZE / 64; w++) {
+        for (uint64_t bits = ext->used[w]; bits; bits &= bits - 1) {
+            unsigned i = w * 64 + (unsigned)__builtin_ctzll(bits);
+            ext->slots[i] = (struct dbt_slot){0, NULL};
+        }
+        ext->used[w] = 0;
+    }
+    ext->cookie = 0;
+}
+
+/* MADV_DONTNEED restores anonymous pages to demand-zero on memory-pressure trims. The tail may
+ * start partway through a 16 or 64 KiB host page shared with the ABI prefix. Zero that fragment
+ * by hand. */
+static void dbt_discard_jump_cache(struct appine_cpu *cpu)
+{
+    uintptr_t start = (uintptr_t)dbt_cpu_jc_ext(cpu);
+    size_t page = dbt_host_page_size();
+    size_t prefix = -start & (page - 1);
+    size_t bytes = sizeof(struct appine_cpu_jc_ext);
+    if (prefix >= bytes || madvise((void *)(start + prefix), bytes - prefix, MADV_DONTNEED))
+        prefix = bytes;
+    memset((void *)start, 0, prefix);
+}
+
+void dbt_trim_spare_cpus(void)
+{
+    pthread_mutex_lock(&spare.lock);
+    for (unsigned i = 0; i < spare.n; i++) {
+        struct appine_cpu *p = spare.cpus[i];
+        dbt_discard_jump_cache(p);
+        p->dbt_jump_cache = DBT_JC_CLEAN(p);
+    }
+    pthread_mutex_unlock(&spare.lock);
+}
+#endif
+
 struct appine_cpu *appine_cpu_new(struct appine_mmu *mmu)
 {
     pthread_mutex_lock(&spare.lock);
-    void *p = spare.n ? spare.cpus[--spare.n] : NULL;
+    struct appine_cpu *p = spare.n ? spare.cpus[--spare.n] : NULL;
     pthread_mutex_unlock(&spare.lock);
     if (!p) {
-        p = mmap(NULL, sizeof(struct appine_cpu), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
-                 0);
+        p = mmap(NULL, APPINE_CPU_ALLOC_SIZE, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED)
             return NULL;
+#ifdef DBT_SUPPORTED
+        p->dbt_jump_cache = DBT_JC_CLEAN(p);
+    } else if (!dbt_cpu_has_clean_tail(p)) {
+        /* Every spare owns its tail, even if its public state was swapped. */
+        dbt_clear_jump_cache(p);
+        p->dbt_jump_cache = DBT_JC_CLEAN(p);
+#endif
     }
     appine_cpu_init(p, mmu);
     return p;
@@ -49,14 +98,24 @@ void appine_cpu_free(struct appine_cpu *cpu)
         spare.cpus[spare.n++] = cpu;
     pthread_mutex_unlock(&spare.lock);
     if (!keep)
-        munmap(cpu, sizeof(*cpu));
+        munmap(cpu, APPINE_CPU_ALLOC_SIZE);
 }
 
 void appine_cpu_init(struct appine_cpu *cpu, struct appine_mmu *mmu)
 {
+#ifdef DBT_SUPPORTED
+    bool clean = dbt_cpu_has_clean_tail(cpu);
+    bool dirty = dbt_cpu_has_dirty_tail(cpu);
+    if (dirty)
+        dbt_clear_jump_cache(cpu);
+#endif
     /* Clear only the filled entries of the data TLB: a newly allocated cpu is zeroed memory, and
      * untouched pages need not be written */
     memset(cpu, 0, offsetof(struct appine_cpu, tlb));
+#ifdef DBT_SUPPORTED
+    if (clean || dirty)
+        cpu->dbt_jump_cache = DBT_JC_CLEAN(cpu);
+#endif
     memset(cpu->v, 0, sizeof(cpu->v));
     cpu->nbrk = cpu->nwatch = 0;
     cpu->dit = 0;
@@ -82,8 +141,19 @@ void appine_cpu_tlb_flush(struct appine_cpu *cpu)
         }
         cpu->stlb_used[w] = 0;
     }
-    memset(cpu->itlb, 0, sizeof(cpu->itlb));
+    for (unsigned w = 0; w < APPINE_ITLB_ENTRIES / 64; w++) {
+        for (uint64_t bits = cpu->itlb_used[w]; bits; bits &= bits - 1) {
+            unsigned i = w * 64 + (unsigned)__builtin_ctzll(bits);
+            cpu->itlb[i] = (struct appine_itlb_entry){TLB_INVALID, 0};
+        }
+        cpu->itlb_used[w] = 0;
+    }
     _Static_assert(TLB_INVALID == 0, "a zeroed entry is an invalid one");
+    _Static_assert(APPINE_ITLB_ENTRIES % 64 == 0, "itlb_used bitmap covers every itlb entry");
+    _Static_assert(offsetof(struct appine_cpu, tlb) == 480 &&
+                       offsetof(struct appine_cpu, stlb) == 143360 &&
+                       sizeof(struct appine_cpu) == 176128,
+                   "itlb_used must fit in existing alignment padding before stlb");
 }
 
 /* Kinds of the watchpoints on page vpn (APPINE_WATCH_*) */
@@ -98,25 +168,19 @@ static uint32_t watched_page(const struct appine_cpu *cpu, uint64_t vpn)
     return type;
 }
 
-void *appine_tlb_fill(struct appine_cpu *cpu, uint64_t va, uint32_t access)
+void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t access,
+                               uintptr_t pte, bool is_super)
 {
-    bool is_super = false;
-    uintptr_t pte = appine_mmu_lookup_super(cpu->mmu, va, &is_super);
-    if (!pte)
-        return NULL;
     uint32_t prot = (uint32_t)(pte & PTE_PROT_MASK);
-    uint32_t need = access == APPINE_ACCESS_READ    ? APPINE_PROT_READ
-                    : access == APPINE_ACCESS_WRITE ? APPINE_PROT_WRITE
-                                                    : APPINE_PROT_EXEC;
-    if (!(prot & need))
-        return NULL;
-
     uint64_t vpn = va >> APPINE_PAGE_SHIFT;
     uintptr_t host_base = pte & ~(uintptr_t)PAGE_MASK;
-    uintptr_t host_page = is_super ? host_base + (va & (MMU_SUPER_SIZE - APPINE_PAGE_SIZE)) : host_base;
+    uintptr_t host_page =
+        is_super ? host_base + (va & (MMU_SUPER_SIZE - APPINE_PAGE_SIZE)) : host_base;
     uint64_t addend = (uint64_t)host_page - (vpn << APPINE_PAGE_SHIFT);
     if (access == APPINE_ACCESS_EXEC) {
-        cpu->itlb[vpn & (APPINE_ITLB_ENTRIES - 1)] = (struct appine_itlb_entry){~vpn, addend};
+        unsigned iidx = (unsigned)(vpn & (APPINE_ITLB_ENTRIES - 1));
+        cpu->itlb_used[iidx / 64] |= UINT64_C(1) << (iidx % 64);
+        cpu->itlb[iidx] = (struct appine_itlb_entry){~vpn, addend};
     } else {
         /*
          * Pages with watchpoints are not filled in: Tier 1's access misses and falls back to
@@ -151,6 +215,21 @@ void *appine_tlb_fill(struct appine_cpu *cpu, uint64_t va, uint32_t access)
     return (void *)(host_page + (va & PAGE_MASK));
 }
 
+void *appine_tlb_fill(struct appine_cpu *cpu, uint64_t va, uint32_t access)
+{
+    bool is_super = false;
+    uintptr_t pte = appine_mmu_lookup_super(cpu->mmu, va, &is_super);
+    if (!pte)
+        return NULL;
+    uint32_t prot = (uint32_t)(pte & PTE_PROT_MASK);
+    uint32_t need = access == APPINE_ACCESS_READ    ? APPINE_PROT_READ
+                    : access == APPINE_ACCESS_WRITE ? APPINE_PROT_WRITE
+                                                    : APPINE_PROT_EXEC;
+    if (!(prot & need))
+        return NULL;
+    return appine_tlb_fill_from_pte(cpu, va, access, pte, is_super);
+}
+
 static inline enum appine_exit fetch_fault(struct appine_cpu *cpu, uint64_t pc, uint32_t kind)
 {
     raise_fault(cpu, pc, APPINE_ACCESS_EXEC, kind);
@@ -164,9 +243,10 @@ static inline enum appine_exit exec_at(struct appine_cpu *cpu, const void *host)
     return appine_interp_exec(cpu, insn);
 }
 
-static enum appine_exit cpu_run(void *ctx, struct appine_cpu *cpu)
+enum appine_exit appine_cpu_run_unguarded(struct appine_cpu *cpu)
 {
-    (void)ctx;
+    /* Model ERET -> BranchAddr(ELR_EL1) on entry to guest code (TBI0). */
+    cpu->pc = untag_pc(cpu->pc);
     /* A kick ends this run before the kernel can reclaim the page. Recheck execute permission
      * on the next run, even if it starts at the same PC. */
     uint64_t last_page = UINT64_MAX, addend = 0;
@@ -197,15 +277,23 @@ static enum appine_exit cpu_run(void *ctx, struct appine_cpu *cpu)
     }
 }
 
+static enum appine_exit cpu_run(void *ctx, struct appine_cpu *cpu)
+{
+    (void)ctx;
+    return appine_cpu_run_unguarded(cpu);
+}
+
 enum appine_exit appine_cpu_run(struct appine_cpu *cpu)
 {
     appine_sync_dit(cpu);
     return appine_guard_run(cpu_run, NULL, cpu);
 }
 
+#ifdef __aarch64__
 /* The host thread's current PSTATE.DIT: -1 is unknown (a new thread inherits it from the thread
  * that created it) */
 static __thread int host_dit = -1;
+#endif
 
 /*
  * Make the host thread's DIT match the guest's (one host thread runs only one guest thread): this
@@ -242,7 +330,8 @@ static bool brk_hit(const struct appine_cpu *cpu, uint64_t pc)
 
 enum appine_exit appine_interp_step(struct appine_cpu *cpu)
 {
-    uint64_t pc = cpu->pc;
+    uint64_t pc = untag_pc(cpu->pc);
+    cpu->pc = pc;
     if (UNLIKELY(pc & 3))
         return fetch_fault(cpu, pc, APPINE_FAULT_ALIGN);
     /* As on hardware, before executing this instruction */

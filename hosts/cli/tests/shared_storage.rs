@@ -434,14 +434,19 @@ fn install_inode_checker(root: &TestRoot) {
 #include <fcntl.h>
 #include <sys/syscall.h>
 
-static long call4(long number, long a, long b, long c, long d) {
+static long call5(long number, long a, long b, long c, long d, long e) {
     register long x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b;
     register long x2 __asm__("x2") = c;
     register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
     register long x8 __asm__("x8") = number;
-    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory", "cc");
     return x0;
+}
+
+static long call4(long number, long a, long b, long c, long d) {
+    return call5(number, a, b, c, d, 0);
 }
 
 static int equal(const char *a, const char *b) {
@@ -478,6 +483,10 @@ static int check(const char *path) {
                 unsigned char stat[128];
                 if (call4(SYS_newfstatat, fd, (long)names[i], (long)stat, 0) < 0) return 13;
                 if (integer(entries + offset, 8) != integer(stat + 8, 8)) return 14;
+                /* The host server lacks FUSE_STATX: a birth-time request must fall back to GETATTR. */
+                unsigned char extended[256];
+                if (call5(SYS_statx, fd, (long)names[i], 0, 0x0fff, (long)extended) < 0) return 16;
+                if (integer(extended + 32, 8) != integer(stat + 8, 8)) return 17;
                 seen |= 1u << i;
             }
             offset += length;

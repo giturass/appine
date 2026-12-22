@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include "android_blob.h"
@@ -68,10 +69,13 @@ static int probe_hardware(struct gpu_reply *reply) {
     char *report = NULL;
     size_t size = 0;
     FILE *out = open_memstream(&report, &size);
-    bool passed = out && appine_gpu_probe(out, ANDROID_BLOB);
-    if (out && !passed && appine_gpu_probe_reverse(out, &reply->route)) {
-        passed = true;
-        reply->type = 1;
+    bool passed = out && appine_gpu_probe_forward(out, &reply->route);
+    if (out && !passed) {
+        memset(&reply->route, 0, sizeof(reply->route));
+        if (appine_gpu_probe_reverse(out, &reply->route)) {
+            passed = true;
+            reply->type = 1;
+        }
     }
     if (out)
         fclose(out);

@@ -1,261 +1,126 @@
 # kernel/mmu Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/mmu.md` for the paired decision history (decisions from before the split are D1, D13, D16, D39 and the page-table half of D4 in `.agents/decisions/kernel/mm.md`).
+> See `.agents/decisions/kernel/mmu.md` for the paired decision history (pre-split decisions for `engine/mmu` and `kernel/dbt-cache` remain here; decisions from before the `kernel/mm` split are D1, D13, D16, D39 and the page-table half of D4 in `.agents/decisions/kernel/mm.md`).
 >
-> Verified: 2026-11-11 (split out of the kernel/mm full mapping of 2026-11-10; the boundary was checked against the source at the split)
->
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: untouched private anonymous mappings prefill without write permission until first write fault, and executable unmaps/growth/rollbacks record `exec_changed` and `code_ranges`)
+> Verified: 2026-12-21 (full refresh: 16 claims independently verified — 7 confirmed, 8 partial patched, 1 refuted patched)
 
 ## Responsibilities
 
-`kernel/mmu` is the soft-MMU under `kernel/mm`'s address spaces: how a guest address becomes a
-host address, and how every thread of an address space sees changes. It does not emulate ARM
-hardware translation (no TTBR, descriptor formats, TLBI/ASID, exception levels or physical address
-layer):
+`kernel/mmu` is the kernel-side page-table population, thread-consistency, and Tier 1 code-group coordinator inside `core/kernel`:
 
-- the software radix page table of each address space and its entries;
-- populating entries, eagerly or on first access (`fault_in`);
-- the per-thread software TLB and its Tier 0 refill;
-- multi-thread consistency: `sync`, `quiesce` and `shootdown`, and the generation counters the run
-  loop reads;
-- the code-change log that Tier 1 translations consume, and code groups (address spaces sharing
-  one translation space).
+- eager and demand soft-MMU entry population (`map_pages`, `prefill_pages`, `fault_in`, `try_fault_in`, `fault_range`, `prefill_file_ptes`, `ensure_anon_present`), anonymous write-probe and CoW write-enable transitions (`probe_writes`, `finish_write_probe`, `prepare_anon_write`, `fill_anon_non_cow`), and non-rollbackable superpage fallbacks (`unmap_or_clear_superpages`);
+- multi-thread consistency via lock-free `TaskSync` / `Generations`, `Mm::sync` / `sync_except`, `shootdown` / `shootdown_users`, `quiesce` / `quiesce_except`, `CodeLog`, and `membarrier`;
+- cross-process Tier 1 `CodeGroup` sharing/demotion with prefix-max range indexing, `ExecChanges` incremental tracking, bundled-libc `memops` lifecycle (`prune_memops`, `sync_memops`), immutable `.rodata` / `GNU_RELRO` folding and prefill (`sync_ro_sources`, `prefill_ro_sources`), and `kernel/dbt-cache` loading/persistence hooks (`record_disk_sources`, `take_disk_loads`, `accepts_disk_load`, `persist_after_unlock`, `live_disk_persist_snapshot`).
 
-Root:
+Root: in `core/kernel/src/mm.rs`, the `Consistency and code` section plus `Mm`'s page-table population and thread/code-space consistency methods; `TaskSync`, `Generations` run-loop checks, and `load_disk` in `core/kernel/src/task.rs`; `syscall::dispatch` sync hooks in `core/kernel/src/syscall/mod.rs`; `membarrier` in `core/kernel/src/syscall/misc.rs`.
 
-- `core/engine/src/c/mmu.c` and the `Mmu` wrapper in `core/engine/src/lib.rs` — the radix page
-  table.
-- `core/engine/src/c/cpu.c` and `core/engine/src/c/internal.h` — the per-thread software TLB and
-  Tier 0 refill.
-- In `core/kernel/src/mm.rs`: the `Consistency and code` section, and the `Mm` methods that fill
-  entries (`map_pages`, `prefill_pages`, `fault_in`) and keep threads consistent (`add_user`,
-  `remove_user`, `generations`, `code_space`, `invalidate_code`, `sync`, `quiesce`, `shootdown`).
-
-Outside the module: VMAs, the fault policy and what each change records for `sync` (`kernel/mm`);
-`fork` and copy-on-write (`kernel/cow`); host backing and deferred unmapping (`kernel/hostmem`);
-the run loop that reads the counters (`kernel/process`); the Tier 1 translator with its inline TLB
-fast path and refill (`engine/dbt`).
+Outside the module: 4-level radix page table, `PageWatch`, and per-CPU software TLB (`engine/mmu`); VMAs, memory syscalls, and fault/EOF policy (`kernel/mm`); `fork` and CoW (`kernel/cow`); host backing and deferred unmapping (`kernel/hostmem`); persistent DBT cache coordinator (`kernel/dbt-cache`); task lifecycle, run loop, and syscall dispatch (`kernel/process`); Tier 1 translator and cache (`engine/dbt`, `engine/dbt-cache`).
 
 ## Key types
 
-### Translation
-
-- `struct appine_mmu` / `Mmu` — 4-level radix tree, 512 entries per level, covering 48-bit guest
-  addresses; each leaf table spans 2 MB. An L2 entry can also be a 2 MB leaf superpage
-  (`4 KB-aligned host base | R/W/X | PTE_SUPER`, bit 3; intermediate table pointers are at least
-  16-byte aligned so bits 3..0 are 0). Whole 2 MB spans written to empty L2 slots, existing
-  superpages, or all-zero L3 tables (up to 256 retired L3 tables kept alive per `appine_mmu` until
-  destruction for concurrent walkers) become superpages; partial `unmap`/`protect`/`map`/`move`
-  demote an L2 superpage atomically into a populated 512-entry L3 table before modifying it. A 4 KB
-  leaf entry is a 4 KB-aligned host page address ORed with R/W/X bits; 0 means absent, and prot 0
-  with a nonzero address means "present, no access". `Mmu` is neither `Send` nor `Sync`;
-  `map`/`unmap`/`protect`/`move_entries` take `&mut`, while
-  `fill_shared`/`map_shared`/`protect_shared`/`next_present`/`translate`/`table_bytes`/`table_pages`
-  take `&self` so CoW and memory accounting can query or edit another address space's table
-  (`table_bytes` counts all allocated 4 KiB radix tables — root, intermediate, active and retired
-  L3 tables — monotonically until destruction). Guest address spaces only fill empty slots
-  (`fill_shared`, `map_shared` for CoW); the replacing `map` serves the vDSO's own probe table.
-- `struct appine_tlb_entry` — data TLB entry `{read tag, read addend, write tag, write addend}`,
-  4096 direct-mapped 4 KB entries (`tlb`, tracked by `tlb_used`) plus 1024 direct-mapped 2 MB
-  superpage entries (`stlb`, 4 KB-aligned, covering 2 GB, tracked by `stlb_used`) per thread; tag
-  is the inverted page (or 2 MB superpage) number and 0 is invalid, so zeroed memory is an empty
-  TLB.
-- `struct appine_itlb_entry` — 512-entry instruction TLB, used only by Tier 0 instruction fetch.
-
-### Consistency and code
-
-- `TaskSync` — per-thread `in_guest` flag plus a `Kicker` (sticky: a CPU not running returns at
-  its next run), shared without the BKL.
-- `Generations` — clones of the three counters (`tlb`, `code`, `space`) and the code log; the run
-  loop reads them without the BKL.
-- `CodeLog` — log of `(generation, start, len)` code changes covering the last 4096 code
-  generations.
-- `CodeSpace` — the Tier 1 translation space (`DbtSpace`) used by an `Mm`, with its tag and the last
-  code generation applied to that space.
-- `CodeGroup` / `CodeGroups` — groups of address spaces running the same executable that share one
-  `DbtSpace` (at most 256 registered trusted ranges, which only grow; each member's private
-  executable ranges as claims under its tag; admitted shared `memops`); the kernel keeps a list of
-  weak references, pruned when a group is founded.
-- `Mm`'s consistency fields (`kernel/mm`): `dirty`, the `graveyard`, `code_ranges`,
-  `exec_changed`, the users and the code-group membership.
+- `Mm` consistency & code fields — `mmu: ManuallyDrop<Mmu>`, pending sync flags/buffers (`dirty`, `graveyard`, `code_ranges`, `exec_changes: ExecChanges`, `memops`, `memops_dirty`, `ro_changed`, `deferred_relro_spans`, `relro_prewarm`), `generation` / `code_generation` / `space_generation`, `code_log: Arc<Mutex<CodeLog>>`, `users: Vec<Arc<TaskSync>>`, `membarrier: i32`, `code_space`, `code_group`, `code_tag`, `unshareable`, `group_leaves`, `disk_cache`, `pending_disk_loads`, `vdso` / `vdso_svc`, and per-VMA `present_run` / `probe_writes` / `pages` (`FilePages`) / `fill` (`Fill`) / `disk_content` / `relro_hash: Cell<Option<u64>>` (cloned across `Mm::fork` and cleared on mutations/splits/invalidations) / `ro_prefilled: Cell<bool>` (cleared on invalidation/mutation/split and initialized `false` on new/forked/extended/moved VMAs).
+- `TaskSync` (`#[repr(align(64))]`) — cache-line-aligned per-thread handle shared without the BKL: `in_guest: AtomicBool`, sticky `kicker: Kicker`, and `entry: KernelEntry`.
+- `Generations` — `Arc`-cloned `tlb`, `code`, and `space` (`AtomicU64`) plus `log: Arc<Mutex<CodeLog>>`, sampled by `task::run` without the BKL.
+- `CodeLog` — bounded `VecDeque<(u64, u64, u64)>` retaining `(generation, start, len)` invalidations for the last `GENERATIONS = 4096` code generations (`since(seen, now)` binary-searches with `partition_point` or returns `None` on wrap).
+- `CodeSpace` — `{ space: Arc<DbtSpace>, tag: u16, private_only: bool, seen: Mutex<u64> }` binding an `Mm` to its Tier 1 space (`tag == 0` outside a `CodeGroup`, `private_only == true` attaches via `Dbt::attach_private` while `deferred_relro_spans` remain writable) and serializing `CodeLog` catch-up across threads.
+- `DiskLoads` — `{ space: Arc<CodeSpace>, regs: DbtRegs, cache: Arc<DbtDiskCache>, sources: Vec<DiskSource> }` handoff bundle drained by `Mm::take_disk_loads` for off-BKL `task::load_disk`.
+- `CoalesceDiskSources<I>` — zero-allocation iterator adapter coalescing adjacent contiguous `DiskSource` VMAs with matching `same_file` identity.
+- `ExecChanges` / `PrivateExecChange` — tracks `full: bool` (file/vDSO exec transitions, growths, moves, failed maps) vs. incremental `private: Vec<PrivateExecChange>` (`Added`/`Removed`) intervals for grouped non-vDSO anonymous/shared executable transitions.
+- `CodeGroup` / `CodeGroups` / `AdmitOutcome` — BKL-only (`Rc`/`RefCell`) group (`CodeGroups` on `Kernel`, `MAX_GROUPS_PER_KEY = 4`, `MAX_GROUP_LEAVES = 2`, `VDSO_ID = [u64::MAX; 5]`) sharing one `Arc<DbtSpace>` per executable inode (`key`), tracking `members`, sorted `ranges` (`<= 256`) with parallel prefix-max `ranges_max_end` for O(log R) overlap/coverage lookup, merged sorted `demoted` (`<= 64`), sorted `ro_ranges` / `ro_demoted`, `disk_sources` (`HashSet<DiskSource>`) with `disk_sources_gen` and `imm_published: Cell<Option<u64>>`, private `claims`, admitted `memops`, `closed`, and `shared`; `admit_or_demote` returns `AdmitOutcome::{Admitted, AdmittedNeedsShootdown, Rejected}`.
+- `Unmapped::disk_cache` — deferred `Option<Arc<DbtDiskCache>>` flushed off-BKL in `release_unmapped` alongside `Unmapped::mmus` (`ManuallyDrop<Mmu>` teardown).
 
 ## Public entry points
 
-- **Threads and the run loop**: `add_user`, `remove_user`, `generations`, `code_space`,
-  `invalidate_code`; `Cpu::tlb_flush`.
-- **After changes**: `sync` (after BKL syscalls, `ic ivau` exits, `write_force`, truncation and
-  file moves), `quiesce` (fork, membarrier, `sync`), `shootdown` (CoW re-pointing an entry).
-- **Entries**: `fault_in` (the fault path), `mmu().translate`, `map_pages` and `prefill_pages`
-  (inside `kernel/mm`).
-- **Tier 0**: `appine_tlb_fill` on a TLB miss.
+- Page-table population & translation: `Mm::{fault_in, try_fault_in, translate, prefill_file_ptes}`, internal helpers `Mm::{map_pages, prefill_pages, fill_eager, fault_range, prepare_anon_write, finish_write_probe, fill_anon_non_cow, ensure_anon_present}`, and `unmap_or_clear_superpages` / `mmu_unmap` / `mmu_prepare_unmap` / `mmu_prot`.
+- Consistency & thread barriers: `Mm::{add_user, remove_user, shared_with_others, generations, invalidate_code, needs_sync, sync, sync_except, quiesce, quiesce_except, shootdown, shootdown_users}`, `task::{run, invalidate_code, load_disk}`, `syscall::dispatch` sync hooks, and `membarrier` (`syscall/misc.rs`).
+- Code groups, `.rodata`/RELRO, & disk-cache hooks: `Mm::{code_space, check_code_group, prune_memops, sync_memops, sync_ro_sources, prefill_ro_sources, record_disk_sources, take_disk_loads, accepts_disk_load, persist_after_unlock, live_disk_persist_snapshot}` and `CodeLog::since`.
 
 ## Data flow / lifecycle
 
-### Page-table entries
+### Populating page-table entries
 
-- `map_pages` builds entries eagerly for new mappings when the part of the VMA before EOF is at
-  most 1 MB, or when the mapping is executable and not private anonymous (file mappings, shared
-  anonymous, SysV shm), using `Vma::prefill_prot` (which strips `PROT_WRITE` on unwritten private
-  anonymous pieces and software-tracked file mappings so the first store traps). Tmpfs file mappings wait for per-page quota admission. `PROT_NONE` mappings get none. If building them fails it removes every
-  entry of the range. For existing or already-moved VMAs (`mprotect` out of `PROT_NONE`, `mremap`
-  moves), `prefill_pages` performs the same eager `fill_shared` as best-effort without unmapping
-  on failure, leaving existing entries intact so any unfilled pages fault in on demand.
-- Larger mappings are filled on demand by `fault_in` (`try_fault_in`). It fails if no VMA covers the page, the page
-  is at or past EOF, the VMA prot (with write implying read) lacks the access, or the page already
-  has an entry that already permits the access (or a prot-0 entry, or a CoW page on write). On the
-  first write to an unwritten private anonymous piece (`prepare_anon_write`), it marks the piece
-  written, attaches `has_anon_vma` across the logical VMA, and enables write permission on existing
-  entries via `protect_shared` (no TLB flush needed) before filling any absent leaf. Otherwise it fills every empty slot of the 2 MB leaf range
-  — or 16 MB (`FILE_FAULT_SPAN`, 8 leaf spans) for read-only non-FUSE file mappings — clipped to
-  the VMA and EOF; existing entries are left alone and no flush is needed. A `Fill` VMA gets
-  entries only for pages already read (`kernel/mm`). Tmpfs admits a single page. A read fault leaves it write-protected, and its first
-  store goes through shared write admission or private CoW. A permission change revokes its entries. `MADV_POPULATE_READ` faults tmpfs pages
-  explicitly. On hosts without readable pagemap, ordinary private files prefill read permissions and
-  admit writes one guest page at a time, recording the underlying host CoW page. For non-tmpfs,
-  non-FUSE files, `MADV_POPULATE_READ` and `MADV_WILLNEED` can prefill read-only soft PTEs
-  (up to 4 GB per call) via `fill_shared` without touching host pages.
-- `mprotect` to `PROT_NONE` keeps entries with prot 0 (the host page keeps its content); changing
-  back rewrites the kept entries (keeping write stripped on unwritten private anonymous pieces until
-  their first store) and fills the rest under the eager rule above, otherwise on demand.
-- Execute-only mappings (`PROT_EXEC` without `PROT_READ`) do not gain read permission: data loads
-  and kernel reads fault, instruction fetch works.
+- `mmu_prot` masks `READ | WRITE | EXEC` and forces `READ` when `WRITE` is set (leaving `EXEC`-only without `READ`); `Vma::eager_len()` returns `0` for tmpfs and `file_len` otherwise, and `Vma::prefill_prot()` strips `WRITE` for `v.pages.is_some()` (tmpfs or private files without readable `/proc/self/pagemap`) and unwritten anonymous VMAs with `!probe_writes`.
+- `fill_eager` returns `Ok(())` when `mmu_prot(prot) == 0 || len == 0` (skipping zero-length/tmpfs fills) and otherwise invokes `mmu.fill_shared` when `len <= EAGER_MAX` (1 MiB) or `file && prot & EXEC != 0` (keeping existing entries untouched and promoting aligned 2 MiB leaves to `PTE_SUPER` in `engine/mmu`); `map_pages` (new VMAs, `extend_down`, `grow_tail`, `grow_heap`) unmaps `[start, start + len)` on error, whereas `prefill_pages` (`mprotect`, `protect_entries`, `place_moved_vma`, `unshare`) ignores errors so existing entries stay intact.
+- In `Mm::map`, new writable non-`MAP_GROWSDOWN` anonymous VMAs `<= EAGER_MAX` on readable-pagemap hosts initialize `probe_writes = true` only when `inherits_anon_vma || (left.is_none() && right.is_none())` (adjacent mergeable untouched anonymous VMAs suppress probing, and `Mm::new_vma` paths such as `map_anonymous`/`map_stack` start with `probe_writes = false`; `extension` preserves `probe_writes` only for `len <= EAGER_MAX`); before `join_anon_vmas_at`, `prepare_remap`, `grow_heap`, `mprotect`, `discard_with_pagemap`, `reclaim_droppable`, `move_range`, or `split_at`, `finish_write_probe` checks `/proc/self/pagemap` via `was_written()` and, if unwritten, downgrades to read-only, calls `shootdown()`, re-samples pagemap, restores `mmu_prot` if written before the shootdown, and clears `probe_writes`.
+- `prepare_anon_write` runs on first anonymous write (`fault_range`, `for_each_page`, `pin_io`, `write_kernel`, `populate_step`, `populate_mlock_step`), setting `written = true`, clearing `probe_writes`, calling `attach_anon_vma`, and upgrading PTEs via `mmu.protect_shared`.
+- `fault_in` (`try_fault_in` -> `fault_range(addr, need, demand)`) returns `false` when unmapped, at/past `contents_len().min(v.len)`, or when `mmu_prot(v.prot)` lacks `need`.
+- For `v.pages` (tmpfs on any access; private files on write), `fault_range` calls `FilePages::admit` bounded by the enclosing `LEAF_SPAN` boundary (tmpfs charges `demand` or `PAGE_SIZE` for private tmpfs; private files break host CoW via atomic `fetch_or(0)` and insert into `copied`), then runs `fill_shared` and `protect_shared` as needed.
+- For anonymous CoW (`borrowed_at` / `contains_lent`), `fault_range` returns `false` on writes or present pages (triggering CoW break) and installs one 4 KiB read-only entry (`cow_map_shared`) on absent non-write accesses (both reads and execs); for remaining anonymous writes, it calls `prepare_anon_write` and retries single-page `protect_shared` if VMA-wide superpage demotion OOMed.
+- For remaining absent pages, `fault_range` spans `FILE_FAULT_SPAN` (16 MiB = 8 `LEAF_SPAN`s) on read-only non-FUSE files (`file_id.is_some() && fill.is_none() && prot & WRITE == 0`) or `LEAF_SPAN` (2 MiB) otherwise, filling `fill_anon_non_cow` (splitting around `cow.cow_ranges` and updating `v.present_run`), `fill_shared` with `prefill_prot()` (non-FUSE file/shared), or `fill.runs` + `fill.track` (FUSE, returning `false` if `unread`).
+- `MADV_WILLNEED` calls `prefill_file_ptes` for readable, non-writable (`prot & READ != 0 && prot & WRITE == 0`) non-tmpfs/non-FUSE/non-foreign/non-GPU files up to `FILE_PREFILL_MAX` (4 GiB) via `fill_shared` without touching host pages; kernel `for_each_page` / `pin_io` fast-paths `mmu.translate`, passes multi-page `demand <= LEAF_SPAN` to `fault_range`, and runs `prepare_anon_write` + `ensure_anon_present` (2 MiB windows gated by `v.present_run` -> `fill_anon_non_cow`) on anonymous writes.
+- `unmap_or_clear_superpages` tries `mmu_unmap` and falls back to `mmu.unmap_noalloc` on `OutOfMemory` (clearing partially covered 2 MiB `PTE_SUPER`s whole and expiring `PageWatch`es over the widened range) for non-rollbackable revocations (`reclaim_droppable`, `punch_tmpfs`, `invalidate_fill`, `clip_file_mappings`).
 
-### The TLB
+### Multi-thread consistency: shootdowns, quiescing, and generations
 
-- Tier 0 looks up the data TLB in C (data addresses untagged first) and calls `appine_tlb_fill` on
-  a miss. The fill fails if the entry is absent or lacks the needed bit. A data fill sets both
-  halves at once, leaving the read half invalid on pages with a load watchpoint and the write half
-  invalid on pages with any watchpoint or without read permission (Tier 1 can use a write entry
-  for a group that also reads). It records the slot in `tlb_used`, stores `addend =
-  host page − guest page base`, and when the lookup hit an L2 superpage with no watchpoints active,
-  also populates `stlb` and `stlb_used` (consumed by Tier 1 fast loops). Exec fills only the ITLB.
-  Tier 1's refill defers to Tier 0 whenever any watchpoint is set. Its data entries (and `stlb`
-  entries) can include the guest pointer's top byte in both the inverted page number and the page
-  base used for the addend. Tier 0's untagged lookup then misses and refills the same slot.
-- Cross-page accesses of up to 16 bytes look up both pages before copying anything; a failing
-  second page reports the start of that page as the fault address.
-- A TLB flush clears only the slots marked in `tlb_used` and `stlb_used`, plus the whole ITLB; CPU
-  states kept for reuse (up to 8) are cleared the same way.
+- `task::start` and `execve`/`execveat` register `TaskSync` via `Mm::add_user` under the BKL; `task::release_mm` and `task::exit` fallback call `Mm::remove_user` under the BKL before `Cpu` drop (clearing `v.interp_open` when `users` becomes empty and `exe_open` was taken), and `task::release_mm` checks `Mm::shared_with_others` (`users.len() > 1`) for `clear_child_tid`.
+- Under the BKL, mutators record `dirty` (unmap/downgrade with `>= 1` present PTE via `next_present`, moves, CoW lending, `unshare`, truncation, FUSE/tmpfs revocations, `check_code_group`/`sync_ro_sources` `FlushPending`/`OutOfMemory`, failed `install_vma`, non-pagemap `discard_range` zaps), `graveyard` (non-reserved `HostRegion`s pinned until shootdown), `code_ranges` (or `invalidate_code`), `exec_changes` (`full` vs. grouped `private`), `memops_dirty`, and `ro_changed`; `Mm::needs_sync()` returns `true` iff any of these six fields is pending.
+- `Mm::sync` / `sync_except` runs at `syscall::dispatch` (post-syscall gated on `needs_sync()`, skipped on `exit`/`exit_group`/`rt_sigreturn`/skipped syscalls; unconditional right before `exec_done`), `task::handle` (`task::invalidate_code` on `Exit::InvalidateCode` or `ivau_page != 0`), `Mm::write_force`, `Mm::reclaim_droppable`, and cross-`Mm` file/FUSE/host changes (`change_file_maps`, `vfs::fuse::for_each_mm`, `syscall::fuse::sweep`, `machine::truncate_host_object`).
+- `Mm::sync_except(current)` runs sequentially: (1) computes `full_exec_check = exec_changes.take_needs_full(code_group, code_tag)` (applying non-overlapping `private` deltas to `CodeGroup::claims` when `!full`) and calls `check_code_group()` only when `full_exec_check` is true; (2) drains `code_ranges`, calls `prune_memops(&code)` if `!memops.is_empty() && (!code.is_empty() || full_exec_check)`, and calls `sync_memops()`; (3) only when `full_exec_check` is true, sets `ro_changed = true` and calls `record_disk_sources(true)`; (4) calls `sync_ro_sources()`; (5) takes `dirty` and returns early if `!dirty && code.is_empty() && graveyard.is_empty()`; (6) if `!code.is_empty()`, locks `code_log`, appends `(code_generation + 1, &code)`, and stores `code_generation` (`SeqCst`); (7) if `!dirty && graveyard.is_empty()`, returns without bumping `generation` or kicking; (8) increments `generation` (`SeqCst`), calls `shootdown_users(current)`, and clears `graveyard`.
+- `shootdown_users(current)` skips `current`, kicks only other users with `in_guest.load(SeqCst) == true`, spins up to `SHOOTDOWN_SPINS = 64` before `yield_now()`, and re-kicks at `spins == 0` or `>= 64` if `in_guest` remains true; `Mm::shootdown()` returns early if `users.is_empty()`, otherwise bumps `generation` (`SeqCst`) and calls `shootdown_users(None)` without holding threads out afterward.
+- `Mm::quiesce` (`quiesce_except`) unconditionally sticky-kicks every other user (including parked threads) and waits until `!in_guest.load(SeqCst)`, holding them on the BKL until release (`fork` when `!CLONE_VM`, `membarrier`); `syscall::misc::membarrier` rejects `flags != 0` (`EINVAL`), advertises 8 commands on `QUERY` (including `GET_REGISTRATIONS`), inherits `mm.membarrier` across `Mm::fork`, enforces registration (`EPERM`) for private expedited commands, brackets `quiesce` with `fence(SeqCst)`, and visits live `Mm`s once for `GLOBAL` / registered `Mm`s for `GLOBAL_EXPEDITED`.
+- In `task::run`, full guest entry (`!in_guest`) calls `shared.resume_checks()`, clears `sync.entry`, stores `in_guest = true` (`Relaxed`), issues `fence(SeqCst)`, and loads `(tlb, code, space)` (`Relaxed`): `space` change (`now.2 != seen.2`) drops `in_guest` (`Release`), detaches `Dbt` and re-attaches via BKL `code_space` + `take_disk_loads` and off-BKL `load_disk` only if `dbt.take().is_some()`, and retries; `tlb` change issues `fence(Acquire)` + `cpu.tlb_flush()`; `code` change (`now.1 != seen.1` with `dbt`) locks `space.seen` and, only when `*done < now.1`, queries `CodeLog::since` and calls `d.invalidate` per range or `d.flush()` on `None`.
+- Non-sleeping fast syscalls (`FastOutcome::InGuest`) stay `in_guest = true` while `task::run` polls `dbt.is_some() && generations.code.load(Relaxed) != seen.1` to drop `in_guest` (`Release`) and re-enter the header; sleeping/yielding fast syscalls (`FastOutcome::LeftGuest`) clear `in_guest` (`Release`).
 
-### Consistency: shootdown and code invalidation
+### Code-change log, memops, and code groups
 
-- Mutators run under the BKL and only record what changed: `dirty` (unmap, mremap moves, permission
-  downgrades, fork lending, `unshare`, truncation, leaving a code group), the
-  `graveyard` (always together with `dirty`), `code_ranges` (executable ranges unmapped, moved,
-  grown, re-protected, discarded, rolled back or truncated, and invalidations), and `exec_changed`
-  (executable VMAs inserted, unmapped, re-protected, grown or rolled back, and kernel writes into
-  them).
-- `Mm::sync` runs after every syscall that takes the BKL (except exit, `exit_group`,
-  `rt_sigreturn`, a successful execve or execveat, a syscall a tracer or seccomp skipped, and a
-  kill at the entry stop; the no-BKL fast path never changes the mm), on `ic ivau` exits (and any
-  exit with an `ivau` page pending), after `write_force`, and on every address space a truncation
-  changed. It re-checks the code group, prunes `Mm::memops` against invalidated or
-  non-exec/writable/written ranges and syncs group-admitted or sole-space memops to
-  `DbtSpace::set_memops`; returns when nothing is dirty and no code changed; publishes `code_ranges`
-  to the `CodeLog` and bumps the code generation; returns if nothing is dirty and the graveyard is
-  empty; otherwise bumps the TLB generation (when dirty), runs `quiesce`, and clears the graveyard.
-- `quiesce` kicks every other user of the mm and spins until none is in guest code. When a
-  Files app open truncates a mapped object, `sync_except(None)` includes
-  every guest thread in the shootdown before the host file shrinks. The kick is
-  sticky, so a thread returning from a no-BKL fast syscall stops at its next guest entry. fork and
-  membarrier quiesce too.
-- `shootdown` is the immediate form used when a PTE is re-pointed (CoW copy, return of a borrowed
-  page): with users, it bumps the TLB generation, kicks only users in guest code, and waits until
-  none is in guest code, kicking again any it still finds there (one that entered after the first
-  kicks, which nothing else would stop). It does not hold users back: one that enters guest code
-  after the wait has passed it (such as a thread waking from a no-BKL fast-path sleep) runs with a
-  flushed TLB while the caller still holds the BKL.
-- The run loop sets `in_guest`, then reads the counters (a SeqCst store-then-load pairing with the
-  mutator's bump-then-read). If `space` changed it re-attaches to a new `CodeSpace` (when it had a
-  translator) and looks again on the next pass; if `tlb` changed it flushes its TLB; if `code`
-  changed it invalidates Tier 1 blocks for the ranges its space has not yet applied (once per
-  space), or flushes all translations when the log no longer covers them.
-- Other threads see code-only changes on their next guest entry. A registered caller can force
-  context synchronization with `PRIVATE_EXPEDITED_SYNC_CORE`. Tier 1 handles `ic ivau` inside
-  the translator. The log carries mapping changes, Tier 0 invalidations and leftover `ivau` pages.
-- `membarrier` fences the caller before and after quiescing the target address spaces. The private
-  commands target the caller's space and require the matching registration (`EPERM`).
-  `GLOBAL` visits every live address space in the guest kernel once. `GLOBAL_EXPEDITED` quiesces
-  only those registered to receive it, including when the caller is unregistered.
+- `CodeLog` keeps the last `4096` code generations (`since` binary-searches with `partition_point` and returns `None` when empty or `front().0 > seen + 1`).
+- `exec_split` / `exec_source` partitions executable VMAs into trusted shared sources (anonymous vDSO verified byte-for-byte against `vdso::image()` using an 8 KiB stack buffer `[0u8; 8192]` with heap fallback, tagged `VDSO_ID`; plus `!written` versioned `PrivateFile` VMAs) and merged `private` intervals.
+- On Tier 1 attach or `space_generation` change, `Mm::code_space` tries `join_group`: each open non-closed `CodeGroup` for `self.exe` runs `admit_strict` (which only admits `(layout, private)` into `ranges`/`claims`, using `partition_point`, prefix-max `ranges_max_end`, and `ranges_cover_indexed` to enforce `private` disjointness, `same_file` overlaps, `demoted`/`claims`, and `MAX_RANGES = 256`, rebuilding `ranges_max_end` and calling `space.share`), after which `join_group` checks `writable_group_relro_spans(&group)` to populate `deferred_relro_spans` and attach with `private_only = true` when a `group.ro_ranges` `GNU_RELRO` span overlaps a writable `PrivateFile` VMA, increments `members`, and calls `space.retire_outside` on first multi-member join.
+- If no group admits `self`, `code_space` creates `DbtSpace::new(exe.unwrap_or(0), dbt_regs)`, calls `space.trust(&self.code_sources())`, and tries `found_group` (skipped if no `exe`, `unshareable`, `>= 4` open groups, or `disk_cache.is_some()` with untrusted `disk_content.is_some() && content.is_none()` exec VMAs; sets `unshareable` if `layout.len() > 256` or `new_tag()` returns `None`), entering `private_only = true` with `deferred_relro_spans` if warm-pool `space.relro_spans()` overlaps writable `PrivateFile` VMAs; it then initializes `CodeSpace::seen`, forces `memops_dirty`/`sync_memops()` and `ro_changed`/`sync_ro_sources()`, and calls `record_disk_sources(space.block_count() == 0)`.
+- On `full_exec_check`, `check_code_group` calls `CodeGroup::admit_or_demote`: if `shares_group_core` holds (`shared_bytes > 0` and either `>= 50%` group bytes or `>= 50%` matched range count) alongside `admit_or_demote`'s member/demotion bounds (`>= 50%` member bytes, `<= 64` demoted intervals, `<= 25%` demoted bytes), it calls `space.unshare(&final_ranges)` before mutating group state (aborting cleanly on `OutOfMemory`), updates sorted `ranges`/`ranges_max_end`/`demoted`/`claims`, prunes `disk_sources` via `ranges_cover_indexed` (bumping `disk_sources_gen`, clearing `imm_published`, updating `set_immutable_sources`), prunes `group.memops`, and sets `dirty` on `FlushPending`.
+- When `admit_or_demote` returns `Rejected`, sole members close the group (`unshareable = true`, `retire_outside`, `memops_dirty`), whereas multi-member exits increment `group_leaves` (`unshareable` at `>= MAX_GROUP_LEAVES = 2`), clear `pending_disk_loads` and `code_space`, bump `space_generation` (`SeqCst`), and set `dirty`.
+- When `mremap(MREMAP_DONTUNMAP)` moves an unmodified immutable executable `PrivateFile` VMA, `Refill::unchanged_exec` records `(file_id, content, disk_content)` so `apply_refill_flags` drops the redundant `(r.start, r.len)` entry from `code_ranges` and avoids tainting `ro_immutable` or flushing the shared `CodeGroup`.
+- `Mm::memops` accumulates `BundledLibc` entry PCs on read-only non-shared executable file `Mm::map` (inherited on `fork`, cleared/pruned in `loader::load_prepared`) without enforcing a local cap; `prune_memops` drops PCs overlapping invalidated ranges or non-qualifying VMAs, and `sync_memops` appends `group.ranges`-covered PCs to `CodeGroup::memops` when grouped or publishes `self.memops` via `space.set_memops` (where `engine/dbt`'s `appine_dbt_set_memops` enforces the `APPINE_DBT_MEMOPS = 32` cap).
 
-### Code groups (mm side of translation sharing)
+### Immutable .rodata, GNU_RELRO, and disk-cache hooks
 
-- The first thread to run an `Mm` (and after exec) calls `code_space`: for its executable it takes a
-  tag in an open group with the same key (a group out of tags is closed) and joins if `admit`
-  accepts its layout (its private executable ranges overlap no registered range or other member's
-  claims, and the shared sources it adds are the same file, version and placement, at most 256 in
-  all; a second member makes the group retire blocks outside the consistent layout once); else it
-  founds a new group with its own `DbtSpace`, unshareable from the start when its layout has more
-  than 256 ranges or no tag is left. A failed admission does not give its tag back.
-- After any executable change, `sync` re-runs `admit`. A member that no longer fits becomes
-  `unshareable` (sticky) and drops its claims: a sole member closes the group, retires the shared
-  blocks outside those of its mappings that agree with the registered ranges, and keeps the space;
-  otherwise it leaves, drops its `CodeSpace`, bumps the space generation and sets `dirty`, so
-  `sync` quiesces. Registered ranges never shrink.
-- A forked child starts outside any group with its parent's executable and may join any open
-  group for it. On drop a member leaves the group (its claims released, the group neither closed
-  nor its ranges unregistered); only the last member (or a sole non-group owner) calls `set_sources`
-  on the `DbtSpace`, recording the group's registered file-backed ranges (`CodeGroup::file_sources`,
-  excluding the vDSO sentinel) so an exiting member never clobbers a live group's sources or drops
-  ranges registered by other members.
+- `sync_ro_sources` returns early if `!ro_changed`; when `deferred_relro_spans` or `CodeGroup::ro_ranges` `RO_RELRO_FLAG` spans still overlap a writable `PrivateFile` VMA, it keeps `private_only = true` and returns early, and once clear it retires `cs.tag` (`space.retire_tag`), replaces `code_space` with `private_only = false`, bumps `space_generation`, and sets `dirty = true`.
+- `exec_inodes()` collects sorted deduplicated `(dev, ino)` pairs from `PrivateFile` `EXEC` VMAs; `ro_sources_with_exec` uses `binary_search` over `exec_inodes` to pick `is_immutable_ro` (`!written`, `PROT_READ`, trusted `content`/`file_id`/`disk_content`, non-FUSE) and `is_relro_ro` (`PROT_READ` without `WRITE | EXEC`, `written`, trusted non-FUSE/non-tmpfs/non-reserved/non-foreign, length in `[RELRO_MIN_BYTES (256 KiB prod / PAGE_SIZE test), RELRO_MAX_BYTES (32 MiB)]`, 4-lane XXH64 `Vma::relro_hash` + `RO_RELRO_FLAG`), coalesces adjacent contiguous non-RELRO `same_file` spans (capped at `RO_SOURCES = 512`), reconciles multi-member `CodeGroup::ro_ranges`/`ro_demoted` via `sync_group_ro_sources`, prefills `> EAGER_MAX` `.rodata` and `is_relro_ro` VMAs via `prefill_ro_sources` (skipping `v.ro_prefilled == true` and marking `true` on `fill_shared` success), calls `space.set_ro_sources` when changed (setting `dirty` on `FlushPending`/`OutOfMemory`), and triggers `DbtDiskCache::prewarm_relro_sources` for `relro_prewarm` entries queued by `mprotect(PROT_READ)`.
+- `disk_code_sources()` and `immutable_disk_sources()` coalesce contiguous same-file VMAs via `CoalesceDiskSources`; `record_disk_sources` skips `DbtDiskCache` locking when `members > 1 && !has_rwx_file` and every covered live source is in `group.disk_sources`, otherwise updates `CodeGroup::disk_sources` (`record_disk_sources_covered` O(1) `contains` skip + `strictly_covers` replacement + `disk_sources_gen` bump), skips `space.set_immutable_sources` when `members > 1 && !has_rwx_file && group.imm_published == Some(disk_sources_gen)` (bounding `has_writable_exec_file_overlap` to `vmas.range(...)` only when `has_rwx_file`), and appends `cache.record_sources(...)` loads to `pending_disk_loads`.
+- `task::run` drains `Mm::take_disk_loads` and runs off-BKL `task::load_disk` (`cache.read_for_load` -> BKL `mm.accepts_disk_load` checking `Arc::ptr_eq`, `group.covers`, and contiguous `disk_source_covers` + `cache.install_loaded` -> off-BKL `cache.finish_load`); on `Mm::drop`, the last group member (`group.disk_sources` / `group.file_sources()`) or ungrouped `code_space` calls `space.set_sources` and `persist_after_unlock` (deferring `cache.flush_pending()` to `Unmapped::disk_cache` in `release_unmapped`), and `Mm::live_disk_persist_snapshot` exposes `Weak<DbtSpace>` + `DiskSource`s for off-BKL live persistence without pinning `DbtSpace`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/mm`: every VMA change (`map_pages`, the recorded `dirty`, `graveyard`, `code_ranges`
-  and `exec_changed`), the fault path (`fault_in`), `Mm` drop (leaving the code group);
-  `kernel/cow`: CoW (`shootdown`, `fill_shared`, `map_shared`, `protect_shared`); `kernel/hostmem`:
-  deferred `Mmu` destruction (`Unmapped::mmus`).
-- `kernel/process`: the run loop (`in_guest`, `generations`, TLB flushes, code invalidation, `ic
-  ivau`), the dispatcher (`sync` after BKL syscalls), membarrier (`quiesce`), users at thread start
-  and exit.
-- The fast path reads entries through the CPU's `translate`.
+- `kernel/mm`: VMA mutations recording `dirty`, `graveyard`, `code_ranges`, `exec_changes`, `memops_dirty`, `ro_changed`, `relro_prewarm`, and clearing `ro_prefilled`/`relro_hash`; entry fill (`map_pages`, `prefill_pages`, `prefill_file_ptes`, `fault_range`, `ensure_anon_present`, `prepare_anon_write`, `finish_write_probe`, `translate`); `unmap_or_clear_superpages`; `write_force`; `Mm::drop` group teardown and `Mmu` deferral.
+- `kernel/cow`: `shootdown`, `fill_anon_non_cow`, `Mm::fork` (`membarrier`/`relro_hash` clone, `ro_prefilled` reset, `dirty` on lent ranges).
+- `kernel/oom`: `reclaim_droppable` (`finish_write_probe`, `unmap_or_clear_superpages`, `sync_except(None)`), `Mm::release` (`give_back` -> `shootdown`).
+- `kernel/process`: `Kernel::code_groups`, `TaskSync` / `Generations` / `add_user` / `remove_user` / `shared_with_others` / `code_space` / `take_disk_loads` / `accepts_disk_load` / `try_fault_in` / `invalidate_code`, `syscall::dispatch` (`needs_sync` / `sync`), `syscall::fast` (`TaskSync::in_guest` / `entry`), `quiesce` (`fork`, `membarrier`), `machine::truncate_host_object` (`sync_except(None)`), `pseudo.rs` (`in_guest` `/proc/stat`), `ptrace` / `signal` (`kicker.kick()`).
+- `kernel/exec`: `loader::load_prepared` clearing/pruning `Mm::memops` (`memops.clear()`, `prune_memops(&[])`) and configuring `mm.dbt_regs`.
+- `kernel/futex`, `kernel/vfs`, `kernel/fileio`, `kernel/fuse`, `kernel/dbt-cache`: `fault_in`, `translate`, `change_file_maps` (`sync`), `fuse::for_each_mm` / `syscall::fuse::sweep` (`sync`), and `collect_live_disk_spaces` (`live_disk_persist_snapshot`).
 
 ### Outbound
 
-- `appine_engine` (`engine` and `engine/dbt`): `Mmu`, `Cpu::tlb_flush`, `Kicker`, `DbtSpace`/`Dbt`
-  (trust, new_tag, share, retire_outside, set_sources, set_memops, invalidate, flush).
-- The Tier 1 translator depends on the page-table geometry, the PTE bit layout, the TLB entry
-  layout and offsets, `tlb_used`, and the watchpoint count.
+- `engine/mmu`: `Mmu` (`fill_shared`, `map_shared`, `protect`, `protect_shared`, `prepare_unmap`, `unmap`, `unmap_noalloc`, `move_entries`, `next_present`, `translate`, `invalidate_page_watches`), `MapError`, `PAGE_SIZE`, `VA_BITS`, `Cpu::tlb_flush`.
+- `engine` & `engine/dbt`: `Cpu`, `CpuState` (`ivau_page`), `Exit::InvalidateCode`, `Kicker`, `prot`, `DbtSpace` (`RO_RELRO_FLAG`, `RO_SOURCES`, `new`, `block_count`, `trust`, `new_tag`, `retire_tag`, `retire_outside`, `relro_spans`, `share`, `unshare`, `set_sources`, `set_immutable_sources`, `set_ro_sources`, `set_memops`), `Dbt` (`attach`, `attach_private`, `run`, `invalidate`, `flush`), `DbtSource`, `DbtRegs`, `DbtMemop`, `UnshareResult`.
+- `kernel/dbt-cache`: `DbtDiskCache` (`record_sources`, `read_for_load`, `install_loaded`, `finish_load`, `prewarm_relro_sources`, `enqueue_persist`, `flush_pending`), `DiskSource`, `LiveSpaceSnapshot`.
+- `kernel/exec`: `loader::bundled_libc` / `BundledLibc::register` called by `Mm::map` to populate `Mm::memops`.
+- `kernel/vdso`: `vdso::image()` for byte-for-byte vDSO verification in `exec_source` and `Mm::vdso_range`.
+- `kernel/mm`, `kernel/cow`, `kernel/hostmem`: `Vma`, `Backing`, `FilePages::admit`, `Fill::{runs, track}`, `UserSlice`, `cow_break`, `Cow::{borrowed_at, contains_lent, cow_ranges}`, `cow_map_shared`, `HostRegion`, `with_deferred` / `Unmapped::disk_cache`.
+- `kernel/bug`: `debug::log`.
+- `hal`: `page_size()`, `pagemap_readable()`.
 
 ## Invariants and gotchas
 
-- Only the kernel layer modifies page tables, serialised by the BKL. Other threads may walk them
-  concurrently: entries are loaded with acquire and stored with release, new tables start zeroed,
-  and no table (intermediate or leaf) is freed before the page table itself is destroyed, which is
-  deferred until the BKL is released.
-- After an unmap, a permission downgrade or re-pointing an entry, every other thread of the address
-  space must flush before the old host memory is released. Adding permissions never requires a
-  flush: a stale TLB half only misses.
-- Only `quiesce` (sticky kicks to every user) keeps other threads out of guest code until the BKL
-  is released; after a `shootdown` other threads may run guest code at once, so every page-table
-  change made under the BKL must leave entries valid for guest code at each step.
-- Waiting for users to leave guest code (`quiesce`, `shootdown`) holds the BKL, so it must kick
-  every user it waits for: an unkicked one may run guest code indefinitely, such as a spin waiting
-  for a thread that waits for that BKL, and the whole kernel stops (LTP shmctl05). Kicks are sticky,
-  so a kicked thread stops at its next guest entry too.
-- Kicking a thread is safe only because a thread removes itself from `users` under the BKL before
-  its CPU state is destroyed.
-- Page-table memory only grows over an address space's lifetime.
-- `CodeGroup` uses `Rc`/`RefCell` and is correct only under the BKL; the counters, `CodeLog`,
-  `TaskSync` and `CodeSpace` are shared across threads.
+- `Mm::sync_except` / `Mm::shootdown` increment `generation` (`SeqCst`) before reading `in_guest` (`SeqCst`), pairing with `task::run`'s `in_guest` store + `fence(SeqCst)` + relaxed generation loads; unmaps/downgrades must shoot down before freeing or reusing host memory (`graveyard` is cleared only after `shootdown_users`).
+- Only `quiesce` holds threads out of guest code until BKL release; `shootdown` and `sync_except` let threads re-enter guest mode after flushing TLBs, so every intermediate page-table state must stay valid, and any state drained or reconciled by `Mm::sync_except` must be reflected in `Mm::needs_sync()`.
+- Code-only invalidation (`!dirty && graveyard.is_empty()`) bumps `code_generation` (`SeqCst`) after `CodeLog::push` without kicking other threads; `task::run` must poll `generations.code` on `FastOutcome::InGuest` when `dbt.is_some()` and drop `in_guest` on change, and `remove_user` must run under the BKL before `Cpu` destruction so `kicker.kick()` remains valid.
+- Never use `unmap_noalloc` (`unmap_or_clear_superpages`) over retained private anonymous VMAs: clearing a 2 MiB `PTE_SUPER` whole destroys `touched_windows` and fallback swap attribution (`reclaim_droppable` is safe only because every collected page in `touched_windows` is about to be discarded via `discard_host`).
+- `CodeGroup` and `CodeGroups` use `Rc`/`RefCell` (BKL-only); `CodeGroup::ranges` and `ranges_max_end` must stay synchronized via `rebuild_ranges_index` and remain strictly disjoint from `demoted` and `claims`, and `admit_or_demote` must publish `space.unshare(&final_ranges)` before mutating group state or pruning `disk_sources`/`memops`.
+- `Vma::ro_prefilled` and `Vma::relro_hash` must be cleared on VMA mutations, splits, unshares, invalidations, and truncations (with `fork` cloning `relro_hash` and resetting `ro_prefilled`), `ro_sources_with_exec` must never coalesce `RO_RELRO_FLAG` spans with adjacent non-RELRO `.rodata` spans, `exec_inodes` must stay sorted/deduplicated for `binary_search`, and `sync_ro_sources` must keep `private_only = true` while any `deferred_relro_spans` or `group.ro_ranges` (`RO_RELRO_FLAG`) span overlaps a writable `PrivateFile` VMA.
+- `kernel/dbt-cache` relies on `mm.rs` to omit `Vma::disk_content` for ephemeral/tmpfs/FUSE/unlinked/writably-shared mappings, clear it on truncation/growth, record `CodeGroup::disk_sources` before the `members > 1` fast path skips locking, clear `imm_published` when `disk_sources` is pruned or RWX overlap is present, re-validate off-BKL loads via `accepts_disk_load` under the BKL, and call `persist_after_unlock` on last-member/ungrouped `Mm::drop`.
 
 ## Confirmed bugs / technical debt
 
-- None.
+- `Mm::ro_sources_with_exec` coalesces adjacent immutable `.rodata` `PrivateFile` VMAs into one `DbtSource`, whereas `Mm::prefill_ro_sources` only looks up `self.vmas.get(&s.start)` and prefills `v.eager_len().min(v.len)` for that head VMA, leaving trailing coalesced sub-VMAs un-prefilled if `prefill_ro_sources` is relied on to populate them.
+- `Mm::move_range` checks `self.overlaps_group_ro(...)` (which returns `false` whenever `self.code_group` is `None`) instead of also checking `!self.deferred_relro_spans.is_empty()` (unlike `Mm::set_protection` and `Mm::munmap`), so moving a writable `PrivateFile` VMA out of an ungrouped warm-pool `DbtSpace`'s `deferred_relro_spans` without another `ro_changed` trigger can defer promotion from `private_only` mode.
 
 ## Open questions
 
-- None.
+None.
 
 ## To verify
 
-- Linux 6.1 arm64 semantics for `PROT_EXEC`-only mappings (execute-only with Enhanced PAN, or
-  exec implying read): needs the Linux 6.1 source to decide whether Appine's execute-only behaviour
-  matches.
-- That Tier 1's dependency-ordered (non-acquire) page-table walk is safe against concurrent entry
-  stores: only a code comment claims it; the translator is outside this module.
-- That `Dbt::invalidate` by range is correct for code-group members whose address spaces differ:
-  translator internals, outside this module.
+- Linux 6.1 arm64 semantics for `PROT_EXEC`-only mappings (execute-only under Enhanced PAN vs. `PROT_EXEC` implying `PROT_READ`): Appine's `mmu_prot` and `fault_range` permit `Access::Exec` while faulting `Access::Read`/`Access::Write`, which needs Linux 6.1 kernel source outside this repository to confirm.

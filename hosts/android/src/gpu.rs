@@ -76,11 +76,17 @@ struct Service {
     class: GlobalRef,
 }
 
+#[derive(Clone, Copy)]
+enum ProbeRoute {
+    Forward(GpuRoute),
+    Reverse(GpuRoute),
+}
+
 struct Channel {
     fd: OwnedFd,
     service: Arc<Service>,
     connection: GlobalRef,
-    reverse: Option<GpuRoute>,
+    probe: Option<ProbeRoute>,
 }
 
 impl Service {
@@ -140,12 +146,15 @@ impl Service {
             fd,
             connection,
             service: self.clone(),
-            reverse: None,
+            probe: None,
         };
         let mut route = GpuRoute::default();
         match unsafe { appine_gpu_open(channel.fd.as_raw_fd(), i32::from(probe), &mut route) } {
+            0 if probe && route.uuid != [0; 16] && route.cpu_type < 32 => {
+                channel.probe = Some(ProbeRoute::Forward(route));
+            }
             0 => (),
-            1 if probe => channel.reverse = Some(route),
+            1 if probe => channel.probe = Some(ProbeRoute::Reverse(route)),
             _ => return Err(Errno::ENODEV),
         }
         Ok(channel)
@@ -195,9 +204,14 @@ pub(super) fn renderer(env: &mut JNIEnv) -> Option<Arc<dyn Renderer>> {
     });
     // The probe runs in the private renderer process. The socket deadline also
     // bounds a driver stall during probe cleanup.
-    let reverse = service.connect(true).ok()?.reverse;
+    let probe = service.connect(true).ok()?.probe;
+    let (mapper_route, reverse) = match probe {
+        Some(ProbeRoute::Forward(route)) => (Some(route), None),
+        Some(ProbeRoute::Reverse(route)) => (Some(route), Some(route)),
+        None => (None, None),
+    };
     let mapper = Arc::new(Mapper(NonNull::new(unsafe {
-        appine_mapper_create(reverse.as_ref().map_or(ptr::null(), ptr::from_ref))
+        appine_mapper_create(mapper_route.as_ref().map_or(ptr::null(), ptr::from_ref))
     })?));
     let mut caps = vec![0; unsafe { appine_gpu_capset(ptr::null_mut()) }];
     unsafe {

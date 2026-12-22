@@ -92,7 +92,8 @@ internal object Diagnostics {
         appendLine("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}, " +
             "${Build.SUPPORTED_ABIS.firstOrNull()}, page size ${Os.sysconf(OsConstants._SC_PAGESIZE)}")
         val gpu = if (Settings.gpu(context)) ", Vulkan GPU" else ""
-        appendLine("${Rootfs.installed(context)?.label ?: "unknown distribution"}, Tier ${Settings.tier(context)}$gpu")
+        val gui = if (Settings.gui(context)) ", Wayland GUI" else ""
+        appendLine("${Rootfs.installed(context)?.label ?: "unknown distribution"}, Tier ${Settings.tier(context)}$gpu$gui")
     }
 
     /** Called off the main thread, only after the settings page has authorized this export. */

@@ -28,7 +28,7 @@ import io.github.mthli.appine.ProgressLine.Companion.SWEEP_MS
 @SuppressLint("ViewConstructor") // Created only in code, never in layout files
 internal class ProgressLine(context: Context) : View(context) {
 
-    /** The theme's colours for progress, on black like the terminal. */
+    /** The theme's colours for progress, on the terminal's background. */
     class Colors(context: Context) {
         private val primary = MaterialColors.getColor(context, androidx.appcompat.R.attr.colorPrimary, Color.WHITE)
         private val error = MaterialColors.getColor(context, androidx.appcompat.R.attr.colorError, Color.RED)

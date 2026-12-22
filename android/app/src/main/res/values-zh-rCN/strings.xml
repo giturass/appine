@@ -53,6 +53,15 @@
     <string name="tab_ended">%1$s（已结束）</string>
     <string name="close_tab_description">关闭标签页 %1$d：%2$s</string>
 
+    <!-- Port mappings -->
+    <string name="port_mappings">端口映射</string>
+    <string name="port_mappings_loading">正在读取端口映射…</string>
+    <string name="port_mappings_empty">当前没有端口映射</string>
+    <string name="port_mappings_unavailable">暂时无法读取端口映射</string>
+    <string name="port_mapping_row">%1$s · Linux 端口 %3$d → 手机端口 %2$d</string>
+    <string name="phone_lan_ip">手机局域网 IP：%1$s</string>
+    <string name="copy_ip">复制 IP</string>
+
     <!-- Search -->
     <string name="find">查找</string>
     <string name="find_previous">上一个匹配</string>
@@ -115,6 +124,18 @@
     <string name="download_failed">无法下载 %1$s：%2$s</string>
     <string name="switch_failed">无法准备 %1$s：%2$s\n\n已改用 %3$s。</string>
 
+    <string name="settings_package_source">软件源</string>
+    <string name="mirror_official">官方源</string>
+    <string name="mirror_tuna">清华 TUNA</string>
+    <string name="mirror_ustc">中科大</string>
+    <string name="mirror_aliyun">阿里云</string>
+    <string name="mirror_custom">自定义配置</string>
+    <string name="mirror_read_failed">无法读取软件源，点按重试</string>
+    <string name="mirror_replace">替换自定义配置？</string>
+    <string name="mirror_replace_message">用「%2$s」的预设配置替换 %1$s？</string>
+    <string name="mirror_changed">配置已更改，请重新选择软件源</string>
+    <string name="mirror_write_failed">无法写入软件源配置</string>
+
     <string name="settings_reset">重置 rootfs</string>
     <string name="reset_summary">删除所有文件并重新初始化 rootfs</string>
     <string name="reset_title">重置 rootfs？</string>
@@ -125,11 +146,43 @@
     <string name="login_missing">%1$s（找不到这个账号，新标签页以 root 登录）</string>
     <string name="login_changed">新开的标签页以 %1$s 登录</string>
 
+    <string name="settings_export_backup">导出备份</string>
+    <string name="export_backup_summary">将 Linux 系统保存为 .tar.gz 归档文件</string>
+    <string name="export_backup_title">导出备份？</string>
+    <string name="export_backup_message">导出期间所有会话都会结束，完成后系统会自动重启。备份文件未加密，包含 SSH 密钥、密码等敏感数据。</string>
+    <string name="export_backup_confirm">导出</string>
+    <string name="settings_import_backup">导入备份</string>
+    <string name="import_backup_summary">从 .tar.gz 归档文件替换 Linux 系统</string>
+    <string name="import_backup_title">导入备份？</string>
+    <string name="import_backup_message">所有会话都会结束，当前系统和所有文件都会被替换。如果导入失败或取消，当前系统不会改变。</string>
+    <string name="import_backup_confirm">导入</string>
+    <string name="backup_exporting">正在导出备份…</string>
+    <string name="backup_exporting_progress">正在导出备份… %1$d%%（%2$s）</string>
+    <string name="backup_importing">正在导入备份…</string>
+    <string name="backup_importing_progress">正在导入备份… %1$d%%</string>
+    <string name="backup_importing_bytes">正在导入备份… %1$s</string>
+    <string name="backup_finalizing">正在完成备份…</string>
+    <string name="backup_cancelling">正在取消备份…</string>
+    <string name="backup_cancel">取消</string>
+    <string name="backup_export_done">备份已导出</string>
+    <string name="backup_export_cancelled">已取消导出备份</string>
+    <string name="backup_export_failed">无法导出备份：%1$s</string>
+    <string name="backup_import_done">已导入备份（%1$s）</string>
+    <string name="backup_import_cancelled">已取消导入备份，原有系统已保留</string>
+    <string name="backup_import_failed">无法导入备份：%1$s</string>
+    <string name="backup_picker_missing">没有可用的文件选择器</string>
+    <string name="backup_error_no_space">可用存储空间不足</string>
+    <string name="backup_error_unsupported_distro">仅支持 Alpine Linux 和 Debian 备份</string>
+    <string name="backup_error_wrong_arch">此备份不适用于 64 位 ARM（aarch64）架构</string>
+    <string name="backup_error_invalid_archive">该文件不是有效的 Linux rootfs 备份归档</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">开启通知</string>
     <string name="settings_notifications_summary">查看后台状态与命令提醒</string>
     <string name="settings_battery_usage">电池用量</string>
+    <string name="settings_local_network">本地网络访问</string>
+    <string name="settings_local_network_summary">允许程序连接局域网设备</string>
 
     <string name="settings_run_policy">熄屏运行策略</string>
     <string name="allow_sleep">允许休眠</string>
@@ -171,6 +224,11 @@
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">终端</string>
 
+    <string name="settings_theme">主题</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_dark">深色</string>
+    <string name="theme_light">浅色</string>
+
     <string name="settings_fill_wide">放大中日韩文字</string>
     <string name="fill_wide_on">等比放大至两格宽</string>
     <string name="fill_wide_off">原始大小，两格内居中</string>
@@ -192,6 +250,10 @@
     <string name="tab_list_on">显示在标签栏最左侧</string>
     <string name="tab_list_off">不在标签栏中显示</string>
 
+    <string name="settings_english_keyboard">默认英文键盘</string>
+    <string name="english_keyboard_on">弹出键盘时请求英文布局，实际效果取决于输入法</string>
+    <string name="english_keyboard_off">保持输入法当前语言</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">调试</string>
 
@@ -208,6 +270,24 @@
     <string name="gpu_unavailable">当前设备不支持</string>
     <string name="gpu_enable_message">所有会话都会结束，系统将开启实验性 Vulkan GPU 并重新启动。支持情况因设备而异，可能出现异常。</string>
     <string name="gpu_disable_message">所有会话都会结束，系统将关闭 Vulkan GPU 并重新启动。</string>
+
+    <string name="settings_gui">图形显示</string>
+    <string name="gui_summary">实验性功能，运行 Wayland 应用</string>
+    <string name="gui_enable_message">所有会话都会结束，系统将开启实验性 Wayland 图形显示并重新启动。</string>
+    <string name="gui_disable_message">所有会话都会结束，系统将关闭图形显示并重新启动。</string>
+
+    <string name="open_display">打开图形显示</string>
+    <string name="display_title">图形显示</string>
+    <string name="display_switch_terminal">切换到终端</string>
+    <string name="display_close_window">关闭窗口</string>
+    <string name="display_toolbar_toggle">显示或隐藏图形工具栏</string>
+    <string name="display_mode_touchpad">触控板模式</string>
+    <string name="display_mode_direct_touch">直接触控模式</string>
+    <string name="display_toggle_keyboard">显示或隐藏键盘</string>
+    <string name="display_windows">窗口列表</string>
+    <string name="display_window_untitled">窗口 %1$d</string>
+    <string name="display_scale">显示缩放</string>
+    <string name="display_scale_auto">自动</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">导出诊断日志</string>
@@ -241,6 +321,8 @@
     <string name="notification_prompt_dismiss">关闭通知提示</string>
     <string name="battery_prompt">允许后台任务不受电池优化限制</string>
     <string name="battery_prompt_dismiss">关闭电池用量提示</string>
+    <string name="local_network_prompt">允许访问本地网络，连接局域网设备</string>
+    <string name="local_network_prompt_dismiss">关闭本地网络提示</string>
 
     <string name="channel_sessions">终端会话</string>
     <plurals name="sessions_running">
@@ -254,8 +336,11 @@
 
     <string name="channel_network">网络服务</string>
     <string name="listening_title">%1$s 在端口 %2$d 上监听</string>
-    <string name="listening_mapped">其他设备请连接端口 %1$d：这台手机上的 App 用不了端口 %2$d，Appine 把它换到了这里。</string>
-    <string name="listening_direct">同一网络里的其他设备连得上它</string>
+    <string name="listening_endpoint">请连接 %1$s</string>
+    <string name="listening_port">请连接这台手机的局域网 IP，端口 %1$d</string>
+    <string name="listening_mapped">%1$s（端口 %2$d 已映射到手机端口 %3$d）</string>
+    <string name="copy_address">复制地址</string>
+    <string name="address_copied">已复制地址</string>
 
     <string name="channel_problems">进程和服务</string>
 

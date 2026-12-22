@@ -1,4 +1,4 @@
-//! Loop devices (the kernel/loop map): block devices whose contents are a file, after Linux 6.1's
+//! Loop devices (the kernel/loop map): block devices whose contents are a file, after Linux 6.12's
 //! `drivers/block/loop.c` together with the block-device parts of `block/fops.c` and
 //! `block/ioctl.c`.
 //!
@@ -138,6 +138,9 @@ pub(super) fn open(
     let excl = flags & oflags::O_EXCL != 0;
     {
         let mut l = dev.borrow_mut();
+        if l.rundown {
+            return Err(Errno::ENXIO);
+        }
         if excl && l.claimed {
             return Err(Errno::EBUSY);
         }
@@ -178,6 +181,9 @@ pub(super) fn read(
     let pos = offset.unwrap_or_else(|| file.borrow().pos);
     let (backing, at, want) = {
         let l = dev.borrow();
+        if l.rundown {
+            return Err(Errno::EIO);
+        }
         let Some(backing) = l
             .backing
             .clone()
@@ -220,6 +226,9 @@ pub(super) fn write(
     let pos = offset.unwrap_or_else(|| file.borrow().pos);
     let (backing, at, want) = {
         let l = dev.borrow();
+        if l.rundown {
+            return Err(Errno::EIO);
+        }
         if l.read_only() {
             return Err(Errno::EPERM);
         }
@@ -337,6 +346,16 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &FileRef, request: u32, arg: u64) -> 
     };
     let admin = cx.cred().capable(cap::SYS_ADMIN);
     let done = |r: Result<(), Errno>| r.map(|()| 0);
+    if dev.borrow().rundown {
+        match request {
+            LOOP_SET_FD | LOOP_CONFIGURE => return Err(Errno::EBUSY),
+            LOOP_CLR_FD | LOOP_CHANGE_FD | LOOP_SET_STATUS | LOOP_SET_STATUS64
+            | LOOP_GET_STATUS | LOOP_GET_STATUS64 | LOOP_SET_CAPACITY | LOOP_SET_DIRECT_IO
+            | LOOP_SET_BLOCK_SIZE => return Err(Errno::ENXIO),
+            BLKZEROOUT => return Err(Errno::EIO),
+            _ => {}
+        }
+    }
     match request {
         // The loop driver has no geometry
         HDIO_GETGEO if arg == 0 => Err(Errno::EINVAL),
@@ -443,19 +462,12 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, file: &FileRef, request: u32, arg: u64) -> 
         }
         LOOP_CHANGE_FD => change_fd(cx, &dev, arg as i32),
         LOOP_CLR_FD => {
-            let backing = {
-                let mut l = dev.borrow_mut();
-                if l.backing.is_none() {
-                    return Err(Errno::ENXIO);
-                }
-                // Others still have it open: it is cleared when the last one closes
-                if l.opens > 1 {
-                    l.flags |= LO_FLAGS_AUTOCLEAR;
-                    return Ok(0);
-                }
-                l.clear()
-            };
-            drop(backing);
+            let mut l = dev.borrow_mut();
+            if l.backing.is_none() {
+                return Err(Errno::ENXIO);
+            }
+            l.flags |= LO_FLAGS_AUTOCLEAR;
+            l.rundown = l.opens == 1;
             Ok(0)
         }
         LOOP_SET_STATUS | LOOP_SET_STATUS64 => {
@@ -799,16 +811,19 @@ impl Loops {
             .is_some_and(|d| !path.starts_with(b"loop/") || d.borrow().backing.is_some())
     }
 
-    /// The content of a file under `/sys/block/loop<n>` (paths as in the procfs map's sysfs
-    /// table), as the block layer and the loop driver show them; None for a directory or a file
-    /// that does not exist.
-    pub(crate) fn sysfs_read(&self, n: u32, path: &[u8]) -> Option<String> {
-        if !self.sysfs_exists(n, path) {
-            return None;
+    /// The content of a file under `/sys/block/loop<n>` (paths as in the sysfs table), as the
+    /// block layer and the loop driver show them; `EISDIR` for a directory and `ENOENT` when the
+    /// device or attribute is absent (removed or unbound).
+    pub(crate) fn sysfs_read(&self, n: u32, path: &[u8]) -> Result<String, Errno> {
+        if path.is_empty() || path.ends_with(b"/") {
+            return Err(Errno::EISDIR);
         }
-        let l = self.devices.get(&n)?.borrow();
+        if !self.sysfs_exists(n, path) {
+            return Err(Errno::ENOENT);
+        }
+        let l = self.devices.get(&n).ok_or(Errno::ENOENT)?.borrow();
         let bs = l.block_size;
-        Some(match path {
+        Ok(match path {
             b"dev" => format!("{LOOP_MAJOR}:{n}\n"),
             b"ro" => format!("{}\n", u8::from(l.read_only())),
             b"size" => format!("{}\n", l.size >> 9),
@@ -825,7 +840,7 @@ impl Loops {
             b"queue/rq_affinity" => "1\n".to_owned(),
             // The path the backing file was opened by, as d_path shows it
             b"loop/backing_file" => {
-                let backing = l.backing.as_ref()?.borrow();
+                let backing = l.backing.as_ref().ok_or(Errno::ENOENT)?.borrow();
                 let p = backing.path.as_deref().unwrap_or(b"");
                 format!("{}\n", String::from_utf8_lossy(p))
             }
@@ -834,7 +849,7 @@ impl Loops {
             b"loop/autoclear" => format!("{}\n", u8::from(l.flags & LO_FLAGS_AUTOCLEAR != 0)),
             b"loop/partscan" => format!("{}\n", u8::from(l.flags & LO_FLAGS_PARTSCAN != 0)),
             b"loop/dio" => "0\n".to_owned(),
-            _ => return None,
+            _ => return Err(Errno::ENOENT),
         })
     }
 
@@ -903,8 +918,9 @@ pub(crate) type LoopRef = Rc<RefCell<Loop>>;
 /// A loop device (Linux's `struct loop_device` with the state of its disk).
 pub(crate) struct Loop {
     number: u32,
-    /// Bound to this open file (`Lo_bound`), or unbound.
+    /// Kept through rundown until the final release.
     backing: Option<FileRef>,
+    rundown: bool,
     offset: u64,
     /// 0 is no limit.
     sizelimit: u64,
@@ -946,6 +962,7 @@ impl Loop {
         Loop {
             number,
             backing: None,
+            rundown: false,
             offset: 0,
             sizelimit: 0,
             size: 0,
@@ -972,6 +989,7 @@ impl Loop {
     /// Unbinds the device (`__loop_clr_fd`) and returns the backing file, to be dropped once the
     /// device is no longer borrowed. Advances `diskseq` (`disk_force_media_change`).
     fn clear(&mut self) -> Option<FileRef> {
+        self.rundown = false;
         self.offset = 0;
         self.sizelimit = 0;
         self.size = 0;
@@ -1193,5 +1211,71 @@ impl Info {
         b[32..36].copy_from_slice(&self.flags.to_le_bytes());
         b[36..36 + LO_NAME_SIZE].copy_from_slice(&self.file_name);
         Ok(b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syscall::fs::{
+        self, AT_FDCWD,
+        tests::{with_guest, write_cstr},
+    };
+
+    #[test]
+    fn single_opener_rundown_retains_media_until_release() {
+        with_guest(0, |cx, addr, _| {
+            write_cstr(cx, addr, b"/tmp/back");
+            let backing =
+                fs::openat(cx, AT_FDCWD, addr, oflags::O_CREAT | oflags::O_RDWR, 0o600).unwrap();
+            fs::ftruncate(cx, backing as i32, 8192).unwrap();
+            write_cstr(cx, addr, b"/dev/loop0");
+            let fd = fs::openat(cx, AT_FDCWD, addr, oflags::O_RDWR, 0).unwrap() as i32;
+            let buf = addr + 512;
+            assert_eq!(fs::ioctl(cx, fd, LOOP_SET_FD, backing), Ok(0));
+            assert_eq!(
+                fs::ioctl(cx, fd, LOOP_SET_BLOCK_SIZE, 8192),
+                Err(Errno::EINVAL)
+            );
+            let value = |cx: &mut Cx<'_>, fd, request| {
+                fs::ioctl(cx, fd, request, buf).unwrap();
+                u64::from_le_bytes(get(cx, buf).unwrap())
+            };
+            let seq = value(cx, fd, BLKGETDISKSEQ);
+            assert_eq!(fs::ioctl(cx, fd, LOOP_CLR_FD, 0), Ok(0));
+            for request in [
+                LOOP_GET_STATUS,
+                LOOP_GET_STATUS64,
+                LOOP_SET_STATUS,
+                LOOP_SET_STATUS64,
+                LOOP_CHANGE_FD,
+                LOOP_CLR_FD,
+                LOOP_SET_CAPACITY,
+                LOOP_SET_DIRECT_IO,
+                LOOP_SET_BLOCK_SIZE,
+            ] {
+                assert_eq!(fs::ioctl(cx, fd, request, buf), Err(Errno::ENXIO));
+            }
+            for request in [LOOP_CONFIGURE, LOOP_SET_FD] {
+                assert_eq!(fs::ioctl(cx, fd, request, backing), Err(Errno::EBUSY));
+            }
+            assert_eq!(
+                fs::openat(cx, AT_FDCWD, addr, oflags::O_RDONLY, 0),
+                Err(Errno::ENXIO)
+            );
+            assert_eq!(fs::pread(cx, fd, buf, 1, 0), Err(Errno::EIO));
+            assert_eq!(fs::pwrite(cx, fd, buf, 1, 0), Err(Errno::EIO));
+            assert_eq!(fs::ioctl(cx, fd, BLKZEROOUT, buf), Err(Errno::EIO));
+            assert_eq!(value(cx, fd, BLKGETSIZE64), 8192);
+            assert_eq!(value(cx, fd, BLKGETSIZE), 16);
+            assert_eq!(value(cx, fd, BLKGETDISKSEQ), seq);
+            assert_eq!(control_ioctl(cx, LOOP_CTL_REMOVE, 0), Err(Errno::EBUSY));
+            assert_ne!(control_ioctl(cx, LOOP_CTL_GET_FREE, 0).unwrap(), 0);
+            fs::close(cx, fd).unwrap();
+            let fd = fs::openat(cx, AT_FDCWD, addr, oflags::O_RDONLY, 0).unwrap() as i32;
+            assert_eq!(value(cx, fd, BLKGETSIZE64), 0);
+            assert!(value(cx, fd, BLKGETDISKSEQ) > seq);
+            assert_eq!(fs::ioctl(cx, fd, LOOP_GET_STATUS64, buf), Err(Errno::ENXIO));
+        });
     }
 }

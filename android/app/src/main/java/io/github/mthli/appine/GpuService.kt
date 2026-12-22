@@ -75,7 +75,7 @@ internal class GpuConnection(
     @Volatile private var connected = false
 
     fun awaitConnected(timeoutMs: Long): Boolean = try {
-        ready.await(timeoutMs, TimeUnit.MILLISECONDS) && connected
+        ready.await(timeoutMs, TimeUnit.MILLISECONDS) && connected && !closed.get()
     } catch (_: InterruptedException) {
         Thread.currentThread().interrupt()
         false
@@ -87,8 +87,7 @@ internal class GpuConnection(
         try {
             parcel.writeInterfaceToken(DESCRIPTOR)
             fd.writeToParcel(parcel, 0)
-            service.transact(CONNECT, parcel, null, IBinder.FLAG_ONEWAY)
-            connected = true
+            connected = service.transact(CONNECT, parcel, null, IBinder.FLAG_ONEWAY)
         } catch (e: Exception) {
             Log.w(TAG, "Cannot pass renderer socket", e)
         } finally {

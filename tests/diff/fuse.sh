@@ -405,11 +405,11 @@ pgrep -x fuse-overlayfs > /dev/null && echo "daemon still serving"
 head -1 a.txt'
 sleep 1
 pgrep -x fuse-overlayfs || echo "daemon gone"
-echo "-- forgetting nodes"
 # A daemon speaking the protocol itself, recording for each name the lookups not yet forgotten
 cat > fz.py <<'EOF'
 import ctypes, os, struct, sys
 libc = ctypes.CDLL(None, use_errno=True)
+testing_init = len(sys.argv) > 1
 fd = os.open("/dev/fuse", os.O_RDWR)
 opts = b"fd=%d,rootmode=40000,user_id=0,group_id=0" % fd
 if libc.mount(b"fz", b"/tmp/fuse/z", b"fuse.fz", 0, opts) != 0:
@@ -419,6 +419,8 @@ label = {2: "d", 3: "f1", 4: "f2", 5: "f3", 6: "g"}
 held = {n: 0 for n in label}
 backing = os.open("fz-data", os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
 os.ftruncate(backing, 8192)
+if testing_init:
+    os.pwrite(backing, b"hello", 0)
 def attr(n):
     mode = 0o40755 if n in names else 0o100644
     size = os.fstat(backing).st_size if n == 3 else 1 if n == 5 else 0
@@ -439,7 +441,13 @@ while True:
     _, op, unique, node = struct.unpack_from("<IIQQ", m)
     body = m[40:]
     if op == 26:
-        reply(unique, body=struct.pack("<IIIIHHIIHHI28x", 7, 31, 0, 0, 0, 0, 4096, 1, 0, 0, 0))
+        if testing_init:
+            major, minor, _, flags = struct.unpack_from("<4I", body)
+            assert major == 7 and minor >= 41 and len(body) == 64 and flags & (1 << 30)
+            reply(unique, int(sys.argv[1]), bytes.fromhex(sys.argv[2]))
+            print("ready", flush=True)
+        else:
+            reply(unique, body=struct.pack("<IIIIHHIIHHI28x", 7, 31, 0, 0, 0, 0, 4096, 1, 0, 0, 0))
     elif op == 1:
         child = names.get(node, {}).get(body.rstrip(b"\0"))
         if child is None:
@@ -471,6 +479,8 @@ while True:
         reply(unique, 5)  # EIO reading the executable
     elif op in (18, 29, 25):
         reply(unique)
+        if testing_init and op == 18:
+            print("released", flush=True)
     elif op == 2:
         held[node] -= struct.unpack_from("<Q", body)[0]
         state()
@@ -482,9 +492,52 @@ while True:
         state()
     elif op != 36:
         reply(unique, 38)
-open("/tmp/fuse/fz-exited", "w").close()
+if not testing_init:
+    open("/tmp/fuse/fz-exited", "w").close()
 EOF
 mkdir z
+echo "-- init negotiation"
+timeout -s KILL 60 python3 - <<'PYINIT' || exit 1
+import ctypes, errno, os, struct, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+EXT, MAX_PAGES = 1 << 30, 1 << 22
+
+def handshake(label, minor, length, flags=0, flags2=0, major=7, error=0):
+    out = struct.pack("<4IHHIIHHI28x", major, minor, 0, flags, 0, 0, 65536, 1, 64, 0, flags2)
+    with subprocess.Popen([sys.executable, "fz.py", str(error), out[:length].hex()],
+                          stdout=subprocess.PIPE) as daemon:
+        try:
+            assert daemon.stdout.readline() == b"ready\n", label
+            if error or major != 7:
+                try:
+                    os.stat("z/f1")
+                except OSError as e:
+                    assert e.errno == errno.ECONNREFUSED, (label, e)
+                else:
+                    raise AssertionError(label)
+            else:
+                assert os.stat("z/f1").st_size == 8192, label
+                with open("z/f1", "rb") as f:
+                    assert f.read(5) == b"hello", label
+                # RELEASE is asynchronous. Let the daemon acknowledge it before detaching.
+                assert daemon.stdout.readline() == b"released\n", label
+        finally:
+            assert libc.umount2(b"z", 2) == 0, ctypes.get_errno()
+        assert daemon.wait(timeout=10) == 0, label
+    print(label, "ok")
+
+handshake("extended", 41, 64, EXT | MAX_PAGES)
+handshake("unknown upper bit", 41, 64, EXT | MAX_PAGES, 1 << 31)
+# Linux 6.12 would refuse ALLOW_IDMAP on this mount without default_permissions if flags2 were used.
+handshake("upper word without INIT_EXT", 41, 64, MAX_PAGES, 1 << 8)
+handshake("flags2 prefix", 41, 36, EXT | MAX_PAGES, 1 << 31)
+handshake("7.31 prefix", 31, 32, MAX_PAGES)
+handshake("7.22 prefix", 22, 24)
+handshake("version only", 12, 8)
+handshake("major mismatch", 0, 8, major=8)
+handshake("daemon error", 41, 0, error=errno.EIO)
+PYINIT
+echo "-- forgetting nodes"
 python3 fz.py &
 for i in 1 2 3 4 5 6 7 8 9 10; do
     grep -q ' /tmp/fuse/z ' /proc/self/mountinfo && break
@@ -688,8 +741,8 @@ mount(b"fd=%d,rootmode=40000,user_id=0,group_id=0,blksize=4096" % fd)
 mount(b"fd=%d,rootmode=40000,user_id=0,group_id=0,subtype=x" % fd, b"fuse.test")
 import fcntl, struct
 other = os.open("/dev/fuse", os.O_RDWR)
-# A clone from an unattached one is left out: EINVAL in 6.1 and 6.8, EPERM in the newer kernel
-# of CI (tests/guest/linux61.c checks the 6.1 answer)
+# A clone from an unattached one is left out: EINVAL in 6.12, EPERM in the newer kernel
+# of CI (tests/guest/linux612.c checks the 6.12 answer)
 try:
     fcntl.ioctl(other, 0x8004e500, struct.pack("I", 99))
 except OSError as e:

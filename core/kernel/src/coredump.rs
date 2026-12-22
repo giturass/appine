@@ -190,6 +190,7 @@ fn core_name(cx: &Cx<'_>, sig: Signal) -> Vec<u8> {
                 .as_ref()
                 .map(|e| String::from_utf8_lossy(&e.path).replace('/', "!"))
                 .unwrap_or_default(),
+            b'C' => cx.task.affinity.get().trailing_zeros().min(63).to_string(),
             b'c' => g.rlimits[RLIMIT_CORE as usize].0.to_string(),
             // The dumpable mode (Linux's get_dumpable: 0, 1 or 2)
             b'd' => g.dumpable_mode().to_string(),
@@ -601,6 +602,15 @@ fn elf_header(regions: &[DumpRegion], notes: &[u8]) -> (Vec<u8>, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_pattern_cpu_uses_the_dumping_tasks_affinity() {
+        crate::pseudo::tests::with_query_guest(|cx, _, _| {
+            cx.k().core_pattern = b"core.%C".to_vec();
+            cx.task.affinity.set(0b101000);
+            assert_eq!(core_name(cx, Signal::SEGV), b"core.3");
+        });
+    }
 
     #[test]
     fn notes_are_padded_to_four_bytes() {

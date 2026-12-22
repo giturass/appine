@@ -20,9 +20,8 @@ done
 echo "controllers [$(cat t/cgroup.controllers)] subtree [$(cat t/cgroup.subtree_control)]"
 echo "type $(cat t/cgroup.type)"
 mkdir t/a t/b
-# For cgroup.stat only the two entries 6.1 already has are compared: newer kernels (CI's) add
-# nr_subsys_* for each controller
-grep -vE '^nr_(dying_)?subsys_' t/cgroup.stat
+# Compare descendants and the subsystem counts for the four controllers Appine supports.
+grep -E '^nr_(dying_)?(descendants|subsys_(cpuset|cpu|memory|pids)) ' t/cgroup.stat
 cat t/cgroup.events
 # Migrating processes
 sleep 100 &

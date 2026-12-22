@@ -1,7 +1,7 @@
 //! A subset of bpf(2) ([`crate::bpf`]): load cgroup device filter programs, attach them to
-//! cgroups, detach and query them, get an fd by id, and get a program's info. As in Linux 6.1's
-//! `kernel/bpf/syscall.c` and `kernel/bpf/cgroup.c`. Other commands and program types (maps,
-//! socket filters, tracing...) are EINVAL, as when they are not built into the kernel.
+//! cgroups, detach and query them, get an fd by id, and get a program's info. As in Linux's
+//! `kernel/bpf/syscall.c` and `kernel/bpf/cgroup.c`. Token creation returns EOPNOTSUPP after
+//! attribute validation. Unknown commands and unsupported program types return EINVAL.
 
 use std::rc::Rc;
 
@@ -23,25 +23,29 @@ mod cmd {
     pub const PROG_GET_FD_BY_ID: i32 = 13;
     pub const OBJ_GET_INFO_BY_FD: i32 = 15;
     pub const PROG_QUERY: i32 = 16;
+    pub const TOKEN_CREATE: i32 = 36;
 }
 
-/// The size of Linux 6.1's `union bpf_attr` (the largest member is the one for `BPF_PROG_LOAD`).
-const ATTR_SIZE: usize = 144;
-/// The size of `struct bpf_prog_info` (6.1).
+/// The size of Linux 6.12's `union bpf_attr` (the largest member is the one for `BPF_PROG_LOAD`).
+const ATTR_SIZE: usize = 152;
+/// The size of `struct bpf_prog_info` (6.12).
 const INFO_SIZE: usize = 232;
 const PAGE_SIZE: usize = 4096;
-/// Program load flags (`BPF_F_STRICT_ALIGNMENT` to `BPF_F_XDP_HAS_FRAGS`).
-const PROG_FLAGS: u32 = 0x3f;
+/// `BPF_F_TOKEN_FD`: delegate privileges through a BPF token fd (not supported in Appine).
+const BPF_F_TOKEN_FD: u32 = 1 << 16;
+/// Linux 6.12 program load flags.
+const PROG_FLAGS: u32 = 0xff | BPF_F_TOKEN_FD;
 /// `BPF_F_SLEEPABLE`: device programs cannot sleep.
 const SLEEPABLE: u32 = 0x10;
 /// `BPF_F_QUERY_EFFECTIVE`.
 const QUERY_EFFECTIVE: u32 = 1;
-/// The two program types that processes without capabilities may also load
-/// (`BPF_PROG_TYPE_SOCKET_FILTER`, `BPF_PROG_TYPE_CGROUP_SKB`).
+/// The other program type that processes without capabilities may also load
+/// (`BPF_PROG_TYPE_SOCKET_FILTER`, alongside [`bpf::PROG_TYPE_CGROUP_SKB`]).
 const PROG_TYPE_SOCKET_FILTER: u32 = 1;
-const PROG_TYPE_CGROUP_SKB: u32 = 8;
-/// Log levels (`BPF_LOG_MASK`).
-const LOG_MASK: u32 = 7;
+/// Log levels (`BPF_LOG_MASK`, including `BPF_LOG_FIXED`).
+const LOG_MASK: u32 = 0xf;
+/// `BPF_LOG_FIXED`: return `ENOSPC` on truncation instead of rotating the log buffer.
+const BPF_LOG_FIXED: u32 = 8;
 
 pub(super) fn bpf(cx: &mut Cx<'_>, command: i32, uattr: u64, size: u32) -> SysResult {
     // When kernel.unprivileged_bpf_disabled (default 2) is not 0, every command needs a
@@ -49,12 +53,12 @@ pub(super) fn bpf(cx: &mut Cx<'_>, command: i32, uattr: u64, size: u32) -> SysRe
     if cx.kr().unprivileged_bpf_disabled != 0 && !bpf_capable(cx) {
         return Err(Errno::EPERM);
     }
-    let size = tail_zero(cx, uattr, ATTR_SIZE, size as usize)?;
+    let len = tail_zero(cx, uattr, ATTR_SIZE, size as usize)?;
     let mut attr = [0u8; ATTR_SIZE];
-    cx.mm()
-        .read(UserSlice::new(uattr, size), &mut attr[..size])?;
+    cx.mm().read(UserSlice::new(uattr, len), &mut attr[..len])?;
     match command {
-        cmd::PROG_LOAD => prog_load(cx, &attr),
+        cmd::PROG_LOAD => prog_load(cx, &attr, uattr, size as usize),
+        cmd::TOKEN_CREATE => token_create(&attr),
         cmd::PROG_ATTACH => prog_attach(cx, &attr),
         cmd::PROG_DETACH => prog_detach(cx, &attr),
         cmd::PROG_QUERY => prog_query(cx, &attr, uattr),
@@ -65,13 +69,18 @@ pub(super) fn bpf(cx: &mut Cx<'_>, command: i32, uattr: u64, size: u32) -> SysRe
 }
 
 /// BPF_PROG_LOAD (Linux's `bpf_prog_load`).
-fn prog_load(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
-    // The last field is core_relo_rec_size
-    check_attr(attr, 140)?;
+fn prog_load(cx: &mut Cx<'_>, attr: &[u8], uattr: u64, size: usize) -> SysResult {
+    // The last input field is prog_token_fd.
+    check_attr(attr, 148)?;
     let prog_type = u32_at(attr, 0);
     let insn_cnt = u32_at(attr, 4) as usize;
     let flags = u32_at(attr, 44);
     if flags & !PROG_FLAGS != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if flags & BPF_F_TOKEN_FD != 0 {
+        cx.fds().get(u32_at(attr, 144) as i32)?;
+        // Appine has no token fds.
         return Err(Errno::EINVAL);
     }
     // License: at most 127 bytes
@@ -88,9 +97,10 @@ fn prog_load(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
     if insn_cnt == 0 || insn_cnt > bpf::MAX_INSNS {
         return Err(Errno::E2BIG);
     }
-    // Without capabilities only socket filter and cgroup skb programs may be loaded (Appine has
-    // neither, so they are EINVAL below)
-    if prog_type != PROG_TYPE_SOCKET_FILTER && prog_type != PROG_TYPE_CGROUP_SKB && !bpf_capable(cx)
+    // Without capabilities only socket filter and cgroup skb programs may be loaded
+    if prog_type != PROG_TYPE_SOCKET_FILTER
+        && prog_type != bpf::PROG_TYPE_CGROUP_SKB
+        && !bpf_capable(cx)
     {
         return Err(Errno::EPERM);
     }
@@ -102,10 +112,17 @@ fn prog_load(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
     {
         return Err(Errno::EPERM);
     }
-    // No types other than device programs; offloading to a NIC (prog_ifindex) and sleepable ones
-    // are not allowed either
-    if prog_type != bpf::PROG_TYPE_CGROUP_DEVICE || u32_at(attr, 64) != 0 || flags & SLEEPABLE != 0
-    {
+    // Only device programs and cgroup-skb probe programs are accepted; offloading to a NIC
+    // (prog_ifindex) and sleepable programs are not allowed either.
+    let supported = match prog_type {
+        bpf::PROG_TYPE_CGROUP_DEVICE => true,
+        bpf::PROG_TYPE_CGROUP_SKB => matches!(
+            u32_at(attr, 68),
+            bpf::ATTACH_CGROUP_INET_INGRESS | bpf::ATTACH_CGROUP_INET_EGRESS
+        ),
+        _ => false,
+    };
+    if !supported || u32_at(attr, 64) != 0 || flags & SLEEPABLE != 0 {
         return Err(Errno::EINVAL);
     }
     let mut raw = vec![0u8; insn_cnt * 8];
@@ -122,33 +139,29 @@ fn prog_load(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
     {
         return Err(Errno::EINVAL);
     }
-    // Verifier log: if given, it must be sane (bpf_verifier_log_attr_valid)
+    // Verifier log: if given, it must be sane (bpf_vlog_init)
     let (log_level, log_size, log_buf) = (u32_at(attr, 24), u32_at(attr, 28), u64_at(attr, 32));
     if (log_level != 0 || log_buf != 0 || log_size != 0)
         && (!(128..=u32::MAX >> 2).contains(&log_size)
-            || log_level == 0
+            || log_level & !BPF_LOG_FIXED == 0
             || log_buf == 0
             || log_level & !LOG_MASK != 0)
     {
         return Err(Errno::EINVAL);
     }
-    let verified = match bpf::verify(&insns) {
-        Ok(n) => n,
-        Err(r) => {
-            if log_level != 0 {
-                let mut msg = r.msg.into_bytes();
-                msg.push(b'\n');
-                msg.truncate(log_size as usize - 1);
-                msg.push(0);
-                cx.mm().write(UserSlice::new(log_buf, msg.len()), &msg)?;
-            }
-            return Err(r.errno);
-        }
-    };
+    let verified = finish_verification(
+        cx,
+        uattr,
+        size,
+        log_buf,
+        log_size,
+        bpf::verify(prog_type, &insns),
+    )?;
     let digest = bpf::sha1(&raw);
     let id = cx.k().bpf.next_id();
     let prog = Rc::new(Prog {
         id,
+        prog_type,
         insns,
         name,
         tag: digest[..8].try_into().unwrap(),
@@ -159,6 +172,45 @@ fn prog_load(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
     });
     cx.k().bpf.insert(&prog);
     install(cx, prog)
+}
+
+/// Finish the verifier log before publishing a program fd or returning the verifier error.
+fn finish_verification(
+    cx: &Cx<'_>,
+    uattr: u64,
+    size: usize,
+    log_buf: u64,
+    log_size: u32,
+    result: Result<u32, bpf::Reject>,
+) -> Result<u32, Errno> {
+    let mut true_size = 0u32;
+    let status = match result {
+        Err(r) if log_buf != 0 => {
+            let mut msg = r.msg.into_bytes();
+            msg.push(b'\n');
+            true_size = (msg.len() + 1) as u32;
+            let truncated = msg.len() >= log_size as usize;
+            msg.truncate(log_size as usize - 1);
+            msg.push(0);
+            cx.mm().write(UserSlice::new(log_buf, msg.len()), &msg)?;
+            Err(if truncated { Errno::ENOSPC } else { r.errno })
+        }
+        other => other.map_err(|r| r.errno),
+    };
+    if size >= 144 {
+        super::put(cx, uattr + 140, true_size.to_le_bytes())?;
+    }
+    status
+}
+
+/// BPF_TOKEN_CREATE (`bpf_token_create`): validate flags and trailing bytes, then reject since
+/// bpffs and BPF tokens are not implemented.
+fn token_create(attr: &[u8]) -> SysResult {
+    check_attr(attr, 8)?;
+    if u32_at(attr, 0) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    Err(Errno::EOPNOTSUPP)
 }
 
 /// BPF_PROG_ATTACH (`bpf_prog_attach`, `__cgroup_bpf_attach`).
@@ -172,11 +224,15 @@ fn prog_attach(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
     if u32_at(attr, 8) != bpf::ATTACH_CGROUP_DEVICE {
         return Err(Errno::EINVAL);
     }
-    let prog = prog_of_fd(cx, u32_at(attr, 4))?;
+    let prog = prog_of_fd(cx, u32_at(attr, 4), bpf::PROG_TYPE_CGROUP_DEVICE)?;
     let id = cgroup_of_fd(cx, u32_at(attr, 0))?;
     let multi = flags & bpf::ALLOW_MULTI != 0;
     let replace = if multi && flags & bpf::REPLACE != 0 {
-        Some(prog_of_fd(cx, u32_at(attr, 16))?)
+        Some(prog_of_fd(
+            cx,
+            u32_at(attr, 16),
+            bpf::PROG_TYPE_CGROUP_DEVICE,
+        )?)
     } else {
         None
     };
@@ -236,7 +292,7 @@ fn prog_detach(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let id = cgroup_of_fd(cx, u32_at(attr, 0))?;
-    let prog = prog_of_fd(cx, u32_at(attr, 4)).ok();
+    let prog = prog_of_fd(cx, u32_at(attr, 4), bpf::PROG_TYPE_CGROUP_DEVICE).ok();
     let g = cx.k().cgroups.map.get_mut(&id).ok_or(Errno::EBADF)?;
     let i = if g.device_flags & bpf::ALLOW_MULTI == 0 {
         if g.device_progs.is_empty() {
@@ -257,11 +313,12 @@ fn prog_detach(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
     Ok(0)
 }
 
-/// The program on an fd (`bpf_prog_get_type`): a missing fd is EBADF, a non-program EINVAL.
-fn prog_of_fd(cx: &Cx<'_>, fd: u32) -> Result<Rc<Prog>, Errno> {
+/// The program on an fd (`bpf_prog_get_type`): a missing fd is EBADF, a non-program or wrong
+/// program type is EINVAL.
+fn prog_of_fd(cx: &Cx<'_>, fd: u32, prog_type: u32) -> Result<Rc<Prog>, Errno> {
     let file = cx.fds().get(fd as i32).map_err(|_| Errno::EBADF)?;
     let prog = match &file.borrow().kind {
-        FileKind::Bpf(p) => p.clone(),
+        FileKind::Bpf(p) if p.prog_type == prog_type => p.clone(),
         _ => return Err(Errno::EINVAL),
     };
     Ok(prog)
@@ -375,7 +432,7 @@ fn obj_get_info_by_fd(cx: &mut Cx<'_>, attr: &[u8], uattr: u64) -> SysResult {
     if rec(144, 132, 8) || rec(148, 172, 16) || rec(168, 176, 8) {
         return Err(Errno::EINVAL);
     }
-    set32(&mut info, 0, bpf::PROG_TYPE_CGROUP_DEVICE);
+    set32(&mut info, 0, prog.prog_type);
     set32(&mut info, 4, prog.id);
     info[8..16].copy_from_slice(&prog.tag);
     set64(&mut info, 40, prog.load_time);
@@ -481,4 +538,237 @@ pub(crate) fn check_device(cx: &Cx<'_>, kind: u32, rdev: u64, access: u32) -> Re
         cgroup: cx.t.group.borrow().cgroup,
     };
     bpf::check_device(cx.kr(), &env, (dev_type, major, minor), access)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::{Kernel, Shared};
+    use crate::process::Tier;
+    use crate::syscall::{get, put};
+    use std::sync::Arc;
+
+    const INSNS: u64 = 256;
+    const LICENSE: u64 = 272;
+    const LOG: u64 = 512;
+    const ALLOW: [u8; 16] = [0xb7, 0, 0, 0, 1, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0];
+
+    // A device program and its load attributes share one writable guest page.
+    fn with_load(f: impl FnOnce(&mut Cx<'_>, u64)) {
+        let shared = Arc::new(Shared::new(Kernel::new(Tier::Interpreter)));
+        let mut k = shared.lock();
+        let (_, base, _cpu) = crate::pseudo::tests::add_task(&mut k, 10, 0, true, b"");
+        let task = k.tasks[&10].clone();
+        let mut state = task.state.borrow_mut();
+        let mut cx = Cx::new(&shared, k, &task, &mut state);
+        put(&cx, base, bpf::PROG_TYPE_CGROUP_DEVICE.to_le_bytes()).unwrap();
+        put(&cx, base + 4, 2u32.to_le_bytes()).unwrap();
+        put(&cx, base + 8, (base + INSNS).to_le_bytes()).unwrap();
+        put(&cx, base + 16, (base + LICENSE).to_le_bytes()).unwrap();
+        put(&cx, base + INSNS, ALLOW).unwrap();
+        put(&cx, base + LICENSE, *b"GPL\0").unwrap();
+        f(&mut cx, base);
+    }
+
+    #[test]
+    fn load_attr_boundaries_and_program_info() {
+        assert_eq!((ATTR_SIZE, INFO_SIZE), (152, 232));
+        with_load(|cx, base| {
+            put(cx, base + 148, [1]).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 152), Err(Errno::EINVAL));
+            put(cx, base + 148, [0]).unwrap();
+            put(cx, base + 152, [1]).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 156), Err(Errno::E2BIG));
+
+            put(cx, base + 140, u32::MAX.to_le_bytes()).unwrap();
+            let fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as u32;
+            assert_eq!(get::<4>(cx, base + 140).unwrap(), [0; 4]);
+
+            let info = base + 1024;
+            put(cx, base, fd.to_le_bytes()).unwrap();
+            put(cx, base + 4, 256u32.to_le_bytes()).unwrap();
+            put(cx, base + 8, info.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::OBJ_GET_INFO_BY_FD, base, 16), Ok(0));
+            assert_eq!(get(cx, base + 4).unwrap(), 232u32.to_le_bytes());
+            // First eight SHA-1 bytes of ALLOW in its guest instruction encoding.
+            assert_eq!(
+                get(cx, info + 8).unwrap(),
+                [0x57, 0xcd, 0x31, 0x1f, 0x2e, 0x27, 0x36, 0x6b]
+            );
+        });
+    }
+
+    #[test]
+    fn verifier_log_writeback_respects_caller_size() {
+        with_load(|cx, base| {
+            put(cx, base + 24, 9u32.to_le_bytes()).unwrap();
+            put(cx, base + 28, 128u32.to_le_bytes()).unwrap();
+            put(cx, base + 32, (base + LOG).to_le_bytes()).unwrap();
+            put(cx, base + 140, u32::MAX.to_le_bytes()).unwrap();
+            bpf(cx, cmd::PROG_LOAD, base, 140).unwrap();
+            assert_eq!(get::<4>(cx, base + 140).unwrap(), [0xff; 4]);
+            put(cx, base + 24, 8u32.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 152), Err(Errno::EINVAL));
+
+            // Start at EXIT with R0 uninitialized.
+            put(cx, base + 4, 1u32.to_le_bytes()).unwrap();
+            put(cx, base + 8, (base + INSNS + 8).to_le_bytes()).unwrap();
+            put(cx, base + 24, 1u32.to_le_bytes()).unwrap();
+            let msg = b"R0 !read_ok\n\0";
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 140), Err(Errno::EACCES));
+            assert_eq!(get::<4>(cx, base + 140).unwrap(), [0xff; 4]);
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 144), Err(Errno::EACCES));
+            assert_eq!(
+                get(cx, base + 140).unwrap(),
+                (msg.len() as u32).to_le_bytes()
+            );
+            assert_eq!(&get(cx, base + LOG).unwrap(), msg);
+
+            put(cx, base + 24, [0; 16]).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 152), Err(Errno::EACCES));
+            assert_eq!(get::<4>(cx, base + 140).unwrap(), [0; 4]);
+        });
+    }
+
+    #[test]
+    fn verifier_log_reports_full_size_when_truncated() {
+        with_load(|cx, base| {
+            // Include the newline and NUL in the exact fit and one-byte overflow cases.
+            for (len, expected_errno) in [(126, Errno::EACCES), (127, Errno::ENOSPC)] {
+                let reject = bpf::Reject {
+                    errno: Errno::EACCES,
+                    msg: "x".repeat(len),
+                };
+                put(cx, base + LOG + 128, [0xaa]).unwrap();
+                assert_eq!(
+                    finish_verification(cx, base, 152, base + LOG, 128, Err(reject)),
+                    Err(expected_errno)
+                );
+                assert_eq!(
+                    get(cx, base + 140).unwrap(),
+                    ((len + 2) as u32).to_le_bytes()
+                );
+                let log = get::<129>(cx, base + LOG).unwrap();
+                assert!(log[..len].iter().all(|&c| c == b'x'));
+                if len == 126 {
+                    assert_eq!(log[len], b'\n');
+                }
+                assert_eq!(&log[127..], &[0, 0xaa]);
+            }
+        });
+    }
+
+    #[test]
+    fn load_checks_token_fd_only_when_requested() {
+        with_load(|cx, base| {
+            put(cx, base + 144, 999i32.to_le_bytes()).unwrap();
+            put(cx, base + 44, 0xc0u32.to_le_bytes()).unwrap();
+            let fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as i32;
+            put(cx, base + 44, (BPF_F_TOKEN_FD | 0x100).to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 152), Err(Errno::EINVAL));
+            put(cx, base + 44, BPF_F_TOKEN_FD.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 152), Err(Errno::EBADF));
+            put(cx, base + 144, fd.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 152), Err(Errno::EINVAL));
+        });
+    }
+
+    #[test]
+    fn token_create_validates_attributes() {
+        with_load(|cx, base| {
+            let fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as u32;
+            put(cx, base, [0; ATTR_SIZE]).unwrap();
+            put(cx, base + 8, [1]).unwrap();
+            assert_eq!(bpf(cx, cmd::TOKEN_CREATE, base, 152), Err(Errno::EINVAL));
+            put(cx, base + 8, [0]).unwrap();
+            put(cx, base, 1u32.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::TOKEN_CREATE, base, 152), Err(Errno::EINVAL));
+            put(cx, base, [0; 4]).unwrap();
+            assert_eq!(
+                bpf(cx, cmd::TOKEN_CREATE, base, 152),
+                Err(Errno::EOPNOTSUPP)
+            );
+            put(cx, base + 4, fd.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::TOKEN_CREATE, base, 8), Err(Errno::EOPNOTSUPP));
+        });
+    }
+
+    #[test]
+    fn cgroup_skb_loads_for_probe_and_cannot_attach_as_device() {
+        with_load(|cx, base| {
+            // Exact cilium/ebpf haveProgAttach() probe: CGroupSKB, mov r0, 0; exit, license "MIT".
+            const PROBE: [u8; 16] = [0xb7, 0, 0, 0, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0];
+            put(cx, base + INSNS, PROBE).unwrap();
+            put(cx, base + LICENSE, *b"MIT\0").unwrap();
+            put(cx, base, bpf::PROG_TYPE_CGROUP_SKB.to_le_bytes()).unwrap();
+            // Reject unsupported expected_attach_type for CGROUP_SKB.
+            put(cx, base + 68, bpf::ATTACH_CGROUP_DEVICE.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 152), Err(Errno::EINVAL));
+            // Accept BPF_CGROUP_INET_EGRESS (1) and BPF_CGROUP_INET_INGRESS (0).
+            put(cx, base + 68, bpf::ATTACH_CGROUP_INET_EGRESS.to_le_bytes()).unwrap();
+            let egress_fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as u32;
+            put(cx, base + 68, bpf::ATTACH_CGROUP_INET_INGRESS.to_le_bytes()).unwrap();
+            let skb_fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as u32;
+
+            // Info reports the actual BPF_PROG_TYPE_CGROUP_SKB type.
+            let info = base + 1024;
+            put(cx, base, [0; ATTR_SIZE]).unwrap();
+            put(cx, base, skb_fd.to_le_bytes()).unwrap();
+            put(cx, base + 4, (INFO_SIZE as u32).to_le_bytes()).unwrap();
+            put(cx, base + 8, info.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::OBJ_GET_INFO_BY_FD, base, 16), Ok(0));
+            assert_eq!(
+                get(cx, info).unwrap(),
+                bpf::PROG_TYPE_CGROUP_SKB.to_le_bytes()
+            );
+
+            // Load a real device program and open root cgroup directory fd.
+            put(cx, base, [0; ATTR_SIZE]).unwrap();
+            put(cx, base, bpf::PROG_TYPE_CGROUP_DEVICE.to_le_bytes()).unwrap();
+            put(cx, base + 4, 2u32.to_le_bytes()).unwrap();
+            put(cx, base + 8, (base + INSNS).to_le_bytes()).unwrap();
+            put(cx, base + 16, (base + LICENSE).to_le_bytes()).unwrap();
+            put(cx, base + INSNS, ALLOW).unwrap();
+            let dev_fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as u32;
+            let cg_file = OpenFile::new(
+                FileKind::Directory {
+                    node: Node::Pseudo(0, PseudoNode::Cgroup(1, b"", 0)),
+                    entries: None,
+                    process: None,
+                    fuse: None,
+                },
+                oflags::O_RDONLY | oflags::O_DIRECTORY,
+            );
+            let cg_fd = cx.install_fd(cg_file, true).unwrap() as u32;
+
+            // CGROUP_SKB cannot attach as CGROUP_DEVICE or CGROUP_INET_INGRESS.
+            put(cx, base, [0; ATTR_SIZE]).unwrap();
+            put(cx, base, cg_fd.to_le_bytes()).unwrap();
+            put(cx, base + 4, skb_fd.to_le_bytes()).unwrap();
+            put(cx, base + 8, bpf::ATTACH_CGROUP_DEVICE.to_le_bytes()).unwrap();
+            put(cx, base + 12, bpf::ALLOW_MULTI.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_ATTACH, base, 20), Err(Errno::EINVAL));
+            put(cx, base + 8, bpf::ATTACH_CGROUP_INET_INGRESS.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_ATTACH, base, 20), Err(Errno::EINVAL));
+
+            // Device program attaches cleanly, and CGROUP_SKB cannot replace or detach it.
+            put(cx, base + 4, dev_fd.to_le_bytes()).unwrap();
+            put(cx, base + 8, bpf::ATTACH_CGROUP_DEVICE.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_ATTACH, base, 20), Ok(0));
+            put(
+                cx,
+                base + 12,
+                (bpf::ALLOW_MULTI | bpf::REPLACE).to_le_bytes(),
+            )
+            .unwrap();
+            put(cx, base + 16, egress_fd.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_ATTACH, base, 20), Err(Errno::EINVAL));
+
+            put(cx, base + 12, [0; 8]).unwrap();
+            put(cx, base + 4, skb_fd.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_DETACH, base, 12), Err(Errno::EINVAL));
+            put(cx, base + 4, dev_fd.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_DETACH, base, 12), Ok(0));
+        });
+    }
 }

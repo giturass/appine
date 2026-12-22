@@ -2,11 +2,10 @@
 # (unlike openat, anything unknown is EINVAL), the path-resolution restrictions of
 # RESOLVE_BENEATH, IN_ROOT, NO_SYMLINKS, NO_MAGICLINKS and NO_XDEV, which also apply when O_CREAT
 # creates a file through a dangling symlink. Everything is done in /tmp and /proc: in the
-# container /etc/hosts and the like are bind mounts, in Appine they are not. From 6.4 on
-# O_DIRECTORY|O_CREAT is EINVAL (not in 6.1); in 6.1 RESOLVE_CACHED with O_DIRECTORY is EAGAIN
-# (the O_TMPFILE macro includes O_DIRECTORY), in later kernels it is not; 6.1 and 6.8 strip
-# FMODE_NONOTIFY (0x4000000) as a bit that should not be given, while the newer kernels on CI
-# treat it as an unknown bit, EINVAL: these three are not compared. RESOLVE_CACHED natively
+# container /etc/hosts and the like are bind mounts, in Appine they are not. Linux 6.4 made
+# O_DIRECTORY|O_CREAT invalid and allowed plain O_DIRECTORY with RESOLVE_CACHED.
+# 6.1 and 6.8 strip FMODE_NONOTIFY (0x4000000), while newer CI kernels reject it:
+# that bit is not compared. RESOLVE_CACHED natively
 # depends on whether the dentry is in the cache, so only "success or EAGAIN" is compared
 set -e
 cd /tmp
@@ -137,6 +136,8 @@ int main(void)
     show("O_PATH | O_LARGEFILE", o2(root, "a", O_PATH | 0400000, 0, 0));
     show("O_PATH | O_NOFOLLOW | O_CLOEXEC", o2(root, "rel", O_PATH | O_NOFOLLOW | O_CLOEXEC, 0, 0));
     show("bad flags before a bad path", o2(root, (const char *)8, 1u << 30, 0, 0));
+    show("O_CREAT | O_DIRECTORY", o2(root, "a", O_CREAT | O_DIRECTORY, 0600, 0));
+    show("CACHED with O_DIRECTORY", o2(root, ".", O_DIRECTORY, 0, RESOLVE_CACHED));
     show("CACHED with O_CREAT", o2(root, "c", O_CREAT | O_WRONLY, 0644, RESOLVE_CACHED));
     long c = o2(root, "a/b/f", 0, 0, RESOLVE_CACHED);
     printf("%-44s %d\n", "CACHED opens or says EAGAIN", c >= 0 || errno == EAGAIN);

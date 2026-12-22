@@ -18,15 +18,78 @@
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
-/*
- * Make instruction fetch see new code after it is written, the same way compiler-rt's
- * __clear_cache does on aarch64. __builtin___clear_cache is not used: when Rust links the Android
- * shared library it does not include compiler-rt, and that symbol is not found at load time. When
- * code is written through another address (W^X double mapping), the data cache is cleaned by the
- * written address start + write_delta and the instruction cache is invalidated by the executed
- * address start.
- */
 #if defined(__aarch64__) && defined(__linux__)
+#define DBT_SUPPORTED 1
+#endif
+
+#ifdef DBT_SUPPORTED
+#define JC_BITS 12
+#define JC_SIZE (1u << JC_BITS)
+
+struct dbt_slot {
+    uint64_t pc;
+    uint32_t *code;
+};
+
+/* Private mmap tail of appine_cpu_new. The interpreter's probe CPU needs only the ABI prefix. */
+struct appine_cpu_jc_ext {
+    struct dbt_slot slots[JC_SIZE];
+    uint64_t used[JC_SIZE / 64];
+    uintptr_t cookie;
+};
+
+/* Bind the marker to the allocation so copying the ABI prefix cannot transfer its tail. */
+#define DBT_JC_CLEAN(cpu) ((void *)((uintptr_t)(cpu) | 1u))
+#define DBT_JC_DIRTY(cpu) ((void *)(cpu))
+#define JC_OFF sizeof(struct appine_cpu)
+#define APPINE_CPU_ALLOC_SIZE (JC_OFF + sizeof(struct appine_cpu_jc_ext))
+
+_Static_assert(offsetof(struct appine_cpu, dbt_jump_cache) < offsetof(struct appine_cpu, tlb),
+               "CPU reset clears the ownership marker with the ABI prefix");
+_Static_assert((JC_OFF & 4095) == 0 && (JC_OFF >> 12) <= 4095,
+               "jump cache must be within one shifted add immediate");
+_Static_assert(offsetof(struct appine_cpu_jc_ext, slots) == 0 && sizeof(struct dbt_slot) == 16 &&
+               offsetof(struct dbt_slot, pc) == 0 && offsetof(struct dbt_slot, code) == 8,
+               "generated probes load a PC and code pointer at CTX + JC_OFF + 16 * index");
+_Static_assert(offsetof(struct appine_cpu_jc_ext, used) == JC_SIZE * sizeof(struct dbt_slot) &&
+               (offsetof(struct appine_cpu_jc_ext, used) & 4095) == 0 &&
+               (offsetof(struct appine_cpu_jc_ext, used) >> 12) <= 4095,
+               "used bitmap must be reachable from slots in one shifted add immediate");
+
+static inline bool dbt_cpu_has_clean_tail(const struct appine_cpu *cpu)
+{
+    return cpu->dbt_jump_cache == DBT_JC_CLEAN(cpu);
+}
+
+static inline bool dbt_cpu_has_dirty_tail(const struct appine_cpu *cpu)
+{
+    return cpu->dbt_jump_cache == DBT_JC_DIRTY(cpu);
+}
+
+static inline bool dbt_cpu_has_tail(const struct appine_cpu *cpu)
+{
+    return dbt_cpu_has_clean_tail(cpu) || dbt_cpu_has_dirty_tail(cpu);
+}
+
+static inline struct appine_cpu_jc_ext *dbt_cpu_jc_ext(struct appine_cpu *cpu)
+{
+    return (struct appine_cpu_jc_ext *)(cpu + 1);
+}
+
+static inline void dbt_jc_mark_used(struct appine_cpu_jc_ext *ext, unsigned idx)
+{
+    ext->used[idx >> 6] |= UINT64_C(1) << (idx & 63);
+}
+
+size_t dbt_host_page_size(void);
+void dbt_clear_jump_cache(struct appine_cpu *cpu);
+void dbt_trim_spare_cpus(void);
+
+#else
+#define APPINE_CPU_ALLOC_SIZE sizeof(struct appine_cpu)
+#endif
+
+#ifdef DBT_SUPPORTED
 /* The host's CTR_EL0. Read only once: some kernels make EL0 reads of CTR_EL0 trap into the kernel
  * to work around errata */
 static inline uint64_t host_ctr(void)
@@ -41,6 +104,14 @@ static inline uint64_t host_ctr(void)
 }
 #endif
 
+/*
+ * Make instruction fetch see new code after it is written, the same way compiler-rt's
+ * __clear_cache does on aarch64. __builtin___clear_cache is not used: when Rust links the Android
+ * shared library it does not include compiler-rt, and that symbol is not found at load time. When
+ * code is written through another address (W^X double mapping), the data cache is cleaned by the
+ * written address start + write_delta and the instruction cache is invalidated by the executed
+ * address start.
+ */
 static inline void sync_code_ranges(void *const *start, void *const *end, unsigned n,
                                     intptr_t write_delta)
 {
@@ -53,8 +124,12 @@ static inline void sync_code_ranges(void *const *start, void *const *end, unsign
             for (addr = (uint64_t)(uintptr_t)start[i] & ~(line - 1); addr < (uint64_t)(uintptr_t)end[i];
                  addr += line)
                 __asm__ volatile("dc cvau, %0" ::"r"(addr + (uint64_t)write_delta) : "memory");
+        __asm__ volatile("dsb ish" ::: "memory");
+    } else {
+        /* With IDC == 1, preceding stores already reach PoU without DC CVAU; a store-only barrier
+         * suffices to order them before IC IVAU (or before ISB when DIC == 1). */
+        __asm__ volatile("dsb ishst" ::: "memory");
     }
-    __asm__ volatile("dsb ish" ::: "memory");
     /* CTR_EL0.DIC: the instruction cache need not be invalidated */
     if (!((ctr >> 29) & 1)) {
         uint64_t line = UINT64_C(4) << (ctr & 15);
@@ -158,6 +233,16 @@ void *appine_tlb_fill(struct appine_cpu *cpu, uint64_t va, uint32_t access);
 static inline uint64_t untag(uint64_t va)
 {
     return va & ((UINT64_C(1) << DATA_TAG_SHIFT) - 1);
+}
+
+/*
+ * Linux 6.12 enables TCR_EL1.TBI0 (with TBID0 = 0): instruction addresses in the TTBR0
+ * range (bit 55 == 0) clear bits 63:56 when written to PC by register branches or exception return
+ * (ARMv8-A BranchAddr). Addresses with bit 55 == 1 keep their top byte intact.
+ */
+static inline uint64_t untag_pc(uint64_t va)
+{
+    return (va & (UINT64_C(1) << (DATA_TAG_SHIFT - 1))) ? va : untag(va);
 }
 
 /* Compute the candidate address alongside the tag check so the host can load tag and addend
@@ -291,6 +376,8 @@ static inline bool mem_write(struct appine_cpu *cpu, uint64_t va, const void *in
  */
 enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_cpu *), void *ctx,
                                   struct appine_cpu *cpu);
+/* Whether the current thread is executing inside an armed fault guard. */
+bool appine_guard_armed(void);
 
 /* Just took a lock (a pthread_rwlock_t when rw is true, otherwise a pthread_mutex_t): released by
  * appine_guard_run() if a fault occurs under the guard. Holds and drops nest; beyond four held at
@@ -389,5 +476,8 @@ enum appine_exit appine_interp_exec(struct appine_cpu *cpu, uint32_t insn);
 
 /* Fetch from cpu->pc and execute one instruction (Tier 0's single step) */
 enum appine_exit appine_interp_step(struct appine_cpu *cpu);
+
+/* Tier 0 run loop for callers already inside appine_guard_run. */
+enum appine_exit appine_cpu_run_unguarded(struct appine_cpu *cpu);
 
 #endif /* APPINE_ENGINE_INTERNAL_H */

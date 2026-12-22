@@ -350,6 +350,18 @@ pub(crate) fn trap_finish(tgid: Tid, step: u32) {
     trap(Trap::Finish, tgid);
 }
 
+/// Whether a test hook currently has a host-call panic armed ([`Trap::HostCall`]). Always false in
+/// builds without test hooks.
+#[inline]
+pub(crate) fn host_call_armed() -> bool {
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    {
+        ARMED[Trap::HostCall as usize].load(Ordering::Acquire) == HOST
+    }
+    #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+    false
+}
+
 /// Panics, once only, when a test hook has planted a bug on `at` for `id` (a tid, a pid or
 /// [`HOST`]). Does nothing in builds without test hooks.
 #[inline]
@@ -453,8 +465,10 @@ pub(crate) fn test_hook(
         }
         6 => {
             arm(Trap::HostCall, HOST);
-            // Make host threads waiting in Machine methods check again
+            // Make host threads waiting in Machine methods (including lock-free console reads)
+            // check again
             crate::kernel::request_wake();
+            cx.kr().wake_all_consoles();
         }
         7 if addr != 0 => {
             FINISH_STEP.store(addr as u32, Ordering::SeqCst);

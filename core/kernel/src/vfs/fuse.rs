@@ -1,4 +1,4 @@
-//! FUSE (Linux 6.1's `fs/fuse`, the kernel/fuse map): filesystems whose content a guest process
+//! FUSE (Linux 6.12's `fs/fuse`, the kernel/fuse map): filesystems whose content a guest process
 //! (the daemon: sshfs, rclone mount, any libfuse program) serves through `/dev/fuse`.
 //!
 //! Opening `/dev/fuse` gives a device file with no connection ([`DevFile`]); mount(2) of type
@@ -70,9 +70,9 @@ pub(crate) const SUPER_MAGIC: u64 = 0x6573_5546;
 /// `/dev/fuse`'s device number (misc 10:229).
 pub(crate) const DEV_RDEV: u64 = crate::vfs::dev::rdev(10, 229);
 
-/// The protocol version Linux 6.1 speaks (`FUSE_KERNEL_VERSION`, `FUSE_KERNEL_MINOR_VERSION`).
+/// The protocol version Linux 6.12 speaks (`FUSE_KERNEL_VERSION`, `FUSE_KERNEL_MINOR_VERSION`).
 const KERNEL_MAJOR: u32 = 7;
-const KERNEL_MINOR: u32 = 37;
+const KERNEL_MINOR: u32 = 41;
 /// The node id of an instance's root directory (`FUSE_ROOT_ID`).
 const ROOT_ID: u64 = 1;
 /// A read of the device must offer at least this much room (`FUSE_MIN_READ_BUFFER`).
@@ -126,28 +126,31 @@ pub(crate) mod op {
     pub const FALLOCATE: u32 = 43;
     pub const RENAME2: u32 = 45;
     pub const LSEEK: u32 = 46;
+    pub const STATX: u32 = 52;
 }
 
 /// `FUSE_INIT` flags.
 mod init {
-    pub const ATOMIC_O_TRUNC: u32 = 1 << 3;
-    pub const EXPORT_SUPPORT: u32 = 1 << 4;
-    pub const BIG_WRITES: u32 = 1 << 5;
-    pub const DONT_MASK: u32 = 1 << 6;
-    pub const AUTO_INVAL_DATA: u32 = 1 << 12;
-    pub const NO_OPEN_SUPPORT: u32 = 1 << 17;
-    pub const PARALLEL_DIROPS: u32 = 1 << 18;
-    pub const HANDLE_KILLPRIV: u32 = 1 << 19;
-    pub const MAX_PAGES: u32 = 1 << 22;
-    pub const NO_OPENDIR_SUPPORT: u32 = 1 << 24;
-    /// Descriptor writes go to the daemon, so no writeback cache is negotiated. No splice, readdirplus or
-    /// cache invalidation flags, and no `ASYNC_READ` (the kernel reads ahead in parallel with it,
+    pub const ATOMIC_O_TRUNC: u64 = 1 << 3;
+    pub const EXPORT_SUPPORT: u64 = 1 << 4;
+    pub const BIG_WRITES: u64 = 1 << 5;
+    pub const DONT_MASK: u64 = 1 << 6;
+    pub const AUTO_INVAL_DATA: u64 = 1 << 12;
+    pub const NO_OPEN_SUPPORT: u64 = 1 << 17;
+    pub const PARALLEL_DIROPS: u64 = 1 << 18;
+    pub const HANDLE_KILLPRIV: u64 = 1 << 19;
+    pub const MAX_PAGES: u64 = 1 << 22;
+    pub const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
+    pub const INIT_EXT: u64 = 1 << 30;
+    pub const HAS_EXPIRE_ONLY: u64 = 1 << 35;
+    /// Descriptor writes go to the daemon. Splice, readdirplus, writeback cache and passthrough
+    /// are unoffered, as is `ASYNC_READ` (the kernel reads ahead in parallel with it,
     /// which this one does not: sshfs leaves reading ahead to a kernel that offers it, and does it
     /// itself otherwise); locks are kept in the kernel (no `POSIX_LOCKS`, `FLOCK_LOCKS`).
     /// libfuse 3.17 ends the session when a filesystem wants a flag not offered, and some want
     /// `DONT_MASK` whatever is offered (fuse-overlayfs); `EXPORT_SUPPORT` only allows lookups of
     /// `.` and `..`, which are never sent.
-    pub const OFFERED: u32 = ATOMIC_O_TRUNC
+    pub const OFFERED: u64 = ATOMIC_O_TRUNC
         | EXPORT_SUPPORT
         | BIG_WRITES
         | DONT_MASK
@@ -156,7 +159,9 @@ mod init {
         | PARALLEL_DIROPS
         | HANDLE_KILLPRIV
         | MAX_PAGES
-        | NO_OPENDIR_SUPPORT;
+        | NO_OPENDIR_SUPPORT
+        | INIT_EXT
+        | HAS_EXPIRE_ONLY;
 }
 
 /// `FOPEN_*` flags of an open reply.
@@ -184,6 +189,7 @@ pub(crate) mod fattr {
 /// Notification codes (`enum fuse_notify_code`), in the `error` field of a message with
 /// `unique` 0.
 mod notify {
+    pub const EXPIRE_ONLY: u32 = 1;
     pub const POLL: i32 = 1;
     pub const INVAL_INODE: i32 = 2;
     pub const INVAL_ENTRY: i32 = 3;
@@ -264,6 +270,7 @@ pub(crate) struct Attr {
     pub size: u64,
     pub blocks: u64,
     pub atime_ns: i64,
+    pub btime_ns: Option<i64>,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
     pub mode: u32,
@@ -294,6 +301,7 @@ impl Attr {
             size,
             blocks,
             atime_ns: ns_time(atime, an),
+            btime_ns: None,
             mtime_ns: ns_time(mtime, mn),
             ctime_ns: ns_time(ctime, cn),
             mode,
@@ -324,6 +332,7 @@ impl Attr {
             rdev: self.rdev,
             size: self.size,
             atime_ns: self.atime_ns,
+            btime_ns: self.btime_ns,
             mtime_ns: self.mtime_ns,
             ctime_ns: self.ctime_ns,
             blocks: Some(self.blocks),
@@ -469,7 +478,7 @@ pub(crate) struct Conn {
     pub aborted: bool,
     /// What INIT negotiated: the daemon's minor version and the flags it accepted.
     pub minor: u32,
-    pub flags: u32,
+    pub flags: u64,
     /// The most data one write and one read request carry.
     pub max_write: u32,
     pub max_read: u32,
@@ -524,7 +533,8 @@ pub(crate) mod no {
     pub const INTERRUPT: u64 = 1 << 11;
     pub const LSEEK: u64 = 1 << 12;
     pub const FALLOCATE: u64 = 1 << 13;
-    pub const RENAME2: u64 = 1 << 14;
+    pub const STATX: u64 = 1 << 14;
+    pub const RENAME2: u64 = 1 << 15;
 }
 
 /// In-flight periodic background writeback state: clears `FillPages::bg_busy` and wakes
@@ -645,6 +655,10 @@ impl Conn {
         c.max_write = DEFAULT_MAX_PAGES * PAGE;
         c.host = Some(host);
         Ok(c)
+    }
+
+    fn supports_statx(&self) -> bool {
+        self.minor >= 39 && self.no & no::STATX == 0
     }
 
     /// The user namespace IDs in requests and replies are in.
@@ -775,12 +789,11 @@ impl Conn {
     /// The next forget message for a read of `len` bytes (6.1's `fuse_read_forget`): one
     /// `FUSE_FORGET`, or a `FUSE_BATCH_FORGET` of as many as fit when several are queued and the
     /// daemon speaks 7.16 or later. Neither is answered.
-    fn read_forget(&mut self, len: usize) -> Vec<u8> {
+    fn peek_forget(&self, len: usize) -> (Vec<u8>, usize) {
         let unique = self.next_unique;
-        self.next_unique += 2;
         if self.minor < 16 || self.forgets.len() == 1 {
-            let (nodeid, nlookup) = self.forgets.pop_front().unwrap();
-            return Args::default()
+            let (nodeid, nlookup) = self.forgets[0];
+            let message = Args::default()
                 .u32((IN_HEADER + 8) as u32)
                 .u32(op::FORGET)
                 .u64(unique)
@@ -789,6 +802,7 @@ impl Conn {
                 .u64(0)
                 .u64(nlookup)
                 .0;
+            return (message, 1);
         }
         let n = self.forgets.len().min((len - IN_HEADER - 8) / 16);
         let mut message = Args::default()
@@ -800,10 +814,110 @@ impl Conn {
             .u64(0)
             .u32(n as u32)
             .u32(0);
-        for (nodeid, nlookup) in self.forgets.drain(..n) {
+        for &(nodeid, nlookup) in self.forgets.iter().take(n) {
             message = message.u64(nodeid).u64(nlookup);
         }
-        message.0
+        (message.0, n)
+    }
+
+    /// Selects a message without consuming it. Stale interrupts are discarded. Oversized
+    /// requests are completed here, and `ended` records whether a foreground waiter needs waking.
+    fn stage_read(&mut self, len: usize, ended: &mut bool) -> Option<(Delivery, Vec<u8>)> {
+        while let Some(&unique) = self.interrupts.front() {
+            if matches!(
+                self.requests.get(&unique).map(|r| &r.state),
+                Some(ReqState::Sent)
+            ) {
+                let message = Args::default()
+                    .u32((IN_HEADER + 8) as u32)
+                    .u32(op::INTERRUPT)
+                    .u64(unique | INT_REQ_BIT)
+                    .u64(0)
+                    .u64(0)
+                    .u64(0)
+                    .u64(unique)
+                    .0;
+                return Some((Delivery::Interrupt(unique), message));
+            }
+            self.interrupts.pop_front();
+        }
+        loop {
+            // With both queues active, count only delivered messages toward the 16 forgets
+            // followed by 8 ordinary requests (6.1's fuse_dev_do_read).
+            let mut forget_batch = None;
+            if !self.forgets.is_empty() {
+                let batch = self.forget_batch - 1;
+                if self.pending.is_empty() || batch >= 0 {
+                    let (msg, count) = self.peek_forget(len);
+                    let item = Delivery::Forget {
+                        count,
+                        forget_batch: (!self.pending.is_empty()).then_some(batch),
+                    };
+                    return Some((item, msg));
+                }
+                forget_batch = Some(if batch <= -8 { 16 } else { batch });
+            }
+            let &unique = self.pending.front()?;
+            let r = self.requests.get_mut(&unique).expect("pending request");
+            if r.message.len() <= len {
+                return Some((
+                    Delivery::Request {
+                        unique,
+                        forget_batch,
+                    },
+                    r.message.clone(),
+                ));
+            }
+            self.pending.pop_front();
+            if r.background {
+                let r = self.requests.remove(&unique).unwrap();
+                self.note_request_done(&r.message);
+            } else {
+                let e = if r.message[4..8] == op::SETXATTR.to_le_bytes() {
+                    Errno::E2BIG
+                } else {
+                    Errno::EIO
+                };
+                r.state = ReqState::Done(Err(e));
+                *ended = true;
+            }
+        }
+    }
+
+    /// Commits a message returned by [`Self::stage_read`] once delivery succeeded. Returns whether
+    /// an interrupt was queued and readers need waking.
+    fn commit_read(&mut self, item: Delivery) -> bool {
+        match item {
+            Delivery::Interrupt(unique) => remove_queued(&mut self.interrupts, unique),
+            Delivery::Forget {
+                count,
+                forget_batch,
+            } => {
+                self.next_unique += 2;
+                let count = count.min(self.forgets.len());
+                self.forgets.drain(..count);
+                if let Some(batch) = forget_batch {
+                    self.forget_batch = batch;
+                }
+            }
+            Delivery::Request {
+                unique,
+                forget_batch,
+            } => {
+                remove_queued(&mut self.pending, unique);
+                if let Some(batch) = forget_batch {
+                    self.forget_batch = batch;
+                }
+                if let Some(r) = self.requests.get_mut(&unique) {
+                    r.state = ReqState::Sent;
+                    if r.interrupted && self.no & no::INTERRUPT == 0 {
+                        self.interrupts.push_back(unique);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The node ids requests still unanswered are about: the node of each, and the other
@@ -896,6 +1010,7 @@ impl Conn {
                 op::LSEEK => no::LSEEK,
                 op::FALLOCATE => no::FALLOCATE,
                 op::RENAME2 => no::RENAME2,
+                op::STATX => no::STATX,
                 _ => 0,
             };
         }
@@ -907,10 +1022,6 @@ impl Conn {
                 && matches!(opcode, op::RELEASE | op::RELEASEDIR)
             {
                 self.note_request_done(&r.message);
-            }
-            if opcode == op::INIT {
-                init_reply(self, reply);
-                return (true, None);
             }
             let writeback = removed.and_then(|r| r.writeback).map(|wb| (wb, reply));
             return (false, writeback);
@@ -931,56 +1042,73 @@ fn req_nodeids(message: &[u8]) -> (u64, Option<u64>) {
     (nodeid, other)
 }
 
-/// Queues `FUSE_INIT` on a new connection (6.1's `fuse_send_init`); nobody waits for it, and its
+/// Queues `FUSE_INIT` on a new connection (6.12's `fuse_send_init`); nobody waits for it, and its
 /// reply is taken by [`init_reply`].
 pub(crate) fn send_init(conn: &Rc<RefCell<Conn>>) {
     let args = Args::default()
         .u32(KERNEL_MAJOR)
         .u32(KERNEL_MINOR)
         .u32(DEFAULT_MAX_PAGES * PAGE)
-        .u32(init::OFFERED)
-        .u32(0)
+        .u32(init::OFFERED as u32)
+        .u32((init::OFFERED >> 32) as u32)
         .bytes(&[0; 44]);
     conn.borrow_mut()
         .queue(op::INIT, 0, None, &args.0, (true, false));
     request_wake_object(readers(conn));
 }
 
-/// The INIT reply arrived (6.1's `process_init_reply`): an error or another major version
-/// refuses the connection; otherwise the accepted flags, the write size and the pages per request
-/// are taken. Requests waiting for INIT go on.
-fn init_reply(c: &mut Conn, reply: Result<Vec<u8>, Errno>) {
-    let parsed = reply.and_then(|r| {
-        let mut f = Fields::new(&r);
-        let (major, minor) = (f.u32()?, f.u32()?);
-        if major != KERNEL_MAJOR {
-            return Err(Errno::EPROTO);
-        }
-        // Old daemons send a shorter reply; what is missing counts as 0
-        let mut tail = r.get(8..).unwrap_or_default().to_vec();
-        tail.resize(56, 0);
-        let mut f = Fields::new(&tail);
-        let (_readahead, flags) = (f.u32()?, f.u32()?);
-        let (_max_background, _congestion) = (f.u16()?, f.u16()?);
-        let (max_write, _time_gran, max_pages) = (f.u32()?, f.u32()?, f.u16()?);
-        Ok((minor, flags, max_write, max_pages))
-    });
-    match parsed {
-        Ok((minor, flags, max_write, max_pages)) => {
-            let flags = flags & init::OFFERED;
-            let pages = if flags & init::MAX_PAGES != 0 {
-                u32::from(max_pages).clamp(1, MAX_MAX_PAGES)
-            } else {
-                DEFAULT_MAX_PAGES
-            };
-            c.minor = minor;
-            c.flags = flags;
-            c.max_write = max_write.max(PAGE).min(pages * PAGE);
-            c.max_read = c.opts.max_read.min(pages * PAGE).max(PAGE);
-            c.state = InitState::Ready;
-        }
-        Err(_) => c.state = InitState::Refused,
+/// Linux 6.12 reads the upper flag word only when the daemon returns FUSE_INIT_EXT.
+fn negotiate_init_flags(offered: u64, low: u32, high: u32) -> u64 {
+    let mut flags = u64::from(low);
+    if flags & init::INIT_EXT != 0 {
+        flags |= u64::from(high) << 32;
     }
+    flags & offered
+}
+
+/// Completes INIT and returns the daemon's write result. A well-framed error or
+/// incompatible major still counts as a successful write to the device.
+fn init_reply(c: &mut Conn, error: i32, body: &[u8]) -> Result<(), Errno> {
+    c.state = InitState::Refused;
+    // Linux copies the variable-length reply into a zeroed struct fuse_init_out.
+    let mut out = [0; 64];
+    if body.len() > out.len() || (error != 0 && !body.is_empty()) {
+        return Err(Errno::EINVAL);
+    }
+    out[..body.len()].copy_from_slice(body);
+    let mut f = Fields::new(&out);
+    if error != 0 || f.u32()? != KERNEL_MAJOR {
+        return Ok(());
+    }
+    let minor = f.u32()?;
+    f.u32()?; // max_readahead
+    let low = f.u32()?;
+    f.take(4)?; // max_background, congestion_threshold
+    let max_write = f.u32()?;
+    f.u32()?; // time_gran
+    let max_pages = f.u16()?;
+    f.u16()?; // map_alignment
+    let high = f.u32()?;
+    let flags = if minor >= 6 {
+        negotiate_init_flags(init::OFFERED, low, high)
+    } else {
+        0
+    };
+    let pages = if flags & init::MAX_PAGES != 0 {
+        u32::from(max_pages).clamp(1, MAX_MAX_PAGES)
+    } else {
+        DEFAULT_MAX_PAGES
+    };
+    c.minor = minor;
+    c.flags = flags;
+    c.max_write = if minor < 5 {
+        PAGE
+    } else {
+        max_write.clamp(PAGE, pages * PAGE)
+    };
+    c.max_read = c.opts.max_read.clamp(PAGE, pages * PAGE);
+    c.state = InitState::Ready;
+    Ok(())
 }
 
 /// Whether INIT accepted `O_TRUNC` in open requests (`FUSE_ATOMIC_O_TRUNC`).
@@ -992,6 +1120,12 @@ pub(crate) fn atomic_o_trunc(c: &Conn) -> bool {
 /// unmasked, with the umask beside it.
 pub(crate) fn dont_mask(c: &Conn) -> bool {
     c.flags & init::DONT_MASK != 0
+}
+
+/// Whether the daemon clears set-id bits and file capabilities itself on writes, truncation and
+/// ownership changes (`FUSE_HANDLE_KILLPRIV`).
+pub(crate) fn handle_killpriv(c: &Conn) -> bool {
+    c.flags & init::HANDLE_KILLPRIV != 0
 }
 
 // ---- Making requests ----
@@ -1272,17 +1406,47 @@ fn dev_conn(file: &crate::fd::FileRef) -> Result<Rc<RefCell<Conn>>, Errno> {
     }
 }
 
-/// read(2) on the device (6.1's `fuse_dev_do_read`): takes the next interrupt or request, waiting
-/// for one unless nonblocking. The buffer must hold at least 8 KiB and a whole write request
-/// (EINVAL); a request that does not fit ends with EIO (E2BIG for SETXATTR) and the next one is
-/// taken. A request whose caller was interrupted before it was read is followed by its
-/// interrupt. An aborted connection is ENODEV.
+enum Delivery {
+    Interrupt(u64),
+    Forget {
+        count: usize,
+        forget_batch: Option<i32>,
+    },
+    Request {
+        unique: u64,
+        forget_batch: Option<i32>,
+    },
+}
+
+fn remove_queued(queue: &mut VecDeque<u64>, unique: u64) {
+    if queue.front() == Some(&unique) {
+        queue.pop_front();
+    } else {
+        queue.retain(|&u| u != unique);
+    }
+}
+
+/// Reads the next whole device message into a kernel buffer.
 pub(crate) fn dev_read(
     cx: &mut Cx<'_>,
     file: &crate::fd::FileRef,
     len: usize,
     nonblock: bool,
 ) -> Result<Vec<u8>, Errno> {
+    dev_read_with(cx, file, len, nonblock, |_, msg| Ok(msg))
+}
+
+/// Reads one whole message (6.1's `fuse_dev_do_read`). The buffer must hold at least 8 KiB
+/// and a full write request. Oversized requests end with EIO (E2BIG for SETXATTR).
+/// The delivery callback runs under the BKL with the connection unborrowed. It must retain
+/// the BKL so another reader cannot take the same message before delivery commits.
+pub(crate) fn dev_read_with<T>(
+    cx: &mut Cx<'_>,
+    file: &crate::fd::FileRef,
+    len: usize,
+    nonblock: bool,
+    deliver: impl FnOnce(&mut Cx<'_>, Vec<u8>) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     let conn = dev_conn(file)?;
     {
         let c = conn.borrow();
@@ -1292,82 +1456,26 @@ pub(crate) fn dev_read(
         }
     }
     loop {
-        {
-            let mut guard = conn.borrow_mut();
-            let c = &mut *guard;
+        let mut ended = false;
+        let staged = {
+            let mut c = conn.borrow_mut();
             if c.aborted {
                 return Err(Errno::ENODEV);
             }
-            while let Some(unique) = c.interrupts.pop_front() {
-                // Only for a request still held by the daemon
-                if matches!(
-                    c.requests.get(&unique).map(|r| &r.state),
-                    Some(ReqState::Sent)
-                ) {
-                    let message = Args::default()
-                        .u32((IN_HEADER + 8) as u32)
-                        .u32(op::INTERRUPT)
-                        .u64(unique | INT_REQ_BIT)
-                        .u64(0)
-                        .u64(0)
-                        .u64(0)
-                        .u64(unique)
-                        .0;
-                    return Ok(message);
-                }
+            c.stage_read(len, &mut ended)
+        };
+        if ended {
+            request_wake_object(answers(&conn));
+        }
+        if let Some((item, message)) = staged {
+            let out = deliver(cx, message)?;
+            if conn.borrow_mut().commit_read(item) {
+                request_wake_object(readers(&conn));
             }
-            // Forgets go first while nothing is pending, else up to 16 between requests and then
-            // 8 requests in a row (6.1's fuse_dev_do_read)
-            if !c.forgets.is_empty() {
-                if c.pending.is_empty() || {
-                    c.forget_batch -= 1;
-                    c.forget_batch >= 0
-                } {
-                    return Ok(c.read_forget(len));
-                }
-                if c.forget_batch <= -8 {
-                    c.forget_batch = 16;
-                }
-            }
-            let mut ended = false;
-            while let Some(unique) = c.pending.pop_front() {
-                let r = c.requests.get_mut(&unique).expect("pending request");
-                // A request the buffer cannot hold ends with EIO (E2BIG for a SETXATTR, whose
-                // value may be too large), and the read goes on with the next one
-                if r.message.len() > len {
-                    if r.background {
-                        if let Some(r) = c.requests.remove(&unique) {
-                            c.note_request_done(&r.message);
-                        }
-                        continue;
-                    }
-                    let opcode = u32::from_le_bytes(r.message[4..8].try_into().unwrap());
-                    let e = if opcode == op::SETXATTR {
-                        Errno::E2BIG
-                    } else {
-                        Errno::EIO
-                    };
-                    r.state = ReqState::Done(Err(e));
-                    ended = true;
-                    continue;
-                }
-                r.state = ReqState::Sent;
-                let message = r.message.clone();
-                // Its caller was interrupted while it waited to be read: the interrupt follows it
-                if r.interrupted && c.no & no::INTERRUPT == 0 {
-                    c.interrupts.push_back(unique);
-                }
-                if ended {
-                    drop(guard);
-                    request_wake_object(answers(&conn));
-                }
-                return Ok(message);
-            }
-            if ended {
-                drop(guard);
-                request_wake_object(answers(&conn));
-                continue;
-            }
+            return Ok(out);
+        }
+        if ended {
+            continue;
         }
         if nonblock {
             return Err(Errno::EAGAIN);
@@ -1379,10 +1487,12 @@ pub(crate) fn dev_read(
     }
 }
 
-/// write(2) on the device (6.1's `fuse_dev_do_write`): a reply or a notification. The header's
+/// write(2) on the device (6.12's `fuse_dev_do_write`): a reply or a notification. The header's
 /// length must be the write's, an error must come alone and be a negative errno below 512
-/// (EINVAL); a reply to no request the daemon holds is ENOENT. ENOSYS replies mark the operation
-/// as not implemented ([`no`]); an interrupt answered with EAGAIN is queued again.
+/// (EINVAL); a reply to no request the daemon holds is ENOENT. An INIT reply with oversized
+/// payload or a payload-bearing error still consumes INIT and refuses the connection (EINVAL).
+/// ENOSYS replies mark the operation as not implemented ([`no`]); an interrupt answered with
+/// EAGAIN is queued again.
 pub(crate) fn dev_write(
     cx: &mut Cx<'_>,
     vfs: &super::Vfs,
@@ -1406,19 +1516,34 @@ pub(crate) fn dev_write(
         notification(cx, vfs, &conn, error, body)?;
         return Ok(len);
     }
-    if error > 0 || error <= -512 || (error != 0 && !body.is_empty()) {
+    if error > 0 || error <= -512 {
         return Err(Errno::EINVAL);
     }
     let mut c = conn.borrow_mut();
+    let orig = unique & !INT_REQ_BIT;
+    let sent = c
+        .requests
+        .get(&orig)
+        .filter(|r| matches!(r.state, ReqState::Sent))
+        .map(|r| {
+            (
+                u32::from_le_bytes(r.message[4..8].try_into().unwrap()),
+                r.background,
+            )
+        });
+    if matches!(sent, Some((op::INIT, _))) && unique & INT_REQ_BIT == 0 {
+        c.requests.remove(&unique);
+        let result = init_reply(&mut c, error, body);
+        drop(c);
+        request_wake_object(answers(&conn));
+        return result.map(|()| len);
+    }
+    if error != 0 && !body.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    sent.ok_or(Errno::ENOENT)?;
     // An interrupt's reply: only a header, for a request the daemon holds
     if unique & INT_REQ_BIT != 0 {
-        let orig = unique & !INT_REQ_BIT;
-        if !matches!(
-            c.requests.get(&orig).map(|r| &r.state),
-            Some(ReqState::Sent)
-        ) {
-            return Err(Errno::ENOENT);
-        }
         if !body.is_empty() {
             return Err(Errno::EINVAL);
         }
@@ -1430,12 +1555,6 @@ pub(crate) fn dev_write(
             request_wake_object(readers(&conn));
         }
         return Ok(len);
-    }
-    if !matches!(
-        c.requests.get(&unique).map(|r| &r.state),
-        Some(ReqState::Sent)
-    ) {
-        return Err(Errno::ENOENT);
     }
     let reply = if error == 0 {
         Ok(body.to_vec())
@@ -1721,12 +1840,18 @@ fn notification(
                 f.u64()?;
             }
             let namelen = f.u32()? as usize;
-            f.u32()?;
+            let flags = f.u32()?;
             let name = f.rest().get(..namelen).ok_or(Errno::EINVAL)?;
             if namelen > NAME_MAX || f.rest().get(namelen) != Some(&0) {
                 return Err(Errno::EINVAL);
             }
-            vfs.fuse_mut().invalidate_entry(dev, parent, name);
+            let mut nodes = vfs.fuse_mut();
+            if code == notify::INVAL_ENTRY && flags & notify::EXPIRE_ONLY != 0 {
+                return nodes.expire_entry(dev, parent, name);
+            }
+            if let Some((dir, child)) = nodes.invalidate_entry(dev, parent, name) {
+                crate::syscall::dentry_unlinked(cx.kr(), key(child), key(dir), name);
+            }
             Ok(())
         }
         notify::STORE => {
@@ -1739,19 +1864,25 @@ fn notification(
                 return Err(Errno::EINVAL);
             }
             let end = offset.checked_add(u64::from(size)).ok_or(Errno::EINVAL)?;
-            let pages = {
-                let mut nodes = vfs.fuse_mut();
+            let (id, pages) = {
+                let nodes = vfs.fuse();
                 let id = *nodes.by_nodeid.get(&(dev, nodeid)).ok_or(Errno::ENOENT)?;
-                let n = nodes.nodes.get_mut(&id).ok_or(Errno::ENOENT)?;
-                if end > n.attr.size {
+                let n = nodes.nodes.get(&id).ok_or(Errno::ENOENT)?;
+                (id, n.pages.upgrade())
+            };
+            let inval_code = match &pages {
+                Some(pages) => pages.notify_store(offset, data)?,
+                None => false,
+            };
+            {
+                let mut nodes = vfs.fuse_mut();
+                if let Some(n) = nodes.nodes.get_mut(&id)
+                    && end > n.attr.size
+                {
                     n.attr.size = end;
                 }
-                n.pages.upgrade()
-            };
-            if let Some(pages) = pages
-                && size > 0
-                && pages.notify_store(offset, data)?
-            {
+            }
+            if inval_code && let Some(pages) = pages {
                 use appine_engine::PAGE_SIZE;
                 let lo = offset / PAGE_SIZE;
                 let hi = end.div_ceil(PAGE_SIZE);
@@ -1866,6 +1997,9 @@ pub(crate) struct Node {
     sock_pin: Weak<RefCell<crate::net::Socket>>,
     /// True once `unlink`, `rmdir`, or an overwriting `rename` removed the node's last link.
     pub unlinked: bool,
+    /// Linux's `S_NOSEC`: confirmed to carry no `security.capability` xattr until `setxattr`
+    /// installs one, avoiding repeated `FUSE_GETXATTR` probes on writes when `!HANDLE_KILLPRIV`.
+    pub no_sec: bool,
     /// When it was last entered ([`Fuses::clock`]): the oldest go first.
     seen: u64,
 }
@@ -1942,6 +2076,7 @@ impl Fuses {
                 path_pin: Weak::new(),
                 sock_pin: Weak::new(),
                 unlinked: false,
+                no_sec: false,
                 seen: 0,
             },
         );
@@ -2097,6 +2232,7 @@ impl Fuses {
                         path_pin: Weak::new(),
                         sock_pin: Weak::new(),
                         unlinked: false,
+                        no_sec: false,
                         seen: 0,
                     },
                 );
@@ -2135,7 +2271,7 @@ impl Fuses {
     }
 
     /// Forgets the nodes nothing uses (Linux evicting unused inodes), giving their lookups back to
-    /// their daemons (`FUSE_FORGET`, [`Conn::read_forget`]); returns how many went. Kept are
+    /// their daemons (`FUSE_FORGET`, [`Conn::peek_forget`]); returns how many went. Kept are
     /// those in `keep` (what processes' roots, cwds and open files, mounts, inotify watches and
     /// running programs are), roots, nodes with an O_PATH pin, an open handle or a request in
     /// flight, and the directories any of these or any remaining node lies in. Doomed nodes
@@ -2456,13 +2592,29 @@ impl Fuses {
         }
     }
 
-    /// The daemon invalidated `name` in directory node id `parent` (`FUSE_NOTIFY_INVAL_ENTRY`,
-    /// `FUSE_NOTIFY_DELETE`).
-    fn invalidate_entry(&mut self, dev: u64, parent: u64, name: &[u8]) {
-        if let Some(&id) = self.by_nodeid.get(&(dev, parent)) {
-            self.forget_child(id, name);
-            self.stale(id);
-        }
+    /// Expire the lookup while retaining the dentry and its open descriptions.
+    fn expire_entry(&mut self, dev: u64, parent: u64, name: &[u8]) -> Result<(), Errno> {
+        let dir = *self.by_nodeid.get(&(dev, parent)).ok_or(Errno::ENOENT)?;
+        self.stale(dir);
+        let (_, until, token) = self
+            .nodes
+            .get_mut(&dir)
+            .unwrap()
+            .children
+            .get_mut(name)
+            .ok_or(Errno::ENOENT)?;
+        *until = None;
+        *token = 0;
+        Ok(())
+    }
+
+    /// Drop the cached entry and identify the dentry disconnected by the notification.
+    fn invalidate_entry(&mut self, dev: u64, parent: u64, name: &[u8]) -> Option<(FuseId, FuseId)> {
+        let dir = *self.by_nodeid.get(&(dev, parent))?;
+        let child = self.node(dir).children.get(name).and_then(|e| e.0);
+        self.forget_child(dir, name);
+        self.stale(dir);
+        child.map(|id| (dir, id))
     }
 }
 
@@ -2503,6 +2655,66 @@ pub(crate) fn attr_out(reply: &[u8], ns: &UserNs) -> Result<(Attr, Option<Instan
     Ok((Attr::parse(&mut f, ns)?, deadline(valid, nsec)))
 }
 
+pub(crate) const STATX_BTIME: u32 = 0x800;
+
+/// Decode the validity header and the fixed-size fuse_statx payload.
+fn statx_out(reply: &[u8], ns: &UserNs) -> Result<(Attr, Option<Instant>), Errno> {
+    if reply.len() != 32 + 256 {
+        return Err(Errno::EIO);
+    }
+    let mut f = Fields::new(reply);
+    let (valid, nsec) = (f.u64()?, f.u32()?);
+    if nsec >= 1_000_000_000 {
+        return Err(Errno::EIO);
+    }
+    f.take(20)?; // flags and spare words
+    let (mask, blksize) = (f.u32()?, f.u32()?);
+    f.u64()?; // attributes
+    let (nlink, uid, gid, mode) = (f.u32()?, f.u32()?, f.u32()?, u32::from(f.u16()?));
+    if !valid_type(mode) {
+        return Err(Errno::EIO);
+    }
+    f.u16()?;
+    let (ino, size, blocks) = (f.u64()?, f.u64()?, f.u64()?);
+    f.u64()?; // attributes_mask
+    let mut time = || -> Result<i64, Errno> {
+        let (sec, ns) = (f.u64()? as i64, f.u32()?);
+        f.u32()?;
+        if ns >= 1_000_000_000 {
+            return Err(Errno::EIO);
+        }
+        Ok((i128::from(sec) * 1_000_000_000 + i128::from(ns))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+    };
+    let (atime_ns, birth, ctime_ns, mtime_ns) = (time()?, time()?, time()?, time()?);
+    Ok((
+        Attr {
+            ino,
+            size,
+            blocks,
+            mode,
+            nlink,
+            blksize,
+            atime_ns,
+            ctime_ns,
+            mtime_ns,
+            btime_ns: (mask & STATX_BTIME != 0).then_some(birth),
+            uid: ns
+                .uid_map
+                .borrow()
+                .down(uid)
+                .unwrap_or(crate::cred::OVERFLOW_ID),
+            gid: ns
+                .gid_map
+                .borrow()
+                .down(gid)
+                .unwrap_or(crate::cred::OVERFLOW_ID),
+            rdev: crate::vfs::dev::rdev(f.u32()?, f.u32()?),
+        },
+        deadline(valid, nsec),
+    ))
+}
+
 // ---- Retrying a syscall for what the cache lacks ----
 
 /// A query a walk could not answer from the cache.
@@ -2518,12 +2730,20 @@ pub(crate) enum Query {
         names: Vec<Vec<u8>>,
     },
     Getattr(FuseId, Option<u64>),
+    Statx(FuseId, Option<u64>, u32),
     Readlink(FuseId),
     /// A program to execute, read whole ([`program`]).
     Program(FuseId),
+    /// `security.capability` xattr of a program being executed ([`file_caps`]).
+    FileCaps(FuseId),
 }
 
+type CachedFileCaps = (FuseId, Result<Option<Vec<u8>>, Errno>);
+
 thread_local! {
+    /// A completed statx survives its syscall replay, including zero-validity replies.
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
+    static STATX_REPLY: std::cell::Cell<Option<(u64, FuseId, Attr)>> = const { std::cell::Cell::new(None) };
     /// The syscall this thread is in ([`token`]).
     #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
     static TOKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -2540,6 +2760,11 @@ thread_local! {
     /// dropped when the next syscall starts.
     #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
     static PROGRAMS: std::cell::RefCell<Vec<(FuseId, std::fs::File)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// `security.capability` xattrs fetched during execve in this syscall: dropped when the next
+    /// syscall starts.
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
+    static FILE_CAPS: std::cell::RefCell<Vec<CachedFileCaps>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2579,6 +2804,21 @@ pub(crate) fn program(id: FuseId) -> Option<std::fs::File> {
     })
 }
 
+/// The raw `security.capability` xattr of FUSE node `id` for execve, when this syscall has read
+/// it ([`Query::FileCaps`]). Returns `Ok(None)` immediately when the daemon does not support
+/// `FUSE_GETXATTR`.
+pub(crate) fn file_caps(vfs: &super::Vfs, id: FuseId) -> Result<Option<Vec<u8>>, Errno> {
+    if vfs.fuse().conn_of(id)?.borrow().no & no::GETXATTR != 0 {
+        return Ok(None);
+    }
+    if let Some(res) =
+        FILE_CAPS.with_borrow(|c| c.iter().find(|(i, _)| *i == id).map(|(_, r)| r.clone()))
+    {
+        return res;
+    }
+    Err(need(Query::FileCaps(id)))
+}
+
 /// The number of the syscall this thread is handling: what a request brings back during it is
 /// usable until it ends, whatever its validity.
 pub(crate) fn token() -> u64 {
@@ -2595,6 +2835,9 @@ pub(crate) fn new_syscall() {
     }
     if PROGRAMS.with_borrow(|p| !p.is_empty()) {
         PROGRAMS.with_borrow_mut(Vec::clear);
+    }
+    if FILE_CAPS.with_borrow(|c| !c.is_empty()) {
+        FILE_CAPS.with_borrow_mut(Vec::clear);
     }
 }
 
@@ -2704,6 +2947,11 @@ pub(crate) fn serve(
             Ok(())
         }
         Query::Getattr(id, fh) => getattr(cx, &vfs, id, fh, false).map(|_| ()),
+        Query::Statx(id, fh, mask) => {
+            let attr = fetch_statx(cx, &vfs, id, fh, mask)?;
+            STATX_REPLY.set(Some((token(), id, attr)));
+            Ok(())
+        }
         Query::Program(id) => {
             use crate::fd::oflags;
             let h = open(cx, &vfs, id, oflags::O_RDONLY | oflags::O_LARGEFILE, false)?;
@@ -2712,6 +2960,23 @@ pub(crate) fn serve(
             let copy = snapshot(cx, (&h.conn, h.nodeid, h.fh, h.flags), 0, size)?;
             drop(h);
             PROGRAMS.with_borrow_mut(|p| p.push((id, copy)));
+            Ok(())
+        }
+        Query::FileCaps(id) => {
+            let res = match getxattr(cx, &vfs, id, Some(crate::cred::XATTR_NAME_CAPS), 64) {
+                Ok(Ok(v)) => Ok(Some(v)),
+                Ok(Err(_)) => Err(Errno::EINVAL),
+                Err(Errno::ENODATA | Errno::EOPNOTSUPP) => {
+                    if let Some(n) = vfs.fuse_mut().get_mut(id) {
+                        n.no_sec = true;
+                    }
+                    Ok(None)
+                }
+                Err(Errno::ERANGE) => Err(Errno::EINVAL),
+                Err(Errno::EINTR) => return Err(Errno::EINTR),
+                Err(e) => Err(e),
+            };
+            FILE_CAPS.with_borrow_mut(|c| c.push((id, res)));
             Ok(())
         }
         Query::Readlink(id) => {
@@ -2834,19 +3099,55 @@ fn getattr_inner(
         &args.0,
         forced,
     )?;
-    let (ns, auto_inval) = {
-        let c = conn.borrow();
-        (c.user_ns.clone(), c.flags & init::AUTO_INVAL_DATA != 0)
-    };
-    let (attr, until) = attr_out(&reply, &ns)?;
+    let (attr, until) = attr_out(&reply, conn.borrow().user_ns())?;
+    let invalidate = auto_inval_check && conn.borrow().flags & init::AUTO_INVAL_DATA != 0;
+    update_attr(cx, vfs, id, attr, until, invalidate)
+}
+
+fn fetch_statx(
+    cx: &mut Cx<'_>,
+    vfs: &super::Vfs,
+    id: FuseId,
+    fh: Option<u64>,
+    mask: u32,
+) -> Result<Attr, Errno> {
+    let (conn, nodeid) = target(vfs, id)?;
+    wait_init(cx, &conn, false)?;
+    if mask & STATX_BTIME != 0 && conn.borrow().supports_statx() {
+        let args = Args::default()
+            .u32(u32::from(fh.is_some()))
+            .u32(0)
+            .u64(fh.unwrap_or(0))
+            .u32(0)
+            .u32(mask);
+        match call(cx, &conn, op::STATX, nodeid, &args.0) {
+            Ok(reply) => {
+                let (attr, until) = statx_out(&reply, conn.borrow().user_ns())?;
+                let invalidate = conn.borrow().flags & init::AUTO_INVAL_DATA != 0;
+                return update_attr(cx, vfs, id, attr, until, invalidate);
+            }
+            Err(Errno::ENOSYS) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    getattr(cx, vfs, id, fh, false)
+}
+
+fn update_attr(
+    cx: &Cx<'_>,
+    vfs: &super::Vfs,
+    id: FuseId,
+    attr: Attr,
+    until: Option<Instant>,
+    invalidate: bool,
+) -> Result<Attr, Errno> {
     let (res, inval_pages) = {
         let mut f = vfs.fuse_mut();
         let n = f.get(id).ok_or(Errno::ENOTCONN)?;
         if (attr.mode ^ n.attr.mode) & mode::S_IFMT != 0 {
             return Err(Errno::EIO);
         }
-        let inval = (auto_inval_check
-            && auto_inval
+        let inval = (invalidate
             && n.attr_seen
             && (attr.size != n.attr.size || attr.mtime_ns != n.attr.mtime_ns))
             .then(|| n.pages.upgrade())
@@ -2873,6 +3174,32 @@ pub(crate) fn cached_attr_fh(vfs: &super::Vfs, id: FuseId, fh: Option<u64>) -> R
         Some(a) => Ok(*a),
         None => Err(need(Query::Getattr(id, fh))),
     }
+}
+
+pub(crate) fn cached_statx(
+    vfs: &super::Vfs,
+    id: FuseId,
+    fh: Option<u64>,
+    mask: u32,
+    force: bool,
+) -> Result<Attr, Errno> {
+    if let Some((syscall, reply_id, attr)) = STATX_REPLY.get()
+        && syscall == token()
+        && reply_id == id
+    {
+        return Ok(attr);
+    }
+    let nodes = vfs.fuse();
+    let node = nodes.get(id).ok_or(Errno::ENOTCONN)?;
+    if !force
+        && let Some(attr) = node.fresh_attr()
+        && (mask & STATX_BTIME == 0
+            || attr.btime_ns.is_some()
+            || !nodes.conn_of(id)?.borrow().supports_statx())
+    {
+        return Ok(*attr);
+    }
+    Err(need(Query::Statx(id, fh, mask)))
 }
 
 // ---- Open files ----
@@ -2941,6 +3268,7 @@ impl Drop for Handle {
         };
         if !r.send() {
             RELEASED.with(|q| q.borrow_mut().0.push(r));
+            crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::FUSE_RELEASED);
         }
     }
 }
@@ -2999,9 +3327,11 @@ thread_local! {
 /// thread exit, with the BKL held and no connection borrowed.
 pub(crate) fn flush_released() {
     let queued = RELEASED.with(|q| std::mem::take(&mut q.borrow_mut().0));
+    crate::syscall::tl_sweep::clear(crate::syscall::tl_sweep::FUSE_RELEASED);
     for r in queued {
         if !r.send() {
             RELEASED.with(|q| q.borrow_mut().0.push(r));
+            crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::FUSE_RELEASED);
         }
     }
 }
@@ -3141,8 +3471,8 @@ pub(crate) fn write(
 }
 
 /// The entries of directory handle `h` from the daemon (`FUSE_READDIR`, a page at a time from the
-/// offset the last entry gave until an empty reply): name, inode number and type bits, as the
-/// daemon lists them (its `.` and `..` included).
+/// offset the last entry gave until an empty reply or a page with no complete entry): name, inode
+/// number and type bits, as the daemon lists them (its `.` and `..` included).
 pub(crate) fn readdir(
     cx: &mut Cx<'_>,
     h: (&Rc<RefCell<Conn>>, u64, u64, u32),
@@ -3164,14 +3494,21 @@ pub(crate) fn readdir(
             return Ok(out);
         }
         let mut at = 0;
-        // struct fuse_dirent: ino, off, namelen, type, name padded to 8 bytes
-        while reply.len() - at >= 24 {
-            let mut f = Fields::new(&reply[at..]);
+        let mut parsed = 0usize;
+        // struct fuse_dirent: ino, off, namelen, type, name padded to 8 bytes (Linux parse_dirfile)
+        while let Some(rest) = reply.get(at..)
+            && rest.len() >= 24
+        {
+            let mut f = Fields::new(rest);
             let (ino, off, namelen, ty) = (f.u64()?, f.u64()?, f.u32()? as usize, f.u32()?);
             if namelen == 0 || namelen > NAME_MAX {
                 return Err(Errno::EIO);
             }
-            let name = f.rest().get(..namelen).ok_or(Errno::EIO)?;
+            let rec_len = (24 + namelen).next_multiple_of(8);
+            if rec_len > rest.len() {
+                break;
+            }
+            let name = &f.rest()[..namelen];
             if name.contains(&b'/') {
                 return Err(Errno::EIO);
             }
@@ -3181,7 +3518,11 @@ pub(crate) fn readdir(
                 mode: (ty & 0xf) << 12,
             });
             offset = off;
-            at += (24 + namelen).next_multiple_of(8);
+            at += rec_len;
+            parsed += 1;
+        }
+        if parsed == 0 {
+            return Ok(out);
         }
     }
 }
@@ -3374,6 +3715,174 @@ pub(crate) mod tests {
         Conn::new(0x30, opts, &Cred::root(), crate::pidns::PidNs::init())
     }
 
+    fn device(c: &Rc<RefCell<Conn>>) -> crate::fd::FileRef {
+        use crate::fd::{FileKind, OpenFile, oflags};
+        let mut dev = DevFile::new(&Cred::root(), 1);
+        dev.attach(c);
+        OpenFile::new(FileKind::FuseDev(dev), oflags::O_RDWR | oflags::O_NONBLOCK)
+    }
+
+    fn test_device() -> (Rc<RefCell<Conn>>, crate::fd::FileRef) {
+        let c = Rc::new(RefCell::new(conn(Options::default())));
+        let file = device(&c);
+        (c, file)
+    }
+
+    fn with_read_cx<T>(run: impl FnOnce(&mut Cx<'_>) -> T) -> T {
+        use crate::kernel::{Kernel, Shared};
+        let mut kernel = Kernel::new(crate::process::Tier::Interpreter);
+        let (proc, _, _cpu) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        let shared = std::sync::Arc::new(Shared::new(kernel));
+        let k = shared.lock();
+        let task = k.tasks[&proc.pid].clone();
+        let mut state = task.state.borrow_mut();
+        run(&mut Cx::new(&shared, k, &task, &mut state))
+    }
+
+    /// One interrupted foreground write, with a forget due after the next ordinary request.
+    pub(crate) fn read_device_fixture() -> (crate::fd::FileRef, Vec<u8>) {
+        let (c, file) = test_device();
+        let mut c = c.borrow_mut();
+        let mut args = vec![0; 40];
+        args[16..20].copy_from_slice(&PAGE.to_le_bytes());
+        args.extend((0..PAGE).map(|i| i as u8));
+        let unique = c.queue(op::WRITE, 3, None, &args, (false, false));
+        c.forgets.push_back((7, 1));
+        c.forget_batch = 0;
+        let req = c.requests.get_mut(&unique).unwrap();
+        req.interrupted = true;
+        (file, req.message.clone())
+    }
+
+    /// Captures the staged bytes so the retry can check the complete wire message.
+    fn reject_read(cx: &mut Cx<'_>, file: &crate::fd::FileRef) -> Vec<u8> {
+        let mut staged = Vec::new();
+        let result = dev_read_with(cx, file, MIN_READ_BUFFER, true, |_, msg| {
+            staged = msg;
+            Err::<(), _>(Errno::EFAULT)
+        });
+        assert_eq!(result, Err(Errno::EFAULT));
+        staged
+    }
+
+    #[test]
+    fn failed_device_reads_keep_requests_and_live_interrupts_in_order() {
+        with_read_cx(|cx| {
+            let (c, file) = test_device();
+            let first = c
+                .borrow_mut()
+                .queue(op::GETATTR, 3, None, &[], (false, false));
+            let second = c
+                .borrow_mut()
+                .queue(op::GETATTR, 4, None, &[], (false, false));
+            c.borrow_mut()
+                .requests
+                .get_mut(&second)
+                .unwrap()
+                .interrupted = true;
+            for unique in [first, second] {
+                let msg = reject_read(cx, &file);
+                {
+                    let c = c.borrow();
+                    assert_eq!(c.pending.front(), Some(&unique));
+                    assert!(matches!(c.requests[&unique].state, ReqState::Pending));
+                    assert!(c.interrupts.is_empty());
+                    assert_eq!(msg, c.requests[&unique].message);
+                }
+                assert_eq!(dev_read(cx, &file, MIN_READ_BUFFER, true), Ok(msg));
+                assert!(matches!(c.borrow().requests[&unique].state, ReqState::Sent));
+            }
+            assert!(c.borrow().pending.is_empty());
+            assert_eq!(c.borrow().interrupts, [second]);
+            // A stale interrupt is discarded even when the following live one faults.
+            c.borrow_mut().interrupts.push_front(0);
+            let interrupt = reject_read(cx, &file);
+            assert_eq!(c.borrow().interrupts, [second]);
+            assert_eq!(&interrupt[4..8], &op::INTERRUPT.to_le_bytes());
+            assert_eq!(&interrupt[8..16], &(second | INT_REQ_BIT).to_le_bytes());
+            assert_eq!(&interrupt[40..], &second.to_le_bytes());
+            assert_eq!(dev_read(cx, &file, MIN_READ_BUFFER, true), Ok(interrupt));
+            assert!(c.borrow().interrupts.is_empty());
+        });
+    }
+
+    #[test]
+    fn failed_device_reads_preserve_forget_counts_uniques_and_interleaving() {
+        with_read_cx(|cx| {
+            let (c, file) = test_device();
+            let count = (MIN_READ_BUFFER - IN_HEADER - 8) / 16;
+            let mut pending = Vec::new();
+            {
+                let mut c = c.borrow_mut();
+                c.minor = 37;
+                c.forgets.extend((1..=count as u64 + 1).map(|id| (id, 2)));
+                c.forget_batch = 1;
+                for _ in 0..8 {
+                    pending.push(c.queue(op::GETATTR, 3, None, &[], (false, false)));
+                }
+            }
+            let forgets = c.borrow().forgets.clone();
+            let unique = c.borrow().next_unique;
+            let batch = reject_read(cx, &file);
+            assert_eq!(c.borrow().forgets, forgets);
+            assert_eq!(c.borrow().next_unique, unique);
+            assert_eq!(c.borrow().forget_batch, 1);
+            assert_eq!(&batch[4..8], &op::BATCH_FORGET.to_le_bytes());
+            assert_eq!(&batch[8..16], &unique.to_le_bytes());
+            assert_eq!(&batch[40..44], &(count as u32).to_le_bytes());
+            assert_eq!(dev_read(cx, &file, MIN_READ_BUFFER, true), Ok(batch));
+            assert_eq!(c.borrow().forgets, [(count as u64 + 1, 2)]);
+            assert_eq!(c.borrow().next_unique, unique + 2);
+            assert_eq!(c.borrow().forget_batch, 0);
+
+            for (i, id) in pending.into_iter().enumerate() {
+                let msg = reject_read(cx, &file);
+                assert_eq!(c.borrow().forget_batch, -(i as i32));
+                assert_eq!(c.borrow().pending.front(), Some(&id));
+                assert_eq!(&msg[8..16], &id.to_le_bytes());
+                assert_eq!(dev_read(cx, &file, MIN_READ_BUFFER, true), Ok(msg));
+            }
+            assert_eq!(c.borrow().forget_batch, 16);
+            let single = reject_read(cx, &file);
+            assert_eq!(c.borrow().next_unique, unique + 2);
+            assert_eq!(c.borrow().forgets, [(count as u64 + 1, 2)]);
+            assert_eq!(c.borrow().forget_batch, 16);
+            assert_eq!(&single[4..8], &op::FORGET.to_le_bytes());
+            assert_eq!(&single[8..16], &(unique + 2).to_le_bytes());
+            assert_eq!(&single[16..24], &(count as u64 + 1).to_le_bytes());
+            assert_eq!(dev_read(cx, &file, MIN_READ_BUFFER, true), Ok(single));
+            assert!(c.borrow().forgets.is_empty());
+            assert_eq!(c.borrow().next_unique, unique + 4);
+            assert_eq!(c.borrow().forget_batch, 16);
+        });
+    }
+
+    #[test]
+    fn oversized_requests_end_even_if_delivery_of_the_next_request_fails() {
+        with_read_cx(|cx| {
+            let (c, file) = test_device();
+            let large = vec![0; MIN_READ_BUFFER];
+            let attr = c
+                .borrow_mut()
+                .queue(op::SETXATTR, 3, None, &large, (false, false));
+            let write = c
+                .borrow_mut()
+                .queue(op::WRITE, 3, None, &large, (false, false));
+            let background = c
+                .borrow_mut()
+                .queue(op::WRITE, 3, None, &large, (true, false));
+            let next = c
+                .borrow_mut()
+                .queue(op::GETATTR, 4, None, &[], (false, false));
+            let msg = reject_read(cx, &file);
+            assert_eq!(c.borrow().pending, [next]);
+            assert!(!c.borrow().requests.contains_key(&background));
+            assert_eq!(wait_answer(cx, &c, attr), Err(Errno::E2BIG));
+            assert_eq!(wait_answer(cx, &c, write), Err(Errno::EIO));
+            assert_eq!(dev_read(cx, &file, MIN_READ_BUFFER, true), Ok(msg));
+        });
+    }
+
     /// A `struct fuse_attr` with mode `mode` and owner `uid`.
     fn attr_bytes(mode: u32, uid: u32, nsec: u32) -> Vec<u8> {
         Args::default()
@@ -3488,42 +3997,117 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn init_replies_set_what_was_negotiated() {
-        // A reply of protocol 7.31 taking max_pages and a large max_write, and flags beyond the
-        // offered ones ignored
-        let mut c = conn(Options {
-            max_read: u32::MAX,
-            ..Options::default()
-        });
-        let reply = Args::default()
-            .u32(7)
-            .u32(31)
-            .u32(0)
-            .u32(init::MAX_PAGES | init::ATOMIC_O_TRUNC | 1 << 9 | 1)
-            .u32(0)
-            .u32(1 << 20)
-            .u32(1)
-            .u32(64)
-            .0;
-        init_reply(&mut c, Ok(reply));
-        assert_eq!(c.state, InitState::Ready);
+    fn init_request_offers_the_7_41_wire_format() {
+        let c = Rc::new(RefCell::new(conn(Options::default())));
+        send_init(&c);
+        let c = c.borrow();
+        let message = &c.requests[&c.pending[0]].message;
+        assert_eq!(&message[4..8], &op::INIT.to_le_bytes());
+        let body = &message[IN_HEADER..];
+        assert_eq!(body.len(), 64);
+        let mut f = Fields::new(body);
+        assert_eq!((f.u32(), f.u32(), f.u32()), (Ok(7), Ok(41), Ok(131072)));
+        let flags = f.u32().unwrap();
+        assert_eq!(flags, init::OFFERED as u32);
+        assert_ne!(flags & (1 << 30), 0);
+        assert_eq!(flags & (1 << 31), 0);
+        assert_eq!(f.u32(), Ok((init::HAS_EXPIRE_ONLY >> 32) as u32));
+        assert_eq!(f.rest(), &[0; 44]);
+    }
+
+    #[test]
+    fn extended_flags_require_both_the_offer_and_the_daemons_init_ext() {
+        let low = init::ATOMIC_O_TRUNC;
+        let upper = 1 << 40;
+        let offered = low | init::INIT_EXT | upper;
+        assert_eq!(negotiate_init_flags(offered, low as u32, u32::MAX), low);
+        let extended = (low | init::INIT_EXT) as u32;
+        assert_eq!(negotiate_init_flags(offered, extended, u32::MAX), offered);
         assert_eq!(
-            (c.minor, c.max_write, c.max_read),
-            (31, 64 * 4096, 64 * 4096)
+            negotiate_init_flags(offered, extended, 1),
+            u64::from(extended)
         );
-        // FUSE_ASYNC_READ (bit 0) is not offered, so not taken either
-        assert!(atomic_o_trunc(&c) && c.flags & (1 << 9 | 1) == 0);
-        // An old daemon's eight-byte reply: 32 pages, writes of one page
-        let mut c = conn(Options::default());
-        init_reply(&mut c, Ok(Args::default().u32(7).u32(12).0));
-        assert_eq!((c.state, c.max_write), (InitState::Ready, PAGE));
-        // Another major version, or an error, refuses the connection
-        let mut c = conn(Options::default());
-        init_reply(&mut c, Ok(Args::default().u32(8).u32(0).0));
-        assert_eq!(c.refusal(), Some(Errno::ECONNREFUSED));
-        let mut c = conn(Options::default());
-        init_reply(&mut c, Err(Errno::EIO));
-        assert_eq!(c.refusal(), Some(Errno::ECONNREFUSED));
+    }
+
+    #[test]
+    fn init_replies_negotiate_only_offered_flags_and_zero_fill_short_fields() {
+        let low = init::MAX_PAGES | init::ATOMIC_O_TRUNC;
+        let extended = low | init::INIT_EXT;
+        for (minor, len, flags, expected_flags, max_write, max_read) in [
+            (
+                41,
+                64,
+                extended,
+                extended | init::HAS_EXPIRE_ONLY,
+                65536,
+                64 * PAGE,
+            ),
+            (41, 64, low, low, 65536, 64 * PAGE),
+            (
+                41,
+                36,
+                extended,
+                extended | init::HAS_EXPIRE_ONLY,
+                65536,
+                64 * PAGE,
+            ),
+            (31, 32, low, low, 65536, 64 * PAGE),
+            (31, 28, low, low, PAGE, PAGE),
+            (
+                22,
+                24,
+                init::ATOMIC_O_TRUNC,
+                init::ATOMIC_O_TRUNC,
+                65536,
+                32 * PAGE,
+            ),
+            (12, 8, 0, 0, PAGE, 32 * PAGE),
+            (5, 8, 0, 0, PAGE, 32 * PAGE),
+            (5, 64, extended, 0, 65536, 32 * PAGE),
+            (4, 64, extended, 0, PAGE, 32 * PAGE),
+        ] {
+            let mut c = conn(Options {
+                max_read: u32::MAX,
+                ..Options::default()
+            });
+            let mut out = [0; 64];
+            out[..4].copy_from_slice(&7_u32.to_le_bytes());
+            out[4..8].copy_from_slice(&u32::to_le_bytes(minor));
+            // ASYNC_READ (0), WRITEBACK_CACHE (16) and INIT_RESERVED (31) are unoffered.
+            out[12..16].copy_from_slice(&(flags as u32 | 1 | 1 << 16 | 1 << 31).to_le_bytes());
+            out[20..24].copy_from_slice(&65536_u32.to_le_bytes());
+            out[28..30].copy_from_slice(&64_u16.to_le_bytes());
+            out[30..32].copy_from_slice(&3_u16.to_le_bytes());
+            out[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+            init_reply(&mut c, 0, &out[..len]).unwrap();
+            assert_eq!(
+                (c.state, c.minor, c.flags),
+                (InitState::Ready, minor, expected_flags)
+            );
+            assert_eq!((c.max_write, c.max_read), (max_write, max_read));
+        }
+    }
+
+    #[test]
+    fn init_zero_fills_partial_versions_and_refuses_errors() {
+        let version = [7, 0, 0, 0, 41, 0, 0, 0];
+        for len in 1..8 {
+            let mut c = conn(Options::default());
+            init_reply(&mut c, 0, &version[..len]).unwrap();
+            assert_eq!(c.state, InitState::Ready);
+            assert_eq!(c.minor, if len > 4 { 41 } else { 0 });
+        }
+        for (error, body, result) in [
+            (0, [].as_slice(), Ok(())),
+            (0, &[8, 0, 0, 0, 0, 0, 0, 0], Ok(())),
+            (-Errno::EIO.0, &[], Ok(())),
+            (-Errno::EIO.0, &[7], Err(Errno::EINVAL)),
+            (0, &[7; 65], Err(Errno::EINVAL)),
+        ] {
+            let mut c = conn(Options::default());
+            assert_eq!(init_reply(&mut c, error, body), result);
+            assert_eq!(c.refusal(), Some(Errno::ECONNREFUSED));
+        }
     }
 
     #[test]
@@ -3581,6 +4165,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn expired_entries_retain_their_dentry_until_invalidated() {
+        new_syscall();
+        let mut nodes = Fuses::default();
+        let root = nodes.add(Rc::new(RefCell::new(conn(Options::default()))));
+        let entry = Entry {
+            nodeid: 2,
+            attr: Attr {
+                mode: mode::S_IFREG,
+                ..Default::default()
+            },
+            attr_until: None,
+            entry_until: deadline(60, 0),
+        };
+        let id = nodes.enter(root, b"file", &entry).unwrap();
+        assert_eq!(nodes.cached_child(root, b"file"), Some(Ok(id)));
+        assert_eq!(
+            nodes.expire_entry(0x30, ROOT_ID, b"absent"),
+            Err(Errno::ENOENT)
+        );
+        nodes.expire_entry(0x30, ROOT_ID, b"file").unwrap();
+        assert_eq!(nodes.cached_child(root, b"file"), None);
+        assert_eq!(nodes.node(root).children[b"file".as_slice()].0, Some(id));
+        assert_eq!(nodes.node(id).parent, root);
+        assert_eq!(
+            nodes.invalidate_entry(0x30, ROOT_ID, b"file"),
+            Some((root, id))
+        );
+        assert!(!nodes.node(root).children.contains_key(b"file".as_slice()));
+    }
+
+    #[test]
+    fn statx_wire_attributes_validate_type_and_timestamps() {
+        let ns = UserNs::init();
+        let mut reply = [0u8; 288];
+        assert!(matches!(statx_out(&reply, &ns), Err(Errno::EIO)));
+        reply[60..62].copy_from_slice(&(mode::S_IFREG as u16).to_le_bytes());
+        reply[32..36].copy_from_slice(&STATX_BTIME.to_le_bytes());
+        reply[112..120].copy_from_slice(&(-2i64).to_le_bytes());
+        reply[120..124].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            statx_out(&reply, &ns).unwrap().0.btime_ns,
+            Some(-1_999_999_995)
+        );
+        reply[32..36].fill(0);
+        assert_eq!(statx_out(&reply, &ns).unwrap().0.btime_ns, None);
+        for offset in [8, 104, 120, 136, 152] {
+            let mut bad = reply;
+            bad[offset..offset + 4].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+            assert!(matches!(statx_out(&bad, &ns), Err(Errno::EIO)));
+        }
+        assert!(matches!(statx_out(&reply[..287], &ns), Err(Errno::EIO)));
+    }
+
+    #[test]
     fn nodes_nothing_uses_are_forgotten_with_their_lookups() {
         new_syscall();
         let mut f = Fuses::default();
@@ -3632,7 +4270,8 @@ pub(crate) mod tests {
         forgets.sort_unstable();
         assert_eq!(forgets, [(2, 1), (3, 2), (4, 1), (5, 1)]);
         // Several go in one FUSE_BATCH_FORGET, one alone in a FUSE_FORGET
-        let m = c.borrow_mut().read_forget(8192);
+        let file = device(&c);
+        let m = with_read_cx(|cx| dev_read(cx, &file, 8192, true)).unwrap();
         assert_eq!(
             &m[..8],
             &[48 + 64, 0, 0, 0, op::BATCH_FORGET as u8, 0, 0, 0]
@@ -3642,7 +4281,7 @@ pub(crate) mod tests {
         let x2 = f.enter(root, b"y", &entry(3, mode::S_IFREG)).unwrap();
         assert_ne!(x2, x);
         f.evict(&HashSet::new(), true);
-        let m = c.borrow_mut().read_forget(8192);
+        let m = with_read_cx(|cx| dev_read(cx, &file, 8192, true)).unwrap();
         assert_eq!(&m[..8], &[48, 0, 0, 0, op::FORGET as u8, 0, 0, 0]);
         assert_eq!(&m[16..24], &3u64.to_le_bytes());
         assert_eq!(&m[40..48], &1u64.to_le_bytes());
@@ -3850,7 +4489,7 @@ pub(crate) mod tests {
         );
         // Queued forgets make /dev/fuse readable for poll/epoll-based daemons.
         assert_ne!(dev.readiness() & 1, 0);
-        let _ = c.borrow_mut().read_forget(8192);
+        with_read_cx(|cx| dev_read(cx, &device(&c), 8192, true)).unwrap();
         assert_eq!(dev.readiness() & 1, 0);
 
         // Hard-linked file (nlink == 2): unlinking the first link decrements nlink and keeps it,
@@ -4053,5 +4692,255 @@ pub(crate) mod tests {
         assert!(!c.borrow().doomed.contains(&14));
         assert_eq!(f.evict(&HashSet::new(), false), 0);
         assert!(f.get(f6).is_some());
+    }
+
+    fn dirent_bytes(ino: u64, off: u64, ty: u32, name: &[u8], padded: bool) -> Vec<u8> {
+        let mut out = Args::default()
+            .u64(ino)
+            .u64(off)
+            .u32(name.len() as u32)
+            .u32(ty)
+            .bytes(name)
+            .0;
+        if padded {
+            let rec_len = (24 + name.len()).next_multiple_of(8);
+            out.resize(rec_len, 0);
+        }
+        out
+    }
+
+    fn wire_reply(unique: u64, error: i32, body: &[u8]) -> Vec<u8> {
+        Args::default()
+            .u32((OUT_HEADER + body.len()) as u32)
+            .u32(error as u32)
+            .u64(unique)
+            .bytes(body)
+            .0
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_vfs(tag: &str) -> (TempDir, Rc<super::super::Vfs>) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "appine-fuse-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let guard = TempDir(dir);
+        super::super::store::Store::create(&guard.0).unwrap();
+        let vfs = Rc::new(super::super::Vfs::open(&guard.0).unwrap());
+        (guard, vfs)
+    }
+
+    fn run_readdir(
+        replies: Vec<Vec<u8>>,
+    ) -> (Result<Vec<super::super::store::DirEntry>, Errno>, Vec<u64>) {
+        use crate::fd::{FileKind, OpenFile, oflags};
+        use crate::kernel::{Kernel, Shared};
+        let (_dir, vfs) = temp_vfs("readdir");
+        let mut kernel = Kernel::new(crate::process::Tier::Interpreter);
+        kernel.vfs = Some(vfs);
+        let (caller, _, _cpu_caller) =
+            crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        let (daemon, _, _cpu_daemon) =
+            crate::pseudo::tests::add_task(&mut kernel, 21, 0, true, b"");
+        let c = Rc::new(RefCell::new(conn(Options::default())));
+        c.borrow_mut().state = InitState::Ready;
+        let mut dev = DevFile::new(&Cred::root(), 1);
+        dev.attach(&c);
+        let dev_file = OpenFile::new(FileKind::FuseDev(dev), oflags::O_RDWR);
+        let dev_fd = 3;
+        kernel.tasks[&daemon.pid]
+            .res
+            .borrow()
+            .fds
+            .borrow_mut()
+            .install_at(dev_fd, dev_file, false, 16)
+            .unwrap();
+        let shared = std::sync::Arc::new(Shared::new(kernel));
+
+        let with_task = |pid: i32, run: &mut dyn FnMut(&mut Cx<'_>)| {
+            let mut held = None;
+            {
+                let k = shared.lock();
+                let task = k.tasks[&pid].clone();
+                let task = held.insert(task);
+                let mut state = task.state.borrow_mut();
+                run(&mut Cx::new(&shared, k, task, &mut state));
+            }
+            let _k = shared.lock();
+            drop(held);
+        };
+
+        let mut offsets = Vec::new();
+        let mut result = None;
+        std::thread::scope(|s| {
+            let server = s.spawn(|| {
+                let mut scripted = VecDeque::from(replies);
+                let mut seen = Vec::new();
+                loop {
+                    let mut req = None;
+                    with_task(daemon.pid, &mut |cx| {
+                        let file = cx.fds().get(dev_fd).unwrap();
+                        req = Some(dev_read(cx, &file, MIN_READ_BUFFER, false));
+                    });
+                    let msg = match req.unwrap() {
+                        Ok(m) => m,
+                        Err(Errno::ENODEV) => break,
+                        Err(e) => panic!("unexpected dev_read error: {e:?}"),
+                    };
+                    let opcode = u32::from_le_bytes(msg[4..8].try_into().unwrap());
+                    let unique = u64::from_le_bytes(msg[8..16].try_into().unwrap());
+                    assert_eq!(opcode, op::READDIR);
+                    let off =
+                        u64::from_le_bytes(msg[IN_HEADER + 8..IN_HEADER + 16].try_into().unwrap());
+                    seen.push(off);
+                    let body = scripted.pop_front().expect(
+                        "readdir requested more pages than scripted (possible infinite loop)",
+                    );
+                    let raw = wire_reply(unique, 0, &body);
+                    with_task(daemon.pid, &mut |cx| {
+                        let file = cx.fds().get(dev_fd).unwrap();
+                        let vfs = cx.vfs().unwrap();
+                        dev_write(cx, &vfs, &file, &raw).unwrap();
+                    });
+                }
+                seen
+            });
+
+            with_task(caller.pid, &mut |cx| {
+                let daemon_task = cx.kr().tasks[&daemon.pid].clone();
+                let dev_file = daemon_task.res.borrow().fds.borrow().get(dev_fd).unwrap();
+                let conn = dev_conn(&dev_file).unwrap();
+                result = Some(readdir(cx, (&conn, ROOT_ID, 1, 0)));
+                conn.borrow_mut().abort();
+                request_wake_object(readers(&conn));
+            });
+
+            offsets = server.join().unwrap();
+        });
+        (result.unwrap(), offsets)
+    }
+
+    #[test]
+    fn readdir_handles_unpadded_final_entry_and_short_replies_without_panic_or_loop() {
+        // Single unpadded entry (27 B, missing 5 B of 8-byte padding): must not panic or loop.
+        let unpadded = dirent_bytes(2, 1, 8, b"foo", false);
+        assert_eq!(unpadded.len(), 27);
+        let (res, offsets) = run_readdir(vec![unpadded]);
+        assert!(res.unwrap().is_empty());
+        assert_eq!(offsets, vec![0]);
+
+        // Valid padded entry followed by an unpadded final entry: emits the valid entry and
+        // queries the next offset cleanly without panicking on the trailing unpadded record.
+        let mut mixed = dirent_bytes(2, 1, 8, b"ok", true);
+        mixed.extend_from_slice(&dirent_bytes(3, 2, 8, b"tail", false));
+        let (res, offsets) = run_readdir(vec![mixed, Vec::new()]);
+        let entries = res.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, b"ok");
+        assert_eq!(entries[0].ino, 2);
+        assert_eq!(entries[0].mode, mode::S_IFREG);
+        assert_eq!(offsets, vec![0, 1]);
+
+        // Nonempty <24 B reply: yields zero complete entries and stops instead of looping forever.
+        let (res, offsets) = run_readdir(vec![vec![0xaa; 10]]);
+        assert!(res.unwrap().is_empty());
+        assert_eq!(offsets, vec![0]);
+
+        // Valid entry followed by <24 B trailing bytes, then another <24 B reply: emits the
+        // valid entry and stops cleanly on the next page.
+        let mut with_tail = dirent_bytes(4, 7, 4, b"dir", true);
+        with_tail.extend_from_slice(&[0x55; 12]);
+        let (res, offsets) = run_readdir(vec![with_tail, vec![0xbb; 8]]);
+        let entries = res.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, b"dir");
+        assert_eq!(entries[0].ino, 4);
+        assert_eq!(entries[0].mode, mode::S_IFDIR);
+        assert_eq!(offsets, vec![0, 7]);
+
+        // Invalid namelen (0 or > NAME_MAX) and '/' in name still fail with EIO.
+        let zero_name = Args::default().u64(2).u64(1).u32(0).u32(8).0;
+        let (res, offsets) = run_readdir(vec![zero_name]);
+        assert_eq!(res.err(), Some(Errno::EIO));
+        assert_eq!(offsets, vec![0]);
+
+        let overlong = Args::default()
+            .u64(2)
+            .u64(1)
+            .u32((NAME_MAX + 1) as u32)
+            .u32(8)
+            .0;
+        let (res, offsets) = run_readdir(vec![overlong]);
+        assert_eq!(res.err(), Some(Errno::EIO));
+        assert_eq!(offsets, vec![0]);
+
+        let slash = dirent_bytes(2, 1, 8, b"a/b", true);
+        let (res, offsets) = run_readdir(vec![slash]);
+        assert_eq!(res.err(), Some(Errno::EIO));
+        assert_eq!(offsets, vec![0]);
+    }
+
+    #[test]
+    fn zero_byte_notify_store_past_eof_resizes_live_fill_pages() {
+        use crate::kernel::{Kernel, Shared};
+        let (_dir, vfs) = temp_vfs("store");
+        let mut kernel = Kernel::new(crate::process::Tier::Interpreter);
+        kernel.vfs = Some(vfs.clone());
+        let (proc, _, _cpu) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        let shared = std::sync::Arc::new(Shared::new(kernel));
+        let k = shared.lock();
+        let task = k.tasks[&proc.pid].clone();
+        let mut state = task.state.borrow_mut();
+        let mut cx = Cx::new(&shared, k, &task, &mut state);
+
+        new_syscall();
+        let c = Rc::new(RefCell::new(conn(Options::default())));
+        c.borrow_mut().state = InitState::Ready;
+        let file = device(&c);
+        let root = vfs.fuse_mut().add(c.clone());
+        let entry = Entry {
+            nodeid: 2,
+            attr: Attr {
+                ino: 2,
+                size: 100,
+                mode: mode::S_IFREG | 0o644,
+                nlink: 1,
+                ..Attr::default()
+            },
+            entry_until: None,
+            attr_until: None,
+        };
+        let id = vfs.fuse_mut().enter(root, b"f", &entry).unwrap();
+
+        let host = appine_hal::memfd(c"appine-fuse-store-test").unwrap();
+        host.set_len(100).unwrap();
+        let pages = FillPages::new(host, 100);
+        vfs.fuse_mut().get_mut(id).unwrap().pages = Rc::downgrade(&pages);
+        assert!(pages.window(1).is_none());
+
+        // Zero-byte FUSE_NOTIFY_STORE at offset 8192 past cached EOF (100): must extend both
+        // cached attr.size and live FillPages::size() in lockstep.
+        let body = Args::default().u64(2).u64(8192).u32(0).u32(0).0;
+        let msg = wire_reply(0, notify::STORE, &body);
+        assert_eq!(dev_write(&mut cx, &vfs, &file, &msg), Ok(msg.len()));
+        assert_eq!(vfs.fuse().node(id).attr.size, 8192);
+        assert_eq!(pages.size(), 8192);
+        assert!(pages.window(1).is_some());
+
+        // Zero-byte FUSE_NOTIFY_STORE below current EOF leaves size unchanged.
+        let body = Args::default().u64(2).u64(512).u32(0).u32(0).0;
+        let msg = wire_reply(0, notify::STORE, &body);
+        assert_eq!(dev_write(&mut cx, &vfs, &file, &msg), Ok(msg.len()));
+        assert_eq!(vfs.fuse().node(id).attr.size, 8192);
+        assert_eq!(pages.size(), 8192);
     }
 }

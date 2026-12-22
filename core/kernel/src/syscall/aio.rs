@@ -233,24 +233,26 @@ fn submit_one(cx: &mut Cx<'_>, c: &Rc<RefCell<AioContext>>, obj: u64) -> Result<
     Ok(())
 }
 
-/// Whether Linux 6.1 gives the file a `read_iter` (or, with `write`, a `write_iter`) operation,
+/// Whether Linux 6.12 gives the file a `read_iter` (or, with `write`, a `write_iter`) operation,
 /// which AIO reads and writes need (`EINVAL` without). Files with only `read`/`write`, or none:
-/// directories, the read side of `/dev/kmsg`, the write side of `/dev/full` and of eventfds,
-/// `/dev/loop-control`, epoll, timerfd, signalfd, inotify, pidfd, message queues, seccomp
+/// directories, the read side of `/dev/kmsg`, writes to `/dev/full`, eventfd, timerfd and signalfd,
+/// `/dev/loop-control`, epoll, inotify, pidfd, message queues, seccomp
 /// notification and bpf fds, and procfs/nsfs files without `read_iter`/`write_iter` (such as
 /// `/proc/<pid>/mem`, `pagemap`, `/proc/kmsg`, and writes to `seq_file` entries).
 fn has_iter(f: &OpenFile, write: bool) -> bool {
     match &f.kind {
         FileKind::Directory { .. }
         | FileKind::Epoll(_)
-        | FileKind::TimerFd(_)
-        | FileKind::SignalFd(_)
         | FileKind::Inotify(_)
         | FileKind::Pidfd(_)
         | FileKind::MessageQueue(_)
         | FileKind::SeccompNotify(_)
-        | FileKind::Bpf(_) => false,
-        FileKind::EventFd(_) => !write,
+        | FileKind::FsContext(_)
+        | FileKind::Bpf(_)
+        | FileKind::AlsaControl { .. }
+        | FileKind::AlsaPcm { .. }
+        | FileKind::AlsaTimer { .. } => false,
+        FileKind::EventFd(_) | FileKind::TimerFd(_) | FileKind::SignalFd(_) => !write,
         FileKind::Device { dev, .. } => match dev {
             Device::Kmsg => write,
             Device::Full => !write,
@@ -592,6 +594,85 @@ mod tests {
     use super::*;
     use crate::process::Tier;
 
+    #[test]
+    fn timerfd_and_signalfd_aio_reads_report_completions() {
+        use crate::process::Signal;
+        use crate::syscall::{fs::tests::with_guest, sig, timerfd};
+
+        with_guest(0, |cx, addr, _| {
+            let ctxp = addr;
+            let list = addr + 8;
+            let obj = addr + 16;
+            let event = obj + 64;
+            let iov = event + 32;
+            let dst = iov + 32;
+            put(cx, ctxp, 0u64.to_le_bytes()).unwrap();
+            io_setup(cx, 1, ctxp).unwrap();
+            let ctx = u64::from_le_bytes(get(cx, ctxp).unwrap());
+            put(cx, list, obj.to_le_bytes()).unwrap();
+            for (flags, rw_flags) in [(oflags::O_NONBLOCK, 0), (0, RWF_NOWAIT)] {
+                let timer =
+                    timerfd::timerfd_create(cx, libc::CLOCK_MONOTONIC, flags).unwrap() as i32;
+                put(cx, dst, Signal::USR1.bit().to_le_bytes()).unwrap();
+                let signal = sig::signalfd4(cx, -1, dst, 8, flags).unwrap() as i32;
+                for (fd, size) in [(timer, 8u64), (signal, 128)] {
+                    let half = size / 2;
+                    for (index, base) in [dst, dst + half].into_iter().enumerate() {
+                        let entry = iov + index as u64 * 16;
+                        put(cx, entry, base.to_le_bytes()).unwrap();
+                        put(cx, entry + 8, half.to_le_bytes()).unwrap();
+                    }
+                    for (op, buf, count) in [
+                        (IOCB_CMD_PREAD, dst, size),
+                        (IOCB_CMD_PREADV, iov, 2),
+                        (IOCB_CMD_PWRITE, dst, size),
+                        (IOCB_CMD_PWRITEV, iov, 2),
+                    ] {
+                        let mut cb = [0; 64];
+                        cb[12..16].copy_from_slice(&rw_flags.to_le_bytes());
+                        cb[16..18].copy_from_slice(&op.to_le_bytes());
+                        cb[20..24].copy_from_slice(&fd.to_le_bytes());
+                        cb[24..32].copy_from_slice(&buf.to_le_bytes());
+                        cb[32..40].copy_from_slice(&count.to_le_bytes());
+                        cb[40..48].copy_from_slice(&17u64.to_le_bytes()); // ignored on nonseekable files
+                        put(cx, obj, cb).unwrap();
+                        if matches!(op, IOCB_CMD_PWRITE | IOCB_CMD_PWRITEV) {
+                            assert_eq!(io_submit(cx, ctx, 1, list), Err(Errno::EINVAL));
+                            assert_eq!(io_getevents(cx, ctx, 0, 1, event, 0, None), Ok(0));
+                            continue;
+                        }
+                        for ready in [false, true] {
+                            if ready {
+                                let file = cx.fds().get(fd).unwrap();
+                                match &file.borrow().kind {
+                                    FileKind::TimerFd(t) => t.borrow_mut().expirations = 1,
+                                    FileKind::SignalFd(_) => cx.t.group.borrow_mut().pending.add(
+                                        Signal::USR1,
+                                        Default::default(),
+                                        true,
+                                    ),
+                                    _ => unreachable!(),
+                                }
+                            }
+                            assert_eq!(io_submit(cx, ctx, 1, list), Ok(1));
+                            assert_eq!(io_getevents(cx, ctx, 0, 1, event, 0, None), Ok(1));
+                            let res = i64::from_le_bytes(get(cx, event + 16).unwrap());
+                            assert_eq!(
+                                res,
+                                if ready {
+                                    size as i64
+                                } else {
+                                    -i64::from(Errno::EAGAIN.0)
+                                }
+                            );
+                        }
+                    }
+                }
+            }
+            io_destroy(cx, ctx).unwrap();
+        });
+    }
+
     /// A pending poll that signals an eventfd, on a host fd (a host socket in practice), is
     /// completed by the timer thread's check once data arrives from outside the kernel, with no
     /// wake-up requested at all: until then the check hands the fd to the timer thread's poll.
@@ -600,12 +681,7 @@ mod tests {
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let mut k = Kernel::new(Tier::Interpreter);
-        let efd = Rc::new(RefCell::new(EventFd {
-            count: 0,
-            semaphore: false,
-            writes: 0,
-            reads: 0,
-        }));
+        let efd = Rc::new(RefCell::new(EventFd::default()));
         let c = Rc::new(RefCell::new(AioContext {
             max: 4,
             events: VecDeque::new(),

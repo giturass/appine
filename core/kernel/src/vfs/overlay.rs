@@ -1,4 +1,4 @@
-//! overlayfs (Linux 6.1's `fs/overlayfs`, the kernel/overlay map): a filesystem that shows several
+//! overlayfs (Linux 6.12's `fs/overlayfs`, the kernel/overlay map): a filesystem that shows several
 //! store directories (layers) merged into one tree. The lower layers are read-only; a name in a
 //! higher layer hides the same name below it, a whiteout (a character device 0:0) hides it
 //! without showing anything, and a directory marked opaque (`trusted.overlay.opaque` = `y`, or
@@ -19,8 +19,9 @@
 //! one was removed is opaque, and a directory with lower layers cannot be renamed (EXDEV, Linux
 //! without `redirect_dir`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 
@@ -52,7 +53,7 @@ pub(crate) const fn of_key(key: Ino) -> Option<OvlId> {
 pub(crate) type Layers = (Option<Ino>, Vec<Ino>);
 
 /// Most layers one overlay may stack (Linux's `OVL_MAX_STACK`).
-const MAX_STACK: usize = 500;
+pub(crate) const MAX_STACK: usize = 500;
 
 /// Removed nodes kept before a sweep is tried ([`Overlays::wants_sweep`]); after a sweep the next
 /// one waits for twice as many as were left, so nodes still in use are not scanned again and
@@ -84,6 +85,9 @@ pub(crate) struct Overlays {
     /// The total node count above which the next live-cache sweep is tried (0 meaning
     /// [`NODES_MAX`]).
     nodes_sweep_at: usize,
+    /// Shared with [`super::Vfs::sweep_bits`]: mirrors [`Overlays::wants_sweep`] in
+    /// [`super::VFS_OVERLAY_SWEEP`] so `post_syscall_sweeps` skips borrowing `Overlays`.
+    sweep_bits: Rc<Cell<u32>>,
 }
 
 /// Open files holding each overlay node ([`Hold`]): their nodes are never swept. One table for
@@ -143,16 +147,76 @@ pub(crate) struct Instance {
     pub pins: Vec<u64>,
     /// Options as given.
     pub options: Options,
-    /// Copied-up upper inodes mapped to the lower inode they were copied up from, so evicting an
-    /// unused copied-up node does not change its shown inode number while the mount lasts.
-    origins: HashMap<Ino, Ino>,
+    origins: RefCell<HashMap<Ino, CachedOrigin>>,
+    impure: RefCell<HashMap<Ino, bool>>,
+    opaque: RefCell<HashMap<Ino, bool>>,
 }
 
-// Store inode numbers are unique across layers. Check the magic and exact length before
-// resolving the inode under a mounted lower root, including after a lower directory is moved.
+// A malformed or stale handle still marks a receiving directory impure on link or rename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedOrigin {
+    Absent,
+    Invalid,
+    Valid(Ino),
+}
+
+#[derive(Clone, Copy)]
+enum PrivateXattr {
+    Origin,
+    Impure,
+    Opaque,
+}
+
 const ORIGIN_V1: &[u8] = b"OVL\x01";
+// Tmpfs inode numbers can recur in a new Store. Its ID follows the lower inode number.
+const ORIGIN_EPHEMERAL_V1: &[u8] = b"OVL\x02";
+
+fn write_origin(store: &Store, upper: Ino, lower: Ino, name: &[u8]) -> Result<(), Errno> {
+    let mut handle = [0; 28];
+    handle[4..12].copy_from_slice(&lower.to_le_bytes());
+    let (tag, length) = if store.is_ephemeral(lower) {
+        handle[12..].copy_from_slice(&store.ephemeral_id()?);
+        (ORIGIN_EPHEMERAL_V1, 28)
+    } else {
+        (ORIGIN_V1, 12)
+    };
+    handle[..4].copy_from_slice(tag);
+    store.set_xattr(upper, name, &handle[..length], false, false)
+}
+
+fn decode_origin(store: &Store, upper: Ino, handle: &[u8]) -> Result<Option<Ino>, Errno> {
+    let Some((tag, payload)) = handle.split_first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let Some((bytes, id)) = payload.split_first_chunk::<8>() else {
+        return Ok(None);
+    };
+    let lower = Ino::from_le_bytes(*bytes);
+    let lower_is_ephemeral = store.is_ephemeral(lower);
+    let valid_handle = if lower_is_ephemeral {
+        tag == ORIGIN_EPHEMERAL_V1 && id.len() == 16 && id == store.ephemeral_id()?
+    } else {
+        tag == ORIGIN_V1 && id.is_empty()
+    };
+    // Copy-up allocates the upper later. Inode numbers from separate allocators are unordered.
+    if !valid_handle
+        || lower == 0
+        || lower == upper
+        || (lower_is_ephemeral == store.is_ephemeral(upper) && lower > upper)
+    {
+        return Ok(None);
+    }
+    Ok(Some(lower))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRIVATE_XATTR_READS: Cell<usize> = const { Cell::new(0) };
+}
 
 fn private_xattr(store: &Store, ino: Ino, name: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
+    #[cfg(test)]
+    PRIVATE_XATTR_READS.set(PRIVATE_XATTR_READS.get() + 1);
     match store.get_xattr(ino, name) {
         Ok(value) => Ok(Some(value)),
         Err(Errno::ENODATA) => Ok(None),
@@ -160,31 +224,53 @@ fn private_xattr(store: &Store, ino: Ino, name: &[u8]) -> Result<Option<Vec<u8>>
     }
 }
 
-fn has_marker(store: &Store, ino: Ino, name: &[u8]) -> Result<bool, Errno> {
-    Ok(private_xattr(store, ino, name)?.as_deref() == Some(b"y"))
-}
-
 impl Instance {
     fn origin(&self, store: &Store, upper: Ino, kind: u32) -> Result<Option<Ino>, Errno> {
-        if let Some(&origin) = self.origins.get(&upper) {
-            return Ok(Some(origin));
+        let cached = self.origins.borrow().get(&upper).copied();
+        let origin = match cached {
+            Some(value) => value,
+            None => {
+                let name = self.options.private_name(PrivateXattr::Origin);
+                let value = match private_xattr(store, upper, name)? {
+                    None => CachedOrigin::Absent,
+                    Some(handle) => self
+                        .validate_origin(store, upper, kind, &handle)?
+                        .map_or(CachedOrigin::Invalid, CachedOrigin::Valid),
+                };
+                self.origins.borrow_mut().insert(upper, value);
+                value
+            }
+        };
+        Ok(match origin {
+            CachedOrigin::Valid(lower) => Some(lower),
+            CachedOrigin::Absent | CachedOrigin::Invalid => None,
+        })
+    }
+
+    fn has_origin_xattr(&self, store: &Store, upper: Ino) -> Result<bool, Errno> {
+        if let Some(&value) = self.origins.borrow().get(&upper) {
+            return Ok(value != CachedOrigin::Absent);
         }
-        let name = self.options.private_name(b"origin");
-        let Some(handle) = private_xattr(store, upper, &name)? else {
+        let name = self.options.private_name(PrivateXattr::Origin);
+        let present = private_xattr(store, upper, name)?.is_some();
+        if !present {
+            self.origins
+                .borrow_mut()
+                .insert(upper, CachedOrigin::Absent);
+        }
+        Ok(present)
+    }
+
+    fn validate_origin(
+        &self,
+        store: &Store,
+        upper: Ino,
+        kind: u32,
+        handle: &[u8],
+    ) -> Result<Option<Ino>, Errno> {
+        let Some(lower) = decode_origin(store, upper, handle)? else {
             return Ok(None);
         };
-        let Some(bytes) = handle
-            .strip_prefix(ORIGIN_V1)
-            .and_then(|b| b.try_into().ok())
-        else {
-            return Ok(None);
-        };
-        let lower = Ino::from_le_bytes(bytes);
-        // Copy-up allocates the upper after the lower. Its surviving row also prevents SQLite
-        // from reusing a deleted lower's smaller rowid after boot cleanup.
-        if lower == 0 || lower >= upper {
-            return Ok(None);
-        }
         let st = match store.attrs(lower) {
             Ok(st) => st,
             Err(Errno::ENOENT) => return Ok(None),
@@ -209,12 +295,41 @@ impl Instance {
         }
     }
 
+    fn has_marker(
+        &self,
+        store: &Store,
+        ino: Ino,
+        marker: PrivateXattr,
+        cache: &RefCell<HashMap<Ino, bool>>,
+    ) -> Result<bool, Errno> {
+        if let Some(&value) = cache.borrow().get(&ino) {
+            return Ok(value);
+        }
+        let name = self.options.private_name(marker);
+        let marked = private_xattr(store, ino, name)?.as_deref() == Some(b"y");
+        cache.borrow_mut().insert(ino, marked);
+        Ok(marked)
+    }
+
     fn mark_impure(&self, store: &Store, dir: Ino) -> Result<(), Errno> {
-        let name = self.options.private_name(b"impure");
-        if !has_marker(store, dir, &name)? {
-            store.set_xattr(dir, &name, b"y", false, false)?;
+        let name = self.options.private_name(PrivateXattr::Impure);
+        let marked = match self.impure.borrow().get(&dir) {
+            Some(&marked) => marked,
+            None => private_xattr(store, dir, name)?.as_deref() == Some(b"y"),
+        };
+        if !marked {
+            store.set_xattr(dir, name, b"y", false, false)?;
+            // A link's enclosing transaction can still roll back. Only its caller
+            // can publish a positive cache entry after commit.
+            self.impure.borrow_mut().remove(&dir);
         }
         Ok(())
+    }
+
+    fn forget_upper(&self, ino: Ino) {
+        self.origins.borrow_mut().remove(&ino);
+        self.impure.borrow_mut().remove(&ino);
+        self.opaque.borrow_mut().remove(&ino);
     }
 }
 
@@ -255,11 +370,79 @@ impl OvlNode {
     }
 }
 
-/// mount(2) options of an overlay (Linux 6.1's `ovl_config`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UuidMode {
+    Auto,
+    Null,
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Verity {
+    #[default]
+    Off,
+    On,
+    Require,
+}
+
+type Paths = Vec<Vec<u8>>;
+
+/// Regular layers precede data-only layers. Each data-only path starts with a double colon.
+pub(crate) fn split_lowerdir(value: &[u8]) -> Result<(Paths, Paths), Errno> {
+    let mut lower = Vec::new();
+    let mut data = Vec::new();
+    let mut parts = split_escaped(value, b':');
+    while let Some(mut path) = parts.next() {
+        let data_only = path.is_empty();
+        if data_only {
+            if lower.is_empty() {
+                return Err(Errno::EINVAL);
+            }
+            path = parts.next().ok_or(Errno::EINVAL)?;
+        } else if !data.is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        let path = unescape(path);
+        if path.is_empty() || lower.len() + data.len() >= MAX_STACK {
+            return Err(Errno::EINVAL);
+        }
+        if data_only {
+            data.push(path);
+        } else {
+            lower.push(path);
+        }
+    }
+    Ok((lower, data))
+}
+
+/// Append a directory supplied through either mount API, in the order Linux accepts.
+pub(crate) fn append_layer<T>(
+    used_lowerdir_eq: bool,
+    lower: &mut Vec<T>,
+    data: &mut Vec<T>,
+    data_only: bool,
+    layer: T,
+) -> Result<(), Errno> {
+    if used_lowerdir_eq || lower.len() + data.len() >= MAX_STACK || (!data_only && !data.is_empty())
+    {
+        return Err(Errno::EINVAL);
+    }
+    if data_only {
+        data.push(layer);
+    } else {
+        lower.push(layer);
+    }
+    Ok(())
+}
+
+/// Options of an overlay superblock.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Options {
     /// `lowerdir=` as given (escaped `:` included).
-    pub lowerdir: Vec<u8>,
+    pub lowerdir: Option<Vec<u8>>,
+    pub lower: Paths,
+    pub data: Paths,
     /// `upperdir=` as given.
     pub upperdir: Option<Vec<u8>>,
     /// `workdir=` as given.
@@ -272,26 +455,33 @@ pub(crate) struct Options {
     pub nfs_export: Option<bool>,
     pub xino: Option<Vec<u8>>,
     pub metacopy: Option<bool>,
-    pub uuid: Option<bool>,
+    pub uuid: Option<UuidMode>,
+    pub verity: Verity,
     pub volatile: bool,
     /// The private attributes are `user.overlay.*` instead of `trusted.overlay.*`.
     pub userxattr: bool,
 }
 
 impl Options {
-    /// Parses mount(2)'s data as 6.1's `ovl_parse_opt` does: options are separated by commas
-    /// that no backslash escapes, empty ones are skipped, anything unknown or without its value
-    /// is EINVAL, and a later option replaces an earlier one.
+    /// Parse mount options separated by unescaped commas. Scalar options take the last value.
     pub(crate) fn parse(data: &[u8]) -> Result<Options, Errno> {
+        Self::parse_with_pinned_paths(data, std::iter::empty())
+    }
+
+    /// Fsconfig retains the original bytes of pinned directories. For mount(2), the
+    /// legacy comma splitter preserves backslashes and an appended path is used verbatim.
+    pub(crate) fn parse_with_pinned_paths<'a>(
+        data: &[u8],
+        mut pinned: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<Options, Errno> {
         let mut o = Options::default();
-        let mut redirect_given = false;
         for opt in split_escaped(data, b',') {
             if opt.is_empty() {
                 continue;
             }
             let (key, value) = match opt.iter().position(|&b| b == b'=') {
                 Some(i) => (&opt[..i], Some(&opt[i + 1..])),
-                None => (&opt[..], None),
+                None => (opt, None),
             };
             let on_off = |v: Option<&[u8]>| match v {
                 Some(b"on") => Ok(true),
@@ -299,7 +489,24 @@ impl Options {
                 _ => Err(Errno::EINVAL),
             };
             match (key, value) {
-                (b"lowerdir", Some(v)) => o.lowerdir = v.to_vec(),
+                (b"lowerdir", Some(v)) => {
+                    (o.lower, o.data) = split_lowerdir(v)?;
+                    o.lowerdir = Some(v.to_vec());
+                }
+                (b"lowerdir+" | b"datadir+", Some(v)) => {
+                    let data_only = key == b"datadir+";
+                    let path = pinned.next().unwrap_or(v).to_vec();
+                    if path.is_empty() {
+                        return Err(Errno::EINVAL);
+                    }
+                    append_layer(
+                        o.lowerdir.is_some(),
+                        &mut o.lower,
+                        &mut o.data,
+                        data_only,
+                        path,
+                    )?;
+                }
                 (b"upperdir", Some(v)) => o.upperdir = Some(v.to_vec()),
                 (b"workdir", Some(v)) => o.workdir = Some(v.to_vec()),
                 (b"default_permissions", None) => o.default_permissions = true,
@@ -308,10 +515,25 @@ impl Options {
                         return Err(Errno::EINVAL);
                     }
                     o.redirect_dir = Some(v.to_vec());
-                    redirect_given = true;
                 }
                 (b"index", v) => o.index = Some(on_off(v)?),
-                (b"uuid", v) => o.uuid = Some(on_off(v)?),
+                (b"uuid", Some(v)) => {
+                    o.uuid = Some(match v {
+                        b"auto" => UuidMode::Auto,
+                        b"null" => UuidMode::Null,
+                        b"on" => UuidMode::On,
+                        b"off" => UuidMode::Off,
+                        _ => return Err(Errno::EINVAL),
+                    })
+                }
+                (b"verity", Some(v)) => {
+                    o.verity = match v {
+                        b"off" => Verity::Off,
+                        b"on" => Verity::On,
+                        b"require" => Verity::Require,
+                        _ => return Err(Errno::EINVAL),
+                    }
+                }
                 (b"nfs_export", v) => o.nfs_export = Some(on_off(v)?),
                 (b"userxattr", None) => o.userxattr = true,
                 (b"xino", Some(v @ (b"on" | b"off" | b"auto"))) => o.xino = Some(v.to_vec()),
@@ -320,7 +542,10 @@ impl Options {
                 _ => return Err(Errno::EINVAL),
             }
         }
-        // Workdir, index and volatile mean nothing without an upper layer (ignored, as in 6.1)
+        if o.verity != Verity::Off {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        // Workdir, index and volatile apply only to mounts with an upper layer.
         if o.upperdir.is_none() {
             o.workdir = None;
             o.index = None;
@@ -329,7 +554,7 @@ impl Options {
         // metacopy=on needs redirect_dir, nfs_export=on needs index and excludes metacopy, and
         // userxattr excludes all three
         let redirect_off = matches!(o.redirect_dir.as_deref(), Some(b"off" | b"nofollow"));
-        if o.metacopy == Some(true) && redirect_given && redirect_off {
+        if o.metacopy == Some(true) && redirect_off {
             return Err(Errno::EINVAL);
         }
         if o.nfs_export == Some(true) && (o.index == Some(false) || o.metacopy == Some(true)) {
@@ -345,20 +570,14 @@ impl Options {
         Ok(o)
     }
 
-    /// The lower layers' paths: `lowerdir=` split at colons no backslash escapes, unescaped
-    /// (6.1's `ovl_split_lowerdirs` and `ovl_unescape`). EINVAL for an empty one or more than
-    /// [`MAX_STACK`].
-    pub(crate) fn lower_paths(&self) -> Result<Vec<Vec<u8>>, Errno> {
-        if self.lowerdir.is_empty() {
+    pub(crate) fn validate_layers(&self) -> Result<(), Errno> {
+        if self.lower.is_empty()
+            || (self.upperdir.is_none() && self.lower.len() + self.data.len() < 2)
+            || (!self.data.is_empty() && self.metacopy != Some(true))
+        {
             return Err(Errno::EINVAL);
         }
-        let paths: Vec<Vec<u8>> = split_escaped(&self.lowerdir, b':')
-            .map(|p| unescape(&p))
-            .collect();
-        if paths.len() > MAX_STACK || paths.iter().any(Vec::is_empty) {
-            return Err(Errno::EINVAL);
-        }
-        Ok(paths)
+        Ok(())
     }
 
     /// The upper layer's path, unescaped.
@@ -371,9 +590,7 @@ impl Options {
         self.workdir.as_deref().map(unescape)
     }
 
-    /// The superblock options mountinfo shows after `ro`/`rw` (6.1's `ovl_show_options`):
-    /// `lowerdir`, `upperdir` and `workdir` as given, then what differs from the defaults
-    /// (redirect_dir follow, index, nfs_export, metacopy and xino off).
+    /// Mountinfo shows the layer paths in the supplied syntax, then the nondefault options.
     pub(crate) fn show(&self) -> String {
         let mut s = String::new();
         let mut add = |key: &str, value: &[u8]| {
@@ -384,7 +601,16 @@ impl Options {
                 s.push_str(&escape_option(value));
             }
         };
-        add("lowerdir", &self.lowerdir);
+        if let Some(value) = &self.lowerdir {
+            add("lowerdir", value);
+        } else {
+            for path in &self.lower {
+                add("lowerdir+", path);
+            }
+            for path in &self.data {
+                add("datadir+", path);
+            }
+        }
         if let (Some(upper), Some(work)) = (&self.upperdir, &self.workdir) {
             add("upperdir", upper);
             add("workdir", work);
@@ -398,8 +624,11 @@ impl Options {
         if self.index == Some(true) {
             add("index", b"on");
         }
-        if self.uuid == Some(false) {
-            add("uuid", b"off");
+        match self.uuid {
+            Some(UuidMode::Off) => add("uuid", b"off"),
+            Some(UuidMode::Null) => add("uuid", b"null"),
+            Some(UuidMode::On) => add("uuid", b"on"),
+            None | Some(UuidMode::Auto) => {}
         }
         if self.nfs_export == Some(true) {
             add("nfs_export", b"on");
@@ -425,18 +654,24 @@ impl Options {
         }
     }
 
-    fn private_name(&self, suffix: &[u8]) -> Vec<u8> {
-        [self.private_prefix(), suffix].concat()
+    fn private_name(&self, attr: PrivateXattr) -> &'static [u8] {
+        match (self.userxattr, attr) {
+            (true, PrivateXattr::Origin) => b"user.overlay.origin",
+            (true, PrivateXattr::Impure) => b"user.overlay.impure",
+            (true, PrivateXattr::Opaque) => b"user.overlay.opaque",
+            (false, PrivateXattr::Origin) => b"trusted.overlay.origin",
+            (false, PrivateXattr::Impure) => b"trusted.overlay.impure",
+            (false, PrivateXattr::Opaque) => b"trusted.overlay.opaque",
+        }
     }
 }
 
-/// An option's value as mountinfo shows it (Linux's `seq_show_option`): commas, equals signs,
-/// spaces, tabs, newlines and backslashes as octal escapes.
+/// An option's value as mountinfo shows it (Linux's `seq_show_option`): commas, spaces, tabs, newlines and backslashes as octal escapes.
 fn escape_option(value: &[u8]) -> String {
     let mut out = Vec::with_capacity(value.len());
     for &b in value {
         match b {
-            b',' | b'=' | b' ' | b'\t' | b'\n' | b'\\' => {
+            b',' | b' ' | b'\t' | b'\n' | b'\\' => {
                 out.extend_from_slice(format!("\\{b:03o}").as_bytes())
             }
             _ => out.push(b),
@@ -446,7 +681,7 @@ fn escape_option(value: &[u8]) -> String {
 }
 
 /// Splits at `sep` where no backslash escapes it (the backslashes stay).
-fn split_escaped(s: &[u8], sep: u8) -> impl Iterator<Item = Vec<u8>> + '_ {
+fn split_escaped(s: &[u8], sep: u8) -> impl Iterator<Item = &[u8]> {
     let mut rest = Some(s);
     std::iter::from_fn(move || {
         let s = rest?;
@@ -456,13 +691,13 @@ fn split_escaped(s: &[u8], sep: u8) -> impl Iterator<Item = Vec<u8>> + '_ {
                 b'\\' => i += 2,
                 b if b == sep => {
                     rest = Some(&s[i + 1..]);
-                    return Some(s[..i].to_vec());
+                    return Some(&s[..i]);
                 }
                 _ => i += 1,
             }
         }
         rest = None;
-        Some(s.to_vec())
+        Some(s)
     })
 }
 
@@ -510,6 +745,25 @@ fn maybe_whiteout(store: &Store, e: &DirEntry) -> Result<bool, Errno> {
 }
 
 impl Overlays {
+    pub(super) fn with_sweep_bits(sweep_bits: Rc<Cell<u32>>) -> Self {
+        Self {
+            sweep_bits,
+            ..Self::default()
+        }
+    }
+
+    fn sync_sweep_bit(&self) {
+        let bits = self.sweep_bits.get();
+        let next = if self.wants_sweep() {
+            bits | super::VFS_OVERLAY_SWEEP
+        } else {
+            bits & !super::VFS_OVERLAY_SWEEP
+        };
+        if next != bits {
+            self.sweep_bits.set(next);
+        }
+    }
+
     /// Records a new instance with device number `dev` and returns its root node. `upper` is the
     /// upper layer's root, `lower` the lower layers' roots, topmost first.
     pub(crate) fn add_instance(
@@ -539,7 +793,9 @@ impl Overlays {
                 mounter,
                 pins,
                 options,
-                origins: HashMap::new(),
+                origins: RefCell::default(),
+                impure: RefCell::default(),
+                opaque: RefCell::default(),
             },
         );
         root
@@ -563,6 +819,7 @@ impl Overlays {
             self.nodes_sweep_at = self
                 .nodes_sweep_at
                 .min(Self::next_nodes_sweep_at(self.nodes.len()));
+            self.sync_sweep_bit();
         }
     }
 
@@ -570,6 +827,7 @@ impl Overlays {
     fn orphan(&mut self, id: OvlId) {
         let now = crate::task::SYSCALLS.load(Ordering::Relaxed);
         self.orphans.push((id, now));
+        self.sync_sweep_bit();
     }
 
     /// Whether enough removed nodes have gathered or the live node cache outgrew its bound to try
@@ -637,6 +895,7 @@ impl Overlays {
             self.nodes_sweep_at = self
                 .nodes_sweep_at
                 .min(Self::next_nodes_sweep_at(self.nodes.len()));
+            self.sync_sweep_bit();
             return gone;
         }
         let mut pinned: HashSet<OvlId> = keep
@@ -705,6 +964,7 @@ impl Overlays {
             }
         }
         self.nodes_sweep_at = Self::next_nodes_sweep_at(self.nodes.len());
+        self.sync_sweep_bit();
         gone
     }
 
@@ -738,6 +998,10 @@ impl Overlays {
         node.touched
             .set(crate::task::SYSCALLS.load(Ordering::Relaxed));
         self.nodes.insert(self.next, node);
+        if self.nodes.len() > self.nodes_sweep_at.max(NODES_MAX) {
+            self.sweep_bits
+                .set(self.sweep_bits.get() | super::VFS_OVERLAY_SWEEP);
+        }
         self.next
     }
 
@@ -757,8 +1021,8 @@ impl Overlays {
         name: &[u8],
     ) -> Result<OvlId, Errno> {
         let d = self.node(dir);
-        let options = self.options_of(dir);
-        let opaque = |ino| has_marker(store, ino, &options.private_name(b"opaque"));
+        let instance = &self.instances[&d.dev];
+        let opaque = |ino| instance.has_marker(store, ino, PrivateXattr::Opaque, &instance.opaque);
         let mut upper = None;
         let mut origin = None;
         let mut stop = false;
@@ -769,7 +1033,7 @@ impl Overlays {
             if is_whiteout(&st) {
                 return Err(Errno::ENOENT);
             }
-            origin = self.instances[&d.dev].origin(store, c, st.kind())?;
+            origin = instance.origin(store, c, st.kind())?;
             upper = Some(c);
             stop = !st.is_dir() || opaque(c)?;
         }
@@ -800,9 +1064,6 @@ impl Overlays {
         }
         let dev = d.dev;
         let child = d.children.get(name).copied();
-        if let (Some(u), Some(l)) = (upper, origin) {
-            self.instances.get_mut(&dev).unwrap().origins.insert(u, l);
-        }
         if let Some(id) = child {
             self.clock += 1;
             let seen = self.clock;
@@ -839,7 +1100,7 @@ impl Overlays {
         let d = self.node(dir);
         let instance = &self.instances[&d.dev];
         let impure = match d.upper {
-            Some(u) => has_marker(store, u, &instance.options.private_name(b"impure"))?,
+            Some(u) => instance.has_marker(store, u, PrivateXattr::Impure, &instance.impure)?,
             None => false,
         };
         let layers = d.upper.iter().chain(&d.lower);
@@ -974,8 +1235,7 @@ impl Overlays {
             }
             s.set_flags(ino, st.flags)?;
             if record_origin {
-                let handle = [ORIGIN_V1, &lower.to_le_bytes()].concat();
-                s.set_xattr(ino, &options.private_name(b"origin"), &handle, false, false)?;
+                write_origin(s, ino, lower, options.private_name(PrivateXattr::Origin))?;
                 self.instance_of(id).mark_impure(s, dir)?;
             }
             let at = super::store::FileTime::At;
@@ -995,31 +1255,35 @@ impl Overlays {
         if !st.is_dir() {
             n.lower.clear();
         }
-        if record_origin {
-            self.instances
-                .get_mut(&dev)
-                .unwrap()
-                .origins
-                .insert(upper, lower);
+        let instance = self.instances.get_mut(&dev).unwrap();
+        let origin = if record_origin {
+            instance.impure.get_mut().insert(dir, true);
+            CachedOrigin::Valid(lower)
+        } else {
+            CachedOrigin::Absent
+        };
+        instance.origins.get_mut().insert(upper, origin);
+        if st.is_dir() {
+            instance.opaque.get_mut().insert(upper, false);
         }
         Ok(upper)
     }
 
-    /// Mark a directory receiving a name for an inode with a copy-up origin.
+    /// Mark the receiving directory impure if the inode has an origin xattr.
+    /// A true result can be cached once the caller's transaction succeeds.
     pub(crate) fn mark_origin_parent(
         &self,
         store: &Store,
         id: OvlId,
         dir: Ino,
-    ) -> Result<(), Errno> {
+    ) -> Result<bool, Errno> {
         let n = self.node(id);
         let instance = &self.instances[&n.dev];
-        if n.origin.is_some()
-            || private_xattr(store, n.real(), &instance.options.private_name(b"origin"))?.is_some()
-        {
+        let mark = n.origin.is_some() || instance.has_origin_xattr(store, n.real())?;
+        if mark {
             instance.mark_impure(store, dir)?;
         }
-        Ok(())
+        Ok(mark)
     }
 
     /// Makes a whiteout named `name` in store directory `dir` for node `id`'s instance.
@@ -1063,8 +1327,7 @@ impl Overlays {
         if let Some(u) = child_upper
             && (rmdir || !store.attrs(u).is_ok_and(|st| st.nlink > 0))
         {
-            let dev = self.node(dir).dev;
-            self.instances.get_mut(&dev).unwrap().origins.remove(&u);
+            self.instance_of(dir).forget_upper(u);
         }
         self.node_mut(dir).children.remove(name);
         self.orphan(child);
@@ -1133,12 +1396,12 @@ impl Overlays {
         let old_lower = !exchange && self.lower_has(store, old, old_name)?;
         // A directory moving into a merged one would merge with what the lower layers have under
         // its new name
-        let opaque = self.options_of(src).private_name(b"opaque");
+        let opaque = self.options_of(src).private_name(PrivateXattr::Opaque);
         let merged = |o: &Self, id: OvlId| !o.node(id).lower.is_empty();
         let src_opaque = src_dir && merged(self, new);
         let dst_opaque =
             exchange && dst.is_some_and(|d| is_dir(self, d).unwrap_or(false)) && merged(self, old);
-        store.transaction(|s| {
+        let (new_impure, old_impure) = store.transaction(|s| {
             if dst.is_none() && whiteout_at(s, new_up, new_name)? {
                 s.unlink(new_up, new_name)?;
             }
@@ -1152,29 +1415,38 @@ impl Overlays {
                 }
             }
             s.rename(old_up, old_name, new_up, new_name, false, exchange)?;
-            if old_up != new_up {
-                self.mark_origin_parent(s, src, new_up)?;
-                if exchange && let Some(d) = dst {
-                    self.mark_origin_parent(s, d, old_up)?;
-                }
-            }
+            let new_impure = old_up != new_up && self.mark_origin_parent(s, src, new_up)?;
+            let old_impure =
+                old_up != new_up && exchange && self.mark_origin_parent(s, dst.unwrap(), old_up)?;
             if old_lower {
                 self.whiteout(s, src, old_up, old_name)?;
             }
             if src_opaque {
-                s.set_xattr(src_up, &opaque, b"y", false, false)?;
+                s.set_xattr(src_up, opaque, b"y", false, false)?;
             }
             if dst_opaque && let Some(du) = dst_up {
-                s.set_xattr(du, &opaque, b"y", false, false)?;
+                s.set_xattr(du, opaque, b"y", false, false)?;
             }
-            Ok(())
+            Ok((new_impure, old_impure))
         })?;
+        let instance = self.instance_of(src);
+        if new_impure {
+            instance.impure.borrow_mut().insert(new_up, true);
+        }
+        if old_impure {
+            instance.impure.borrow_mut().insert(old_up, true);
+        }
+        if src_opaque {
+            instance.opaque.borrow_mut().insert(src_up, true);
+        }
+        if dst_opaque && let Some(du) = dst_up {
+            instance.opaque.borrow_mut().insert(du, true);
+        }
         if !exchange
             && let Some(du) = dst_up
             && !store.attrs(du).is_ok_and(|st| st.nlink > 0)
         {
-            let dev = self.node(new).dev;
-            self.instances.get_mut(&dev).unwrap().origins.remove(&du);
+            instance.forget_upper(du);
         }
         self.clock += 1;
         let seen = self.clock;
@@ -1246,17 +1518,15 @@ mod tests {
     #[test]
     fn parses_options_as_linux() {
         let o = Options::parse(b"lowerdir=a\\:b:c,,index=off,xino=auto").unwrap();
-        assert_eq!(
-            o.lower_paths().unwrap(),
-            vec![b"a:b".to_vec(), b"c".to_vec()]
-        );
+        assert_eq!(o.lower, vec![b"a:b".to_vec(), b"c".to_vec()]);
         assert_eq!(o.index, None, "index means nothing without an upper layer");
         assert_eq!(Options::parse(b"lowerdir=a,bogus"), Err(Errno::EINVAL));
         assert_eq!(Options::parse(b"lowerdir"), Err(Errno::EINVAL));
         assert_eq!(Options::parse(b"redirect_dir=maybe"), Err(Errno::EINVAL));
-        let o = Options::parse(b"lowerdir=a:,upperdir=u").unwrap();
-        assert_eq!(o.lower_paths(), Err(Errno::EINVAL));
-        assert_eq!(o.workdir, None);
+        assert_eq!(
+            Options::parse(b"lowerdir=a:,upperdir=u"),
+            Err(Errno::EINVAL)
+        );
         let o = Options::parse(b"upperdir=u,workdir=w,lowerdir=l,userxattr,volatile").unwrap();
         assert_eq!(
             o.show(),
@@ -1265,6 +1535,92 @@ mod tests {
         assert_eq!(o.private_prefix(), b"user.overlay.");
         assert_eq!(
             Options::parse(b"lowerdir=l,upperdir=u,userxattr,index=on"),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn linux_612_options_and_layer_order() {
+        for invalid in [
+            "override_creds=on",
+            "override_creds=off",
+            "verity",
+            "verity=bad",
+            "uuid",
+            "uuid=bad",
+            "lowerdir=a:b,lowerdir+=c",
+            "lowerdir=a,datadir+=d",
+            "datadir+=d,lowerdir+=l",
+            "lowerdir=:a",
+            "lowerdir=a:",
+            "lowerdir=a::",
+            "lowerdir=a:::d",
+            "lowerdir=a::d:e",
+        ] {
+            assert_eq!(
+                Options::parse(invalid.as_bytes()),
+                Err(Errno::EINVAL),
+                "{invalid}"
+            );
+        }
+        for value in ["on", "require"] {
+            assert_eq!(
+                Options::parse(format!("verity={value}").as_bytes()),
+                Err(Errno::EOPNOTSUPP)
+            );
+        }
+        for (value, suffix) in [
+            ("auto", ""),
+            ("null", ",uuid=null"),
+            ("on", ",uuid=on"),
+            ("off", ",uuid=off"),
+        ] {
+            let opts = Options::parse(
+                format!("lowerdir=l:r,verity=on,verity=off,uuid={value}").as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(opts.show(), format!(",lowerdir=l:r{suffix}"));
+        }
+        for options in [
+            "datadir+=d,metacopy=on",
+            "lowerdir+=l,datadir+=d",
+            "lowerdir=l::d",
+            "lowerdir+=l",
+        ] {
+            assert_eq!(
+                Options::parse(options.as_bytes())
+                    .unwrap()
+                    .validate_layers(),
+                Err(Errno::EINVAL)
+            );
+        }
+        for value in ["off", "nofollow"] {
+            assert_eq!(
+                Options::parse(
+                    format!("lowerdir=l::d,metacopy=on,redirect_dir={value}").as_bytes()
+                ),
+                Err(Errno::EINVAL)
+            );
+        }
+        let opts = Options::parse(br"lowerdir+=has:colon,datadir+=a\,b,metacopy=on").unwrap();
+        opts.validate_layers().unwrap();
+        assert_eq!(opts.lower, [b"has:colon"]);
+        assert_eq!(opts.data, [br"a\,b"]);
+        assert_eq!(
+            opts.show(),
+            r",lowerdir+=has:colon,datadir+=a\134\054b,metacopy=on"
+        );
+        let opts = Options::parse(b"datadir+=ignored,lowerdir=l:r::d::e,metacopy=on").unwrap();
+        opts.validate_layers().unwrap();
+        assert_eq!(opts.lower, [b"l", b"r"]);
+        assert_eq!(opts.data, [b"d", b"e"]);
+        assert_eq!(opts.show(), ",lowerdir=l:r::d::e,metacopy=on");
+        let full = std::iter::repeat_n("lowerdir+=l", MAX_STACK)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(Options::parse(full.as_bytes()).is_ok());
+        assert_eq!(
+            Options::parse(format!("{full},datadir+=d").as_bytes()),
             Err(Errno::EINVAL)
         );
     }
@@ -1328,14 +1684,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn mount_origin_layers(upper: Ino, roots: Vec<Ino>) -> (Overlays, OvlId) {
+        let mut o = Overlays::default();
+        let root = o.add_instance(
+            1,
+            (Some(upper), roots),
+            ((0, 0), vec![]),
+            Options::default(),
+        );
+        (o, root)
+    }
+
+    fn assert_origin(o: &mut Overlays, s: &Store, parent: OvlId, name: &[u8], expected: Ino) {
+        let listing = o.readdir(s, parent).unwrap();
+        assert_eq!(
+            listing.iter().find(|e| e.name == name).unwrap().ino,
+            expected
+        );
+        let id = o.lookup(s, parent, name).unwrap();
+        assert_eq!(o.stat(s, id).unwrap().ino, expected);
+        assert_eq!(o.shown_ino(id), expected);
+    }
+
     #[test]
     fn remount_validates_origin_under_a_live_lower_root() {
+        check_remount_origin(false);
+    }
+
+    #[test]
+    fn remount_validates_ephemeral_origin_under_a_live_lower_root() {
+        check_remount_origin(true);
+    }
+
+    fn check_remount_origin(ephemeral: bool) {
         use super::super::store::{FileTime::At, ROOT, inode_flags};
 
-        let dir = std::env::temp_dir().join(format!("appine-ovl-origin-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "appine-ovl-origin-{ephemeral}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Store::create(&dir).unwrap();
-        let layer = s.mkdir(ROOT, b"lower", 0o755, 0, 0).unwrap();
+        let layer = if ephemeral {
+            s.create_ephemeral_dir(0o755, 0, 0)
+        } else {
+            s.mkdir(ROOT, b"lower", 0o755, 0, 0)
+        }
+        .unwrap();
         let sub = s.mkdir(layer, b"sub", 0o755, 0, 0).unwrap();
         let other = s.mkdir(ROOT, b"other", 0o755, 0, 0).unwrap();
         let upper = s.mkdir(ROOT, b"upper", 0o755, 0, 0).unwrap();
@@ -1343,19 +1738,18 @@ mod tests {
         s.set_flags(sub, inode_flags::NOATIME).unwrap();
         s.set_flags(lower, inode_flags::NODUMP).unwrap();
         s.set_times(upper, Some(At(100)), Some(At(200))).unwrap();
-        let mount = |o: &mut Overlays, roots| {
-            o.add_instance(
-                1,
-                (Some(upper), roots),
-                ((0, 0), vec![]),
-                Options::default(),
-            )
-        };
-        let mut o = Overlays::default();
-        let top = mount(&mut o, vec![layer]);
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
         let d = o.lookup(&s, top, b"sub").unwrap();
         let f = o.lookup(&s, d, b"f").unwrap();
         let copied = o.upper_of(&s, f, CopyUp::All).unwrap();
+        let copied_dir = o.node(d).real();
+        let instance = o.instance_of(d);
+        assert_eq!(
+            instance.origins.borrow()[&copied],
+            CachedOrigin::Valid(lower)
+        );
+        assert!(instance.impure.borrow()[&o.node(d).real()]);
+        assert!(!instance.opaque.borrow()[&o.node(d).real()]);
         assert_eq!(s.flags(o.node(d).real()).unwrap(), inode_flags::NOATIME);
         assert_eq!(s.flags(copied).unwrap(), inode_flags::NODUMP);
         let st = s.stat(upper).unwrap();
@@ -1365,17 +1759,13 @@ mod tests {
         drop(o);
 
         let check = |roots, expected| {
-            let mut o = Overlays::default();
-            let top = mount(&mut o, roots);
-            let listing = o.readdir(&s, top).unwrap();
-            assert_eq!(
-                listing.iter().find(|e| e.name == b"renamed").unwrap().ino,
-                expected
-            );
-            let f = o.lookup(&s, top, b"renamed").unwrap();
-            assert_eq!(o.stat(&s, f).unwrap().ino, expected);
-            assert_eq!(o.shown_ino(f), expected);
+            let (mut o, top) = mount_origin_layers(upper, roots);
+            assert_origin(&mut o, &s, top, b"renamed", expected);
         };
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+        assert_origin(&mut o, &s, top, b"sub", sub);
+        let d = o.lookup(&s, top, b"sub").unwrap();
+        assert_eq!(o.lookup(&s, d, b"f"), Err(Errno::ENOENT));
         check(vec![other], copied);
         check(vec![other, sub], lower);
         s.remove_xattr(upper, b"trusted.overlay.impure").unwrap();
@@ -1383,7 +1773,7 @@ mod tests {
 
         let name = b"trusted.overlay.origin";
         let handle = s.get_xattr(copied, name).unwrap();
-        let wrong_kind = [ORIGIN_V1, &sub.to_le_bytes()].concat();
+        let wrong_kind = s.get_xattr(copied_dir, name).unwrap();
         for malformed in [&b"old"[..], &handle[..handle.len() - 1], &wrong_kind] {
             s.set_xattr(copied, name, malformed, false, false).unwrap();
             check(vec![layer], copied);
@@ -1397,6 +1787,255 @@ mod tests {
         check(vec![layer], copied);
         drop(s);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopened_store_rejects_reused_tmpfs_origin() {
+        let (s, path, _, upper) = writable_layers("origin-restart");
+        let create_lower = |s: &Store| {
+            let layer = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            let (file, _) = s.create_file(layer, b"file", 0o644, 0, 0).unwrap();
+            (layer, file)
+        };
+        let (layer, original) = create_lower(&s);
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+        let id = o.lookup(&s, top, b"file").unwrap();
+        let copied = o.upper_of(&s, id, CopyUp::All).unwrap();
+        drop(o);
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+        assert_origin(&mut o, &s, top, b"file", original);
+        drop((o, s));
+
+        let s = Store::open(&path, &[]).unwrap();
+        let (layer, replacement) = create_lower(&s);
+        assert_eq!(replacement, original);
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+        assert_origin(&mut o, &s, top, b"file", copied);
+        drop(s);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn remount_checks_origin_format_and_order_for_each_allocator() {
+        use std::io::Write;
+        use std::os::unix::fs::FileExt;
+
+        let (s, path, disk_lower, disk_upper) = writable_layers("origin-order");
+        let tmp_lower = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let tmp_upper = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let name = b"trusted.overlay.origin";
+        for (layer, upper, file_name) in [
+            (disk_lower, disk_upper, b"persistent".as_slice()),
+            (disk_lower, tmp_upper, b"mixed"),
+            (tmp_lower, tmp_upper, b"tmpfs"),
+            (tmp_lower, tmp_upper, b"adopted"),
+        ] {
+            let (lower, mut file) = if file_name == b"adopted" {
+                let (ino, file) = s.create_tmpfile(0o600, 0, 0, true, None).unwrap();
+                s.link(layer, file_name, ino).unwrap();
+                (ino, file)
+            } else {
+                s.create_file(layer, file_name, 0o600, 0, 0).unwrap()
+            };
+            file.write_all(b"lower").unwrap();
+            let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+            let id = o.lookup(&s, top, file_name).unwrap();
+            let copied = o.upper_of(&s, id, CopyUp::All).unwrap();
+            let mut data = [0; 5];
+            s.open_object(copied, false)
+                .unwrap()
+                .read_exact_at(&mut data, 0)
+                .unwrap();
+            assert_eq!(&data, b"lower");
+            let check = |expected| {
+                let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+                assert_origin(&mut o, &s, top, file_name, expected);
+            };
+            check(lower);
+            let handle = s.get_xattr(copied, name).unwrap();
+            let legacy = [ORIGIN_V1, &lower.to_le_bytes()].concat();
+            let ephemeral = [
+                ORIGIN_EPHEMERAL_V1,
+                &lower.to_le_bytes(),
+                &s.ephemeral_id().unwrap(),
+            ]
+            .concat();
+            let (expected, wrong_version) = if s.is_ephemeral(lower) {
+                (ephemeral, legacy)
+            } else {
+                (legacy, ephemeral)
+            };
+            assert_eq!(handle, expected);
+            s.set_xattr(copied, name, &wrong_version, false, false)
+                .unwrap();
+            check(copied);
+            if s.is_ephemeral(layer) == s.is_ephemeral(upper) {
+                let (later, _) = s
+                    .create_file(layer, &[file_name, b"-later"].concat(), 0o600, 0, 0)
+                    .unwrap();
+                assert!(later > copied);
+                let mut forged = handle;
+                forged[4..12].copy_from_slice(&later.to_le_bytes());
+                s.set_xattr(copied, name, &forged, false, false).unwrap();
+                check(copied);
+            }
+        }
+        drop(s);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn writable_layers(tag: &str) -> (Store, std::path::PathBuf, Ino, Ino) {
+        use super::super::store::ROOT;
+        let path = std::env::temp_dir().join(format!("appine-ovl-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let s = Store::create(&path).unwrap();
+        let lower = s.mkdir(ROOT, b"lower", 0o755, 0, 0).unwrap();
+        let upper = s.mkdir(ROOT, b"upper", 0o755, 0, 0).unwrap();
+        (s, path, lower, upper)
+    }
+
+    #[test]
+    fn warm_lookup_and_readdir_reuse_private_xattrs_until_remount() {
+        let (s, path, lower, upper) = writable_layers("cache");
+        let ld = s.mkdir(lower, b"d", 0o755, 0, 0).unwrap();
+        let ud = s.mkdir(upper, b"d", 0o755, 0, 0).unwrap();
+        let (original, _) = s.create_file(lower, b"lower-file", 0o644, 0, 0).unwrap();
+        let (file, _) = s.create_file(upper, b"file", 0o644, 0, 0).unwrap();
+        let mount = |o: &mut Overlays| {
+            o.add_instance(
+                1,
+                (Some(upper), vec![lower]),
+                ((0, 0), vec![]),
+                Options {
+                    userxattr: true,
+                    ..Options::default()
+                },
+            )
+        };
+        let mut o = Overlays::default();
+        let top = mount(&mut o);
+        let reads = PRIVATE_XATTR_READS.get();
+        // A cold listing must fill origins even for names without a cached child.
+        let list = |o: &Overlays, root| {
+            o.readdir(&s, root)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.name, e.ino))
+                .collect::<Vec<_>>()
+        };
+        let first = list(&o, top);
+        assert!(PRIVATE_XATTR_READS.get() > reads);
+        let d = o.lookup(&s, top, b"d").unwrap();
+        assert_eq!(o.node(d).lower, [ld]);
+        let warm = PRIVATE_XATTR_READS.get();
+        let f = o.lookup(&s, top, b"file").unwrap();
+        assert_eq!(o.shown_ino(f), file);
+        assert_eq!(o.lookup(&s, top, b"d").unwrap(), d);
+        assert_eq!(list(&o, top), first);
+        assert_eq!(PRIVATE_XATTR_READS.get(), warm);
+        let instance = o.instance_of(top);
+        assert_eq!(instance.origins.borrow()[&file], CachedOrigin::Absent);
+        assert!(!instance.impure.borrow()[&upper]);
+        assert!(!instance.opaque.borrow()[&ud]);
+        assert!(!instance.opaque.borrow()[&ld]);
+
+        o.remove_instance(1);
+        s.set_xattr(ud, b"user.overlay.opaque", b"y", false, false)
+            .unwrap();
+        let handle = [ORIGIN_V1, &original.to_le_bytes()].concat();
+        s.set_xattr(file, b"user.overlay.origin", &handle, false, false)
+            .unwrap();
+        let top = mount(&mut o);
+        let cold = list(&o, top);
+        assert!(cold.contains(&(b"file".to_vec(), original)));
+        let d = o.lookup(&s, top, b"d").unwrap();
+        assert!(o.node(d).lower.is_empty());
+        drop(s);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn link_rollback_and_directory_exchange_update_marker_caches() {
+        let (s, path, lower, upper) = writable_layers("markers");
+        let mut o = Overlays::default();
+        let root = o.add_instance(
+            1,
+            (Some(upper), vec![lower]),
+            ((0, 0), vec![]),
+            Options::default(),
+        );
+        let mut side = |parent: &[u8], name: &[u8]| {
+            s.mkdir(lower, parent, 0o755, 0, 0).unwrap();
+            let up = s.mkdir(upper, parent, 0o755, 0, 0).unwrap();
+            let child = s.mkdir(up, name, 0o755, 0, 0).unwrap();
+            s.set_xattr(child, b"trusted.overlay.origin", b"bad", false, false)
+                .unwrap();
+            let dir = o.lookup(&s, root, parent).unwrap();
+            o.readdir(&s, dir).unwrap();
+            let id = o.lookup(&s, dir, name).unwrap();
+            let instance = o.instance_of(id);
+            assert_eq!(instance.origins.borrow()[&child], CachedOrigin::Invalid);
+            assert!(!instance.impure.borrow()[&up]);
+            assert!(!instance.opaque.borrow()[&child]);
+            (dir, up, child)
+        };
+        let (left, left_up, a) = side(b"left", b"a");
+        let (right, right_up, b) = side(b"right", b"b");
+        let (regular, _) = s.create_file(left_up, b"file", 0o644, 0, 0).unwrap();
+        s.set_xattr(regular, b"trusted.overlay.origin", b"bad", false, false)
+            .unwrap();
+        let file = o.lookup(&s, left, b"file").unwrap();
+        let link = |rollback| {
+            s.transaction(|s| {
+                s.link(right_up, b"link", regular)?;
+                o.mark_origin_parent(s, file, right_up)?;
+                if rollback { Err(Errno::EIO) } else { Ok(()) }
+            })
+        };
+        assert_eq!(link(true), Err(Errno::EIO));
+        o.readdir(&s, right).unwrap();
+        assert!(!o.instance_of(right).impure.borrow()[&right_up]);
+        link(false).unwrap();
+        o.readdir(&s, right).unwrap();
+        assert!(o.instance_of(right).impure.borrow()[&right_up]);
+        o.remove(&s, right, b"link", false).unwrap();
+        assert_eq!(
+            o.instance_of(left).origins.borrow()[&regular],
+            CachedOrigin::Invalid
+        );
+        o.remove(&s, left, b"file", false).unwrap();
+        assert!(!o.instance_of(left).origins.borrow().contains_key(&regular));
+
+        o.rename(&s, (left, b"a"), (right, b"b"), (false, true))
+            .unwrap();
+        let instance = o.instance_of(root);
+        for parent in [left_up, right_up] {
+            assert!(instance.impure.borrow()[&parent]);
+            assert_eq!(
+                s.get_xattr(parent, b"trusted.overlay.impure").unwrap(),
+                b"y"
+            );
+        }
+        for child in [a, b] {
+            assert!(instance.opaque.borrow()[&child]);
+            assert_eq!(s.get_xattr(child, b"trusted.overlay.opaque").unwrap(), b"y");
+        }
+        // Populate the directories' own impure entries before replacement and rmdir.
+        for (dir, name) in [(left, b"a"), (right, b"b")] {
+            let id = o.lookup(&s, dir, name).unwrap();
+            o.readdir(&s, id).unwrap();
+        }
+        o.rename(&s, (left, b"a"), (right, b"b"), (false, false))
+            .unwrap();
+        o.remove(&s, right, b"b", true).unwrap();
+        let instance = o.instance_of(root);
+        for child in [a, b] {
+            assert!(!instance.origins.borrow().contains_key(&child));
+            assert!(!instance.impure.borrow().contains_key(&child));
+            assert!(!instance.opaque.borrow().contains_key(&child));
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     /// A node stays linked while its directory has it: a rename moves it, removal and being
@@ -1695,5 +2334,37 @@ mod tests {
         o.remove_instance(0x33);
         assert!(o.nodes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_bit_tracks_wants_sweep_across_orphans_and_sweep() {
+        let bits = Rc::new(Cell::new(0u32));
+        let mut o = Overlays::with_sweep_bits(bits.clone());
+        let root = o.add_instance(
+            1,
+            (Some(1), Vec::new()),
+            ((0, 0), Vec::new()),
+            Options::default(),
+        );
+        assert_eq!(bits.get() & super::super::VFS_OVERLAY_SWEEP, 0);
+        for i in 0..ORPHANS_MIN {
+            let id = o.add_node(OvlNode {
+                dev: 1,
+                parent: root,
+                name: format!("f{i}").into_bytes(),
+                upper: Some(i as u64 + 10),
+                lower: Vec::new(),
+                origin: None,
+                children: HashMap::new(),
+                seen: 0,
+                touched: Cell::new(0),
+            });
+            o.orphan(id);
+        }
+        assert!(o.wants_sweep());
+        assert_ne!(bits.get() & super::super::VFS_OVERLAY_SWEEP, 0);
+        o.sweep(&HashSet::new(), u64::MAX);
+        assert!(!o.wants_sweep());
+        assert_eq!(bits.get() & super::super::VFS_OVERLAY_SWEEP, 0);
     }
 }

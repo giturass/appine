@@ -2,26 +2,30 @@ package io.github.mthli.appine
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import androidx.core.content.edit
 import io.github.mthli.appine.Rootfs.BASH_HOOK
+import io.github.mthli.appine.Rootfs.DEBIAN_BASH_HOOK
 import io.github.mthli.appine.Rootfs.RESUMES
 import io.github.mthli.appine.Rootfs.UNMARKED_PROFILE
-import io.github.mthli.appine.Rootfs.configure
+import io.github.mthli.appine.Rootfs.ensureShellRcHooks
 import io.github.mthli.appine.Rootfs.fetch
 import io.github.mthli.appine.Rootfs.writeProfile
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.SyncFailedException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.thread
 import kotlin.concurrent.write
@@ -35,12 +39,26 @@ import kotlin.concurrent.write
  */
 internal object Rootfs {
     private const val TAG = "Rootfs"
+    private const val TRASH_MARKER = ".trash-"
+
+    /** Serializes background deletion of retired rootfs trees so swaps and cancellations return promptly. */
+    private val cleanup = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "appine-rootfs-cleanup").apply { isDaemon = true }
+    }
+    private val trashSeq = AtomicLong(0)
 
     /**
      * A tarball to download: `urls` are several sources of the same file; the digest is fixed, so
      * any of them is equally trustworthy.
      */
     data class Download(val urls: List<String>, val sha256: String, val size: Long)
+
+    enum class Mirror(val label: Int, val alpineHost: String, val debianHost: String = alpineHost) {
+        OFFICIAL(R.string.mirror_official, "dl-cdn.alpinelinux.org", "deb.debian.org"),
+        TUNA(R.string.mirror_tuna, "mirrors.tuna.tsinghua.edu.cn"),
+        USTC(R.string.mirror_ustc, "mirrors.ustc.edu.cn"),
+        ALIYUN(R.string.mirror_aliyun, "mirrors.aliyun.com"),
+    }
 
     /**
      * The distros to choose from. `mirrors` is the built-in mirror list (the first one, the
@@ -50,18 +68,13 @@ internal object Rootfs {
     enum class Distro(
         val label: String,
         val download: Download?,
-        val mirrors: List<String>,
+        val sourcesPath: String,
         val probe: String,
     ) {
         ALPINE(
             "Alpine Linux ${BuildConfig.ALPINE_BRANCH.removePrefix("v")}",
             null,
-            listOf(
-                "https://dl-cdn.alpinelinux.org/alpine",
-                "https://mirrors.tuna.tsinghua.edu.cn/alpine",
-                "https://mirrors.ustc.edu.cn/alpine",
-                "https://mirrors.aliyun.com/alpine",
-            ),
+            "/etc/apk/repositories",
             "${BuildConfig.ALPINE_BRANCH}/main/aarch64/APKINDEX.tar.gz",
         ),
 
@@ -80,24 +93,58 @@ internal object Rootfs {
                 "dfb68c024d5cdf4872bb7f0be8d63874aa6d0b7a0050f1b06169573e34ea543a",
                 49_776_179,
             ),
-            listOf(
-                "deb.debian.org",
-                "mirrors.tuna.tsinghua.edu.cn",
-                "mirrors.ustc.edu.cn",
-                "mirrors.aliyun.com",
-            ),
+            "/etc/apt/sources.list.d/debian.sources",
             "debian/dists/trixie/InRelease",
-        ),
+        );
+
+        fun address(mirror: Mirror): String =
+            if (this == ALPINE) "https://${mirror.alpineHost}/alpine" else mirror.debianHost
+
+        val mirrors: List<String> get() = Mirror.entries.map(::address)
     }
 
-    /** Thrown when a download is aborted ([download]'s `cancelled` returns true). */
+    /** Thrown when a download or backup operation is cancelled. */
     class Cancelled : IOException("cancelled")
+
+    /** Structured reasons a backup export or import failed. */
+    enum class BackupFailure {
+        NO_SPACE,
+        UNSUPPORTED_DISTRO,
+        WRONG_ARCHITECTURE,
+        INVALID_ARCHIVE,
+    }
+
+    /** Typed backup failure mapped from native error codes for localized UI messages. */
+    class BackupError(val failure: BackupFailure, message: String, cause: Throwable? = null) :
+        IOException(message, cause)
 
     /** The server sent more than the pinned length ([fetch]); resuming would not help. */
     private class Oversize(message: String) : IOException(message)
 
     /** An account in `/etc/passwd`. */
     data class Account(val name: String, val uid: Int, val gid: Int, val home: String)
+
+    /** Result of [prepareStart]: whether `/etc/appine/browser` was written and OpenRC setup is already done. */
+    data class StartPreparation(val browserReady: Boolean, val openRcDone: Boolean)
+
+    /** Host read/write operations on a single open store session (mocked in JVM unit tests). */
+    internal interface StoreAccess {
+        @Throws(IOException::class)
+        fun readFile(path: String): ByteArray?
+
+        @Throws(IOException::class)
+        fun writeFile(
+            path: String,
+            data: ByteArray,
+            mode: Int = MODE_FILE,
+            overwrite: Boolean = true,
+            uid: Int = 0,
+            gid: Int = 0,
+        )
+    }
+
+    private const val MODE_FILE = 420 // 0644
+    private const val MODE_EXEC = 493 // 0755
 
     /** The first argument that makes `login.sh` only rewrite the NOPASSWD rules ([LoginRules]). */
     private const val REFRESH_RULES = "--refresh-rules"
@@ -156,6 +203,217 @@ internal object Rootfs {
     }
 
     /**
+     * Completes or rolls back an interrupted backup store swap before [isReady] / startup runs:
+     * restores `rootfs.old` if the process died between the two renames, and retires leftover
+     * `rootfs.tmp` / `rootfs.old` / `rootfs.trash-*` directories once `rootfs/meta.db` is present.
+     */
+    fun recoverSwap(context: Context) = recoverSwap(
+        store = store(context),
+        retire = { deleteInBackground(it, "leftover ${it.path}") },
+    )
+
+    internal fun recoverSwap(
+        store: File,
+        syncParent: (File) -> Unit = ::syncDir,
+        retire: (File) -> Unit = { it.deleteQuietly("leftover ${it.path}") },
+    ) {
+        val toRetire = access.write {
+            val parent = store.parentFile ?: return@write emptyList()
+            val tmp = File(parent, "${store.name}.tmp")
+            val old = File(parent, "${store.name}.old")
+            if (!isReady(store) && isReady(old)) {
+                store.deleteQuietly("partial ${store.path} during swap recovery")
+                if (old.renameTo(store)) {
+                    syncParent(parent)
+                } else {
+                    Log.w(TAG, "cannot restore ${old.path} to ${store.path}")
+                }
+            }
+            if (!isReady(store)) return@write emptyList()
+            buildList {
+                for (stale in listOf(tmp, old)) {
+                    stageForCleanup(stale, store.name, "leftover ${stale.path}")?.let(::add)
+                }
+                for (trash in trashDirs(parent, store.name)) {
+                    if (trash !in this) add(trash)
+                }
+            }
+        }
+        for (dir in toRetire) retire(dir)
+    }
+
+    @SuppressLint("ApplySharedPref") // Must be durable alongside the swapped rootfs
+    private fun commitDistro(context: Context, distro: Distro) {
+        prefs(context).edit(commit = true) { putString(KEY_DISTRO, distro.name) }
+    }
+
+    /**
+     * Streams the stopped store at [store] as a PAX `.tar.gz` archive into [pfd] under the write
+     * lock (excluding DocumentsProvider opens while reading the store). Flushes [pfd] when
+     * supported. Blocks; call on a background thread.
+     */
+    @Throws(IOException::class)
+    fun exportBackup(
+        context: Context,
+        pfd: ParcelFileDescriptor,
+        cancelFlag: Long,
+        onProgress: BackupProgress?,
+        store: File = store(context),
+        onFinalizing: () -> Unit = {},
+    ) = access.write {
+        runBackupNative { Native.exportRootfs(store.path, pfd.fd, cancelFlag, onProgress) }
+        onFinalizing()
+        try {
+            pfd.fileDescriptor.sync()
+        } catch (_: SyncFailedException) {
+            // SAF pipes and virtual providers may not support fsync on their descriptor.
+        }
+    }
+
+    /**
+     * Imports a `.tar.gz` backup from [pfd] into `rootfs.tmp`, validates the distro and aarch64
+     * `/bin/sh`, syncs durability, and atomically swaps it into [store] under [access]. On any
+     * error or cancellation prior to swap, retires `rootfs.tmp` and leaves [store] untouched.
+     * Returns the detected [Distro]. Blocks; call on a background thread.
+     */
+    @Throws(IOException::class)
+    fun importBackup(
+        context: Context,
+        pfd: ParcelFileDescriptor,
+        cancelFlag: Long,
+        onProgress: BackupProgress?,
+        store: File = store(context),
+        isCancelled: () -> Boolean = { false },
+        onFinalizing: () -> Unit = {},
+    ): Distro {
+        val parent = store.parentFile ?: throw IOException("store has no parent directory")
+        val tmp = File(parent, "${store.name}.tmp")
+        val old = File(parent, "${store.name}.old")
+        awaitCleanup()
+        tmp.deleteRecursively()
+        for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
+        try {
+            runBackupNative { Native.importRootfsFd(tmp.path, pfd.fd, cancelFlag, onProgress) }
+            if (isCancelled()) throw Cancelled()
+            onFinalizing()
+            val distroName = runBackupNative { Native.validateBackupStore(tmp.path) }
+            val distro = when (distroName) {
+                "alpine" -> Distro.ALPINE
+                "debian" -> Distro.DEBIAN
+                else -> throw BackupError(BackupFailure.INVALID_ARCHIVE, "unknown backup distro: $distroName")
+            }
+            if (isCancelled()) throw Cancelled()
+            Native.syncRootfs(tmp.path)
+            if (isCancelled()) throw Cancelled()
+            swapStore(
+                tmp = tmp,
+                store = store,
+                old = old,
+                onSwapped = { if (store == store(context)) commitDistro(context, distro) },
+                retireOld = { deleteInBackground(it, "old rootfs ${it.path}") },
+            )
+            return distro
+        } catch (e: Throwable) {
+            stageForCleanup(tmp, store.name, "aborted ${tmp.path}")?.let {
+                deleteInBackground(it, "aborted ${it.path}")
+            }
+            throw e
+        }
+    }
+
+    /**
+     * Atomically replaces [store] with staged [tmp] under [access], rolling back to [old] if the
+     * second rename fails, advancing [generation], invoking [onSwapped] after directory sync, and
+     * renaming [old] aside for [retireOld] outside the write lock.
+     */
+    @Throws(IOException::class)
+    internal fun swapStore(
+        tmp: File,
+        store: File,
+        old: File,
+        syncParent: (File) -> Unit = ::syncDir,
+        rename: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+        onSwapped: () -> Unit = {},
+        retireOld: (File) -> Unit = { it.deleteQuietly("old rootfs ${it.path}") },
+    ) {
+        val toRetire = access.write {
+            val parent = store.parentFile ?: throw IOException("store has no parent directory")
+            old.deleteQuietly("stale ${old.path}")
+            val hadStore = store.exists()
+            if (hadStore && !rename(store, old)) {
+                throw IOException("cannot move existing rootfs aside")
+            }
+            if (!rename(tmp, store)) {
+                if (hadStore && old.exists() && !rename(old, store)) {
+                    Log.e(TAG, "cannot restore ${old.path} to ${store.path} after failed swap")
+                }
+                throw IOException("cannot move imported rootfs into place")
+            }
+            syncParent(parent)
+            onSwapped()
+            generation++
+            stageForCleanup(old, store.name, "old rootfs ${old.path}", rename)
+        }
+        if (toRetire != null) retireOld(toRetire)
+    }
+
+    /**
+     * Renames [dir] to a unique sibling trash name so deletion can happen outside [access] or on
+     * [cleanup], falling back to inline deletion if renaming fails.
+     */
+    private fun stageForCleanup(
+        dir: File,
+        storeName: String,
+        what: String,
+        rename: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+    ): File? {
+        if (!dir.exists()) return null
+        val parent = dir.parentFile
+        if (parent != null) {
+            val trash = trashDir(parent, storeName)
+            if (rename(dir, trash)) return trash
+        }
+        dir.deleteQuietly(what)
+        return null
+    }
+
+    private fun trashDir(parent: File, storeName: String): File =
+        File(parent, "$storeName$TRASH_MARKER${System.nanoTime()}-${trashSeq.incrementAndGet()}")
+
+    private fun trashDirs(parent: File, storeName: String): List<File> {
+        val prefix = "$storeName$TRASH_MARKER"
+        return parent.listFiles { f -> f.name.startsWith(prefix) }?.toList().orEmpty()
+    }
+
+    private fun deleteInBackground(dir: File, what: String = dir.path) {
+        cleanup.execute { dir.deleteQuietly(what) }
+    }
+
+    /** Waits for queued background deletions so their disk space is available before a new import or reset. */
+    private fun awaitCleanup() {
+        runCatching { cleanup.submit {}.get() }
+    }
+
+    private inline fun <R> runBackupNative(block: () -> R): R = try {
+        block()
+    } catch (e: IOException) {
+        throw mapBackupError(e)
+    }
+
+    private fun File.deleteQuietly(what: String) {
+        if (exists() && !deleteRecursively()) Log.w(TAG, "cannot delete $what")
+    }
+
+    internal fun mapBackupError(e: IOException): IOException = when (val msg = e.message) {
+        "backup:canceled" -> Cancelled()
+        "backup:nospace" -> BackupError(BackupFailure.NO_SPACE, msg, e)
+        "backup:unsupported_distro" -> BackupError(BackupFailure.UNSUPPORTED_DISTRO, msg, e)
+        "backup:wrong_architecture" -> BackupError(BackupFailure.WRONG_ARCHITECTURE, msg, e)
+        "backup:invalid_archive" -> BackupError(BackupFailure.INVALID_ARCHIVE, msg, e)
+        else -> e
+    }
+
+    /**
      * Imports [distro] into store [store] (by default the one the app uses). It is first imported
      * into a temporary directory and renamed when done, so a kill midway means starting over next
      * time, with the same distro ([importing]). The tarball to download stays in the cache
@@ -163,7 +421,6 @@ internal object Rootfs {
      * retrying a failed or killed import needs no new download. Blocks; call it on a background
      * thread.
      */
-    @SuppressLint("ApplySharedPref") // The record must be on disk before the import starts
     @Throws(IOException::class)
     fun prepare(
         context: Context,
@@ -172,11 +429,16 @@ internal object Rootfs {
         store: File = store(context),
         startMirrorProbes: (Distro) -> Map<String, Future<Double?>> = { emptyMap() },
     ) {
+        recoverSwap(store)
         if (isReady(store)) return
+        awaitCleanup()
+        store.parentFile?.let { parent ->
+            for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
+        }
         // The next launch resumes this distro if the app is killed before the store is in place,
         // and once the store is there, the record is its own. Only the app's own store has one (the
         // instrumentation tests import into others)
-        if (store == store(context)) prefs(context).edit(commit = true) { putString(KEY_DISTRO, distro.name) }
+        if (store == store(context)) commitDistro(context, distro)
         val tmp = File(store.parentFile, "${store.name}.tmp")
         tmp.deleteRecursively()
         val tarball = tarball(context, distro)
@@ -190,9 +452,11 @@ internal object Rootfs {
         val probes = startMirrorProbes(distro)
         try {
             Native.importRootfs(tmp.path, tarball.path)
-            configure(context, tmp.path, distro)
-            val (path, content) = sources(distro, selectMirror(distro, probes))
-            write(tmp.path, path, content)
+            withStore(tmp.path) { access ->
+                configure(context, access, distro)
+                val mirror = selectMirror(distro, probes)
+                write(access, distro.sourcesPath, distro.sources(mirror))
+            }
         } finally {
             probes.values.forEach { it.cancel(true) }
         }
@@ -219,27 +483,27 @@ internal object Rootfs {
     }
 
     @Throws(IOException::class)
-    private fun configure(context: Context, store: String, distro: Distro) {
-        write(store, "/etc/hostname", "localhost\n")
+    private fun configure(context: Context, access: StoreAccess, distro: Distro) {
+        write(access, "/etc/hostname", "localhost\n")
         if (distro == Distro.ALPINE) {
-            write(store, "/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n", overwrite = false)
-            useBash(context, store)
-            cachePackages(context, store, "procps")
-            cachePackages(context, store, "bubblewrap")
+            write(access, "/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n", overwrite = false)
+            useBash(context, access)
+            cachePackages(context, access, "procps")
+            cachePackages(context, access, "bubblewrap")
         } else {
             // Debian's has no hosts, and resolv.conf points at 1.1.1.1. DNS must go through the
             // kernel layer's stub (the kernel/net map) for the system's Private DNS and VPNs to
             // take effect
-            write(store, "/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")
-            write(store, "/etc/resolv.conf", "nameserver 127.0.0.53\n")
+            write(access, "/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")
+            write(access, "/etc/resolv.conf", "nameserver 127.0.0.53\n")
         }
-        writeProfile(context, store, distro)
+        writeProfile(access, distro) { asset(context, it) }
         val (packages, install) = when (distro) {
             Distro.ALPINE -> "apk" to "apk add"
             Distro.DEBIAN -> "apt" to "apt install"
         }
         write(
-            store, "/etc/motd",
+            access, "/etc/motd",
             """
             Welcome to Appine!
             ${distro.label}, running on Android.
@@ -261,42 +525,123 @@ internal object Rootfs {
         )
     }
 
-    /** The package manager's sources: which file they are written in and what the content is. */
-    private fun sources(distro: Distro, mirror: String): Pair<String, String> = when (distro) {
-        Distro.ALPINE -> "/etc/apk/repositories" to
-            "$mirror/${BuildConfig.ALPINE_BRANCH}/main\n$mirror/${BuildConfig.ALPINE_BRANCH}/community\n"
-        // The rootfs has no ca-certificates, so apt uses http (the packages are signed)
-        Distro.DEBIAN -> "/etc/apt/sources.list.d/debian.sources" to
-            """
-            Types: deb
-            URIs: http://$mirror/debian
-            Suites: trixie trixie-updates
-            Components: main
-            Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+    /** The complete package source preset shared by import and Settings. */
+    private fun Distro.sources(mirror: Mirror): String {
+        val address = address(mirror)
+        return when (this) {
+            Distro.ALPINE ->
+                "$address/${BuildConfig.ALPINE_BRANCH}/main\n$address/${BuildConfig.ALPINE_BRANCH}/community\n"
+            // The rootfs has no ca-certificates, so apt uses http (the packages are signed)
+            Distro.DEBIAN ->
+                """
+                Types: deb
+                URIs: http://$address/debian
+                Suites: trixie trixie-updates
+                Components: main
+                Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
 
-            Types: deb
-            URIs: http://$mirror/debian-security
-            Suites: trixie-security
-            Components: main
-            Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+                Types: deb
+                URIs: http://$address/debian-security
+                Suites: trixie-security
+                Components: main
+                Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
 
-            """.trimIndent()
+                """.trimIndent()
+        }
     }
+
+    data class PackageSources(val mirror: Mirror?, val fingerprint: String)
+
+    /** Use the same guest path for inspection and publication, including any guest mounts. */
+    fun packageSources(machine: Long, distro: Distro): PackageSources {
+        val fingerprint = sourceFingerprint(machine, distro.sourcesPath)
+        val mirror = Mirror.entries.firstOrNull {
+            val content = distro.sources(it).toByteArray()
+            hex(MessageDigest.getInstance("SHA-256").digest(content)) == fingerprint
+        }
+        return PackageSources(mirror, fingerprint)
+    }
+
+    private fun sourceFingerprint(machine: Long, path: String): String {
+        val console = Native.openConsole(machine, 1, 100)
+        return try {
+            val argv = arrayOf("sh", "-c", SOURCE_FINGERPRINT + "\nfingerprint \"\$1\"", "appine-mirror", path)
+            val pid = Native.spawn(machine, console, "/bin/sh", argv, ConsolePty.ENVIRONMENT)
+            val output = StringBuilder()
+            val buf = ByteArray(128)
+            while (true) {
+                val n = Native.read(machine, console, buf)
+                if (n <= 0) break
+                if (output.length < 128) output.append(buf.decodeToString(0, n))
+            }
+            if (Native.waitFor(machine, pid) != 0) throw IOException("Cannot inspect package sources")
+            output.toString().trim()
+        } finally {
+            Native.closeConsole(machine, console)
+        }
+    }
+
+    // A symlink is custom even if its target contains a preset. A confirmed replacement changes
+    // the directory entry itself and leaves the target file alone.
+    private val SOURCE_FINGERPRINT = $$"""
+        fingerprint() {
+            if [ -L "$1" ]; then
+                link=$(readlink "$1") || return 1
+                sum=$(printf '%s' "$link" | sha256sum) || return 1
+                printf 'link:%s\n' "${sum%% *}"
+            elif [ -f "$1" ]; then
+                sum=$(sha256sum < "$1") || return 1
+                printf '%s\n' "${sum%% *}"
+            elif [ ! -e "$1" ]; then
+                echo missing
+            else
+                return 1
+            fi
+        }
+    """.trimIndent()
+
+    /** Publish through the running kernel so package readers see one complete file. */
+    fun applyMirror(machine: Long, distro: Distro, mirror: Mirror, previous: PackageSources): Boolean {
+        val argv = arrayOf(
+            "sh", "-c", APPLY_MIRROR, "appine-mirror", distro.sourcesPath,
+            distro.sources(mirror), previous.fingerprint,
+        )
+        val pid = Native.spawn(machine, -1, "/bin/sh", argv, ConsolePty.ENVIRONMENT)
+        return when (val status = Native.waitFor(machine, pid)) {
+            0 -> true
+            3 -> false // The file changed since the picker or confirmation was shown.
+            else -> throw IOException("Cannot apply package source preset (exit $status)")
+        }
+    }
+
+    private val APPLY_MIRROR = SOURCE_FINGERPRINT + "\n" + $$"""
+        set -eu
+        path=$1
+        tmp=$(mktemp "${1%/*}/.appine-mirror.XXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        printf '%s' "$2" > "$tmp"
+        chmod 644 "$tmp"
+        current=$(fingerprint "$path")
+        [ "$current" = "$3" ] || exit 3
+        mv -fT "$tmp" "$path"
+    """.trimIndent()
 
     /** Copies a bundle from the APK to the guest's package cache. */
     @Throws(IOException::class)
-    private fun cachePackages(context: Context, store: String, bundle: String): Boolean {
+    private fun cachePackages(context: Context, access: StoreAccess, bundle: String): Boolean {
         val packages = context.assets.list(bundle).orEmpty()
         for (name in packages) {
-            cachePackage(context, store, "$bundle/$name")
+            cachePackage(context, access, "$bundle/$name")
         }
         return packages.isNotEmpty()
     }
 
-    private fun cachePackage(context: Context, store: String, source: String, target: String = source) {
-        val data = context.assets.open(source).use { it.readBytes() }
-        write(store, "/var/cache/appine/$target", data)
-    }
+    private fun cachePackage(
+        context: Context,
+        access: StoreAccess,
+        source: String,
+        target: String = source,
+    ) = write(access, "/var/cache/appine/$target", asset(context, source))
 
     /**
      * Makes bash the login shell of a system imported from Alpine instead of busybox ash: puts the
@@ -309,9 +654,9 @@ internal object Rootfs {
      * sets), and copy `/etc/skel`. Systems imported before keep their shells.
      */
     @Throws(IOException::class)
-    private fun useBash(context: Context, store: String) {
-        if (!cachePackages(context, store, "bash")) return
-        val passwd = Native.readFile(store, "/etc/passwd") ?: return
+    private fun useBash(context: Context, access: StoreAccess) {
+        if (!cachePackages(context, access, "bash")) return
+        val passwd = access.readFile("/etc/passwd") ?: return
         val lines = String(passwd).split('\n').map { line ->
             val fields = line.split(':')
             if (fields.size == 7 && fields[0] == "root" && fields[6] == "/bin/sh") {
@@ -320,8 +665,8 @@ internal object Rootfs {
                 line
             }
         }
-        write(store, "/etc/passwd", lines.joinToString("\n"))
-        ensureBashStartup(store)
+        write(access, "/etc/passwd", lines.joinToString("\n"))
+        ensureBashStartup(access)
     }
 
     /**
@@ -339,14 +684,21 @@ internal object Rootfs {
      * tabs in the current tab's, the android/terminal map).
      */
     @Throws(IOException::class)
-    private fun writeProfile(context: Context, store: String, distro: Distro) {
-        write(store, "/etc/profile.d/appine.ashrc", asset(context, "ashrc.sh"))
-        write(store, "/etc/profile.d/appine.bashrc", asset(context, "bashrc.sh"))
-        write(store, "/etc/profile.d/appine.zshrc", asset(context, "zshrc.sh"))
-        write(store, "/etc/appine/zsh/.zshenv", ZSHENV)
-        if (distro == Distro.ALPINE) write(store, "/etc/bash/appine.sh", BASH_HOOK)
-        write(store, "/etc/profile.d/appine.sh", asset(context, "profile.sh"))
-        ensureShellRcHooks(store, distro)
+    private fun writeProfile(
+        access: StoreAccess,
+        distro: Distro,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+        readAsset: (String) -> ByteArray,
+    ) {
+        fun writeAsset(path: String, asset: String) =
+            runSetupStep(path, onFailure) { write(access, path, readAsset(asset)) }
+        writeAsset("/etc/profile.d/appine.ashrc", "ashrc.sh")
+        writeAsset("/etc/profile.d/appine.bashrc", "bashrc.sh")
+        writeAsset("/etc/profile.d/appine.zshrc", "zshrc.sh")
+        writeStep(access, "/etc/appine/zsh/.zshenv", onFailure) { ZSHENV }
+        if (distro == Distro.ALPINE) writeStep(access, "/etc/bash/appine.sh", onFailure) { BASH_HOOK }
+        writeAsset("/etc/profile.d/appine.sh", "profile.sh")
+        ensureShellRcHooks(access, distro, onFailure)
     }
 
     /**
@@ -400,19 +752,19 @@ if [[ -o interactive ]] && [[ -r /etc/profile.d/appine.zshrc ]]; then . /etc/pro
 
     @Throws(IOException::class)
     private fun appendRcHook(
-        store: String,
+        access: StoreAccess,
         path: String,
         doneMarker: String,
         needle: String,
         hook: String,
     ): Boolean {
-        val current = runCatching { Native.readFile(store, path) }.getOrNull() ?: return false
+        val current = runCatching { access.readFile(path) }.getOrNull() ?: return false
         val text = current.decodeToString()
         if (!text.contains(needle)) {
             val sep = if (text.isEmpty() || text.endsWith("\n")) "\n" else "\n\n"
-            write(store, path, text + sep + hook)
+            write(access, path, text + sep + hook)
         }
-        write(store, doneMarker, "")
+        write(access, doneMarker, "")
         return true
     }
 
@@ -423,18 +775,26 @@ if [[ -o interactive ]] && [[ -r /etc/profile.d/appine.zshrc ]]; then . /etc/pro
      * user removed.
      */
     @Throws(IOException::class)
-    private fun ensureShellRcHooks(store: String, distro: Distro) {
-        if (distro == Distro.DEBIAN && Native.readFile(store, DEBIAN_BASHRC_HOOK_DONE) == null) {
-            appendRcHook(store, "/etc/bash.bashrc", DEBIAN_BASHRC_HOOK_DONE, "/etc/profile.d/appine.bashrc", DEBIAN_BASH_HOOK)
+    private fun ensureShellRcHooks(
+        access: StoreAccess,
+        distro: Distro,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ) {
+        if (distro == Distro.DEBIAN && readMarker(access, DEBIAN_BASHRC_HOOK_DONE, onFailure) == false) {
+            runSetupStep("/etc/bash.bashrc", onFailure) {
+                appendRcHook(access, "/etc/bash.bashrc", DEBIAN_BASHRC_HOOK_DONE, "/etc/profile.d/appine.bashrc", DEBIAN_BASH_HOOK)
+            }
         }
-        if (Native.readFile(store, ZSH_RC_HOOK_DONE) == null) {
-            val appended = appendRcHook(store, "/etc/zsh/zshrc", ZSH_RC_HOOK_DONE, "/etc/profile.d/appine.zshrc", ZSH_RC_HOOK)
-            if (!appended &&
-                runCatching { Native.readFile(store, "/etc/zsh/zprofile") }.getOrNull() != null &&
-                !exists(store, "/etc/zsh/zshrc")
-            ) {
-                write(store, "/etc/zsh/zshrc", ZSH_RC_HOOK, overwrite = false)
-                write(store, ZSH_RC_HOOK_DONE, "")
+        if (readMarker(access, ZSH_RC_HOOK_DONE, onFailure) == false) {
+            runSetupStep("/etc/zsh/zshrc", onFailure) {
+                val appended = appendRcHook(access, "/etc/zsh/zshrc", ZSH_RC_HOOK_DONE, "/etc/profile.d/appine.zshrc", ZSH_RC_HOOK)
+                if (!appended &&
+                    runCatching { access.readFile("/etc/zsh/zprofile") }.getOrNull() != null &&
+                    !exists(access, "/etc/zsh/zshrc")
+                ) {
+                    write(access, "/etc/zsh/zshrc", ZSH_RC_HOOK, overwrite = false)
+                    write(access, ZSH_RC_HOOK_DONE, "")
+                }
             }
         }
     }
@@ -472,75 +832,180 @@ esac
      * `~/.bash_login`. Records completion so later deletions persist.
      */
     @Throws(IOException::class)
-    fun ensureBashStartup(context: Context) {
+    fun ensureBashStartup(
+        context: Context,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ) {
         if (installed(context) != Distro.ALPINE) return
-        ensureBashStartup(store(context).path)
+        ensureBashStartup(store(context).path, onFailure)
     }
 
     /** Seeds Alpine's bash startup files in [store] once (used at import and by tests). */
     @Throws(IOException::class)
-    fun ensureBashStartup(store: String) {
-        if (Native.readFile(store, BASH_STARTUP_DONE) != null) return
-        write(store, "/etc/skel/.bash_profile", BASH_PROFILE, overwrite = false)
-        write(store, "/etc/skel/.bashrc", BASHRC, overwrite = false)
-        for ((account, shell) in accounts(store)) {
+    fun ensureBashStartup(
+        store: String,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ) {
+        withStore(store) { access -> ensureBashStartup(access, onFailure) }
+    }
+
+    @Throws(IOException::class)
+    private fun ensureBashStartup(
+        access: StoreAccess,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ) {
+        if (readMarker(access, BASH_STARTUP_DONE, onFailure) != false) return
+        var complete = true
+        if (!writeStep(access, "/etc/skel/.bash_profile", onFailure, overwrite = false) { BASH_PROFILE }) complete = false
+        if (!writeStep(access, "/etc/skel/.bashrc", onFailure, overwrite = false) { BASHRC }) complete = false
+        for ((account, shell) in accounts(access)) {
             if (shell != "/bin/bash" || account.gid < 0) continue
             if (account.name == ConsolePty.LOGIN_ROOT || account.uid in 1000..65533) {
-                seedBashHome(store, account)
+                if (!seedBashHome(access, account, onFailure)) complete = false
             }
         }
-        write(store, BASH_STARTUP_DONE, "")
+        if (complete) writeStep(access, BASH_STARTUP_DONE, onFailure) { "" }
     }
 
-    private fun seedBashHome(store: String, account: Account) {
+    private fun seedBashHome(
+        access: StoreAccess,
+        account: Account,
+        onFailure: (String, IOException) -> Unit,
+    ): Boolean {
         val home = account.home.trimEnd('/')
-        if (!home.startsWith("/") || home.isEmpty()) return
+        if (!home.startsWith("/") || home.isEmpty()) return true
         // Do not create missing home directories as root; symlinks are rejected below by `exists`.
-        if (!hasNonRegularEntry(store, home)) return
+        if (!hasNonRegularEntry(access, home)) return true
+        var complete = true
         val hasLoginFile = listOf(".bash_profile", ".bash_login", ".profile")
-            .any { exists(store, "$home/$it") }
-        if (!hasLoginFile) {
-            write(store, "$home/.bash_profile", BASH_PROFILE, overwrite = false, uid = account.uid, gid = account.gid)
+            .any { exists(access, "$home/$it") }
+        if (!hasLoginFile &&
+            !writeStep(access, "$home/.bash_profile", onFailure, overwrite = false, uid = account.uid, gid = account.gid) { BASH_PROFILE }
+        ) {
+            complete = false
         }
-        if (!exists(store, "$home/.bashrc")) {
-            write(store, "$home/.bashrc", BASHRC, overwrite = false, uid = account.uid, gid = account.gid)
+        val bashrc = "$home/.bashrc"
+        if (!exists(access, bashrc) &&
+            !writeStep(access, bashrc, onFailure, overwrite = false, uid = account.uid, gid = account.gid) { BASHRC }
+        ) {
+            complete = false
         }
+        return complete
     }
 
-    private fun hasNonRegularEntry(store: String, path: String): Boolean = try {
-        Native.readFile(store, path)
+    @Throws(IOException::class)
+    private fun <R> withStore(store: String, block: (StoreAccess) -> R): R {
+        var result: Any? = null
+        Native.withStore(store) { session ->
+            val access = object : StoreAccess {
+                override fun readFile(path: String): ByteArray? = Native.storeReadFile(session, path)
+
+                override fun writeFile(
+                    path: String,
+                    data: ByteArray,
+                    mode: Int,
+                    overwrite: Boolean,
+                    uid: Int,
+                    gid: Int,
+                ) = Native.storeWriteFile(session, path, data, mode, overwrite, uid, gid)
+            }
+            result = block(access)
+        }
+        @Suppress("UNCHECKED_CAST")
+        return result as R
+    }
+
+    private val FAIL_FAST: (String, IOException) -> Unit = { _, e -> throw e }
+
+    private fun writeStep(
+        access: StoreAccess,
+        path: String,
+        onFailure: (String, IOException) -> Unit,
+        overwrite: Boolean = true,
+        uid: Int = 0,
+        gid: Int = 0,
+        content: () -> String,
+    ): Boolean = runSetupStep(path, onFailure) {
+        write(access, path, content(), overwrite, uid, gid)
+    }
+
+    internal fun runSetupStep(
+        step: String,
+        onFailure: (String, IOException) -> Unit,
+        action: () -> Unit,
+    ): Boolean = try {
+        action()
+        true
+    } catch (e: IOException) {
+        onFailure(step, e)
+        false
+    }
+
+    /**
+     * Reads a one-time marker: true when present, false when absent (`ENOENT`), or null when
+     * another error (such as a symlink or directory at the marker or a parent) was reported to
+     * [onFailure] and the caller should skip the one-time setup.
+     */
+    private fun readMarker(
+        access: StoreAccess,
+        path: String,
+        onFailure: (String, IOException) -> Unit,
+    ): Boolean? = try {
+        access.readFile(path) != null
+    } catch (e: IOException) {
+        onFailure(path, e)
+        null
+    }
+
+    private fun hasNonRegularEntry(access: StoreAccess, path: String): Boolean = try {
+        access.readFile(path)
         false
     } catch (_: IOException) {
         true
     }
 
-    private fun exists(store: String, path: String): Boolean = try {
-        Native.readFile(store, path) != null
+    private fun exists(access: StoreAccess, path: String): Boolean = try {
+        access.readFile(path) != null
     } catch (_: IOException) {
         // Non-regular entries (such as symlinks) or non-directory parents must not be overwritten.
         true
     }
 
-    private fun asset(context: Context, name: String): String =
-        context.assets.open(name).bufferedReader().use { it.readText() }
+    private fun asset(context: Context, name: String): ByteArray =
+        context.assets.open(name).use { it.readBytes() }
+
+    @Throws(IOException::class)
+    private fun writeIfChanged(
+        access: StoreAccess,
+        path: String,
+        data: ByteArray,
+        mode: Int = MODE_FILE,
+    ) {
+        val current = access.readFile(path)
+        if (current != null && current.contentEquals(data)) return
+        access.writeFile(path, data, mode, overwrite = true)
+    }
 
     private fun write(
-        store: String,
+        access: StoreAccess,
         path: String,
         text: String,
         overwrite: Boolean = true,
         uid: Int = 0,
         gid: Int = 0,
-    ) = write(store, path, text.toByteArray(), overwrite, uid, gid)
+    ) = write(access, path, text.toByteArray(), overwrite, uid, gid)
 
     private fun write(
-        store: String,
+        access: StoreAccess,
         path: String,
         data: ByteArray,
         overwrite: Boolean = true,
         uid: Int = 0,
         gid: Int = 0,
-    ) = Native.writeFile(store, path, data, 420 /* 0644 */, overwrite, uid, gid)
+    ) = access.writeFile(path, data, MODE_FILE, overwrite, uid, gid)
+
+    private fun write(store: String, path: String, text: String) =
+        Native.writeFile(store, path, text.toByteArray(), MODE_FILE, overwrite = true)
 
     /** Makes renames and deletions in directory [dir] durable. */
     private fun syncDir(dir: File) {
@@ -557,22 +1022,23 @@ esac
     }
 
     /** Only completed measurements count. Distro order breaks ties and puts the official fallback first. */
-    private fun selectMirror(distro: Distro, probes: Map<String, Future<Double?>>): String {
+    private fun selectMirror(distro: Distro, probes: Map<String, Future<Double?>>): Mirror {
         val speeds = probes.filterValues { it.isDone }.mapValues { (_, result) ->
             runCatching { result.get() }.getOrNull()
         }
-        val mirror = distro.mirrors.maxBy { speeds[it] ?: -1.0 }
-        if (probes.isNotEmpty()) Log.i(TAG, "mirror speeds at import: $speeds, using $mirror")
+        val mirror = Mirror.entries.maxBy { speeds[distro.address(it)] ?: -1.0 }
+        if (probes.isNotEmpty()) Log.i(TAG, "mirror speeds at import: $speeds, using ${distro.address(mirror)}")
         return mirror
     }
 
     /** Starts throughput probes for an import. Debian lists host names and probes them over HTTPS. */
     fun probeMirrors(distro: Distro): Map<String, Future<Double?>> {
-        val urls = distro.mirrors.map { mirror ->
+        val mirrors = distro.mirrors
+        val urls = mirrors.map { mirror ->
             val base = if (distro == Distro.ALPINE) mirror else "https://$mirror"
             "$base/${distro.probe}"
         }
-        return distro.mirrors.zip(startProbes(urls)).toMap()
+        return mirrors.zip(startProbes(urls)).toMap()
     }
 
     /**
@@ -632,6 +1098,76 @@ esac
         }
     }.getOrNull()
 
+    private const val NETWORK_CONFIG_PATH = "/etc/network/interfaces"
+    private const val ROOTLESS_CONTAINERS_PATH = "/etc/containers/containers.rootless.conf.d/appine.conf"
+    private const val GPU_COMMAND_PATH = "/usr/local/bin/appine-gpu"
+    private const val X11_COMMAND_PATH = "/usr/local/bin/appine-x11"
+
+    /**
+     * Refreshes the per-start guest configuration files in [store] in a single store session before
+     * starting the kernel. Fresh imports (`importing = true`) propagate the first I/O failure;
+     * existing stores run each independent helper and sub-step on its own, reporting failures to
+     * [onFailure] so a modified path or full disk cannot lock the user out of a repair shell.
+     * Returns whether [browserConfiguration] was written to [BrowserBridge.CONFIG_PATH] and
+     * whether Alpine's one-time OpenRC setup marker is already present.
+     */
+    @Throws(IOException::class)
+    fun prepareStart(
+        context: Context,
+        store: String = store(context).path,
+        distro: Distro = installed(context) ?: Distro.ALPINE,
+        gpu: Boolean = false,
+        gui: Boolean = false,
+        browserConfiguration: String? = null,
+        importing: Boolean = false,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ): StartPreparation {
+        val handleFailure = if (importing) FAIL_FAST else onFailure
+        var result = StartPreparation(browserReady = false, openRcDone = false)
+        runSetupStep(store, handleFailure) {
+            withStore(store) { access ->
+                result = prepareStart(
+                    access = access,
+                    distro = distro,
+                    gpu = gpu,
+                    gui = gui,
+                    browserConfiguration = browserConfiguration,
+                    importing = importing,
+                    onFailure = onFailure,
+                    readAsset = { asset(context, it) },
+                )
+            }
+        }
+        return result
+    }
+
+    @Throws(IOException::class)
+    internal fun prepareStart(
+        access: StoreAccess,
+        distro: Distro = Distro.ALPINE,
+        gpu: Boolean = false,
+        gui: Boolean = false,
+        browserConfiguration: String? = null,
+        importing: Boolean = false,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+        readAsset: (String) -> ByteArray,
+    ): StartPreparation {
+        val handleFailure = if (importing) FAIL_FAST else onFailure
+        runSetupStep(NETWORK_CONFIG_PATH, handleFailure) { ensureNetworkConfig(access) }
+        runSetupStep(ROOTLESS_CONTAINERS_PATH, handleFailure) { ensureContainersConfig(access) }
+        ensureLoginTools(access, distro, handleFailure, readAsset)
+        if (distro == Distro.ALPINE) ensureBashStartup(access, handleFailure)
+        if (gpu) runSetupStep(GPU_COMMAND_PATH, handleFailure) { ensureGpuCommand(access, readAsset) }
+        if (gui) runSetupStep(X11_COMMAND_PATH, handleFailure) { ensureX11Command(access, readAsset) }
+        val browserReady = browserConfiguration != null &&
+            ensureBrowser(access, browserConfiguration, handleFailure, readAsset)
+        updateProfile(access, distro, upgradeDoas = false, onFailure = handleFailure, readAsset = readAsset)
+        // Precheck the OpenRC completion marker while the store is already open so normal Alpine
+        // cold starts avoid opening a second concurrent connection right after Native.start.
+        val openRcDone = distro == Distro.ALPINE && runCatching { access.readFile(OPENRC_DONE) }.getOrNull() != null
+        return StartPreparation(browserReady = browserReady, openRcDone = openRcDone)
+    }
+
     /**
      * An `/etc/network/interfaces` with only the loopback interface (written before every kernel
      * start, only when missing; one the user changed is left alone), the same as setup-alpine
@@ -642,8 +1178,12 @@ esac
      * reads this file.
      */
     @Throws(IOException::class)
-    fun ensureNetworkConfig(context: Context) = write(
-        store(context).path, "/etc/network/interfaces",
+    fun ensureNetworkConfig(context: Context, store: String = store(context).path) =
+        withStore(store) { ensureNetworkConfig(it) }
+
+    @Throws(IOException::class)
+    private fun ensureNetworkConfig(access: StoreAccess) = write(
+        access, NETWORK_CONFIG_PATH,
         "auto lo\niface lo inet loopback\n",
         overwrite = false,
     )
@@ -659,9 +1199,13 @@ esac
      * run on the kernel's overlayfs.
      */
     @Throws(IOException::class)
-    fun ensureContainersConfig(context: Context) {
-        val store = store(context).path
-        write(store, "/etc/containers/containers.rootless.conf.d/appine.conf", ROOTLESS_CONTAINERS, overwrite = false)
+    fun ensureContainersConfig(context: Context, store: String = store(context).path) {
+        withStore(store) { ensureContainersConfig(it) }
+    }
+
+    @Throws(IOException::class)
+    private fun ensureContainersConfig(access: StoreAccess) {
+        write(access, ROOTLESS_CONTAINERS_PATH, ROOTLESS_CONTAINERS, overwrite = false)
     }
 
     private const val ROOTLESS_CONTAINERS = """# Written by Appine when missing: Appine has no TUN device, so pasta and slirp4netns (the
@@ -675,27 +1219,74 @@ esac
 netns = "host"
 """
 
+    @Throws(IOException::class)
+    private fun ensureExecAsset(
+        access: StoreAccess,
+        path: String,
+        assetName: String,
+        readAsset: (String) -> ByteArray,
+    ) {
+        val existing = try { access.readFile(path) } catch (_: IOException) { null }
+        if (existing == null) {
+            access.writeFile(path, readAsset(assetName), MODE_EXEC, overwrite = false)
+        }
+    }
+
     /** Installs the per-command Venus launcher on new and existing stores. */
     @Throws(IOException::class)
     fun ensureGpuCommand(context: Context, store: String = store(context).path) =
-        installExecutable(context, store, "appine-gpu.sh", "/usr/local/bin/appine-gpu", overwrite = false)
+        withStore(store) { ensureGpuCommand(it) { name -> asset(context, name) } }
 
-    /** Refreshes the bridge before kernel start, preserving user-provided local launchers. */
     @Throws(IOException::class)
-    fun ensureBrowser(context: Context, configuration: String, store: String = store(context).path) {
-        installExecutable(context, store, "appine-open-url", "/usr/local/libexec/appine-open-url", overwrite = true)
-        Native.writeFile(store, BrowserBridge.CONFIG_PATH, configuration.toByteArray(), 420 /* 0644 */, true)
-        val path = "/usr/local/bin/xdg-open"
-        val old = try { Native.readFile(store, path) } catch (_: IOException) { null }
-        // Replace the previous Appine OSC helper, but leave a user's own launcher alone.
-        val replace = old != null && hex(MessageDigest.getInstance("SHA-256").digest(old)) ==
-            "abaf8d811e48df794b931f2fd5876e255c2c430464081e0d9fe880b80a3a1d76"
-        installExecutable(context, store, "xdg-open.sh", path, overwrite = replace)
+    private fun ensureGpuCommand(access: StoreAccess, readAsset: (String) -> ByteArray) =
+        ensureExecAsset(access, GPU_COMMAND_PATH, "appine-gpu.sh", readAsset)
+
+    /** Installs the rootful Xwayland launcher helper on new and existing stores when GUI is enabled. */
+    @Throws(IOException::class)
+    fun ensureX11Command(context: Context, store: String = store(context).path) =
+        withStore(store) { ensureX11Command(it) { name -> asset(context, name) } }
+
+    @Throws(IOException::class)
+    private fun ensureX11Command(access: StoreAccess, readAsset: (String) -> ByteArray) =
+        ensureExecAsset(access, X11_COMMAND_PATH, "appine-x11.sh", readAsset)
+
+    /**
+     * Refreshes the bridge before kernel start, preserving user-provided local launchers.
+     * Returns whether the endpoint configuration ([BrowserBridge.CONFIG_PATH]) was written.
+     */
+    @Throws(IOException::class)
+    fun ensureBrowser(
+        context: Context,
+        configuration: String,
+        store: String = store(context).path,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ): Boolean = withStore(store) { access ->
+        ensureBrowser(access, configuration, onFailure) { asset(context, it) }
     }
 
-    private fun installExecutable(context: Context, store: String, assetName: String, path: String, overwrite: Boolean) {
-        val bytes = context.assets.open(assetName).use { it.readBytes() }
-        Native.writeFile(store, path, bytes, 493 /* 0755 */, overwrite)
+    @Throws(IOException::class)
+    private fun ensureBrowser(
+        access: StoreAccess,
+        configuration: String,
+        onFailure: (String, IOException) -> Unit,
+        readAsset: (String) -> ByteArray,
+    ): Boolean {
+        val openUrl = "/usr/local/libexec/appine-open-url"
+        runSetupStep(openUrl, onFailure) {
+            writeIfChanged(access, openUrl, readAsset("appine-open-url"), MODE_EXEC)
+        }
+        val configured = writeStep(access, BrowserBridge.CONFIG_PATH, onFailure) { configuration }
+        val xdgOpen = "/usr/local/bin/xdg-open"
+        runSetupStep(xdgOpen, onFailure) {
+            val old = try { access.readFile(xdgOpen) } catch (_: IOException) { null }
+            // Replace the previous Appine OSC helper, but leave a user's own launcher alone.
+            val replace = old != null && hex(MessageDigest.getInstance("SHA-256").digest(old)) ==
+                "abaf8d811e48df794b931f2fd5876e255c2c430464081e0d9fe880b80a3a1d76"
+            if (old == null || replace) {
+                access.writeFile(xdgOpen, readAsset("xdg-open.sh"), MODE_EXEC, overwrite = replace)
+            }
+        }
+        return configured
     }
 
     private const val DOAS_WHEEL_PATH = "/etc/doas.d/20-wheel.conf"
@@ -707,10 +1298,10 @@ netns = "host"
      * busybox ash's `ENV` hook without touching user-customized doas rules.
      */
     @Throws(IOException::class)
-    private fun ensureDoasEnv(store: String) {
-        val current = runCatching { Native.readFile(store, DOAS_WHEEL_PATH) }.getOrNull() ?: return
+    private fun ensureDoasEnv(access: StoreAccess) {
+        val current = runCatching { access.readFile(DOAS_WHEEL_PATH) }.getOrNull() ?: return
         if (current.decodeToString().trimEnd('\n') == OLD_DOAS_WHEEL_RULE) {
-            write(store, DOAS_WHEEL_PATH, "$DOAS_WHEEL_RULE\n")
+            write(access, DOAS_WHEEL_PATH, "$DOAS_WHEEL_RULE\n")
         }
     }
 
@@ -721,12 +1312,30 @@ netns = "host"
      * so it is replaced by the new one after an app upgrade.
      */
     @Throws(IOException::class)
-    fun ensureLoginTools(context: Context) {
-        if (installed(context) != Distro.ALPINE) return
-        val store = store(context).path
-        val data = context.assets.open("doas.apk").use { it.readBytes() }
-        write(store, "/var/cache/appine/doas.apk", data)
-        ensureDoasEnv(store)
+    fun ensureLoginTools(
+        context: Context,
+        store: String = store(context).path,
+        distro: Distro? = installed(context),
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ) {
+        if (distro != Distro.ALPINE) return
+        withStore(store) { access ->
+            ensureLoginTools(access, distro, onFailure) { asset(context, it) }
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun ensureLoginTools(
+        access: StoreAccess,
+        distro: Distro?,
+        onFailure: (String, IOException) -> Unit,
+        readAsset: (String) -> ByteArray,
+    ) {
+        if (distro != Distro.ALPINE) return
+        runSetupStep("/var/cache/appine/doas.apk", onFailure) {
+            writeIfChanged(access, "/var/cache/appine/doas.apk", readAsset("doas.apk"))
+        }
+        runSetupStep(DOAS_WHEEL_PATH, onFailure) { ensureDoasEnv(access) }
     }
 
     /**
@@ -769,6 +1378,9 @@ netns = "host"
         "a8ab98eda14fd8438be521001373eb177b37c0d7229b288a2ae46298ff55b972",
         "bc9b601ec28f299ce3277bdc9187660e756b2ad47d12fa8d29dd5bda96f632c1",
         "2d5e818130b598104b81a5265e27d3e98b2459cfc109e2c77685e7725dc26860",
+        "dea18539e7abc28cddf05d43641622e2e3ddb71bd56b3032c84d64fbd0593f0f",
+        "7c9ebdc0b4c706e551b3e03216cfcb4c74a934b4caafa31e6bffe42161abdb67",
+        "4047fed1ba8ecfe4ca91b547c61e7a03b9f6e70017656412168a7c99e25976e7",
     )
 
     /**
@@ -783,16 +1395,30 @@ netns = "host"
         context: Context,
         store: String = store(context).path,
         distro: Distro = installed(context) ?: Distro.ALPINE,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ) = withStore(store) { access ->
+        updateProfile(access, distro, upgradeDoas = true, onFailure = onFailure) { asset(context, it) }
+    }
+
+    @Throws(IOException::class)
+    private fun updateProfile(
+        access: StoreAccess,
+        distro: Distro,
+        upgradeDoas: Boolean,
+        onFailure: (String, IOException) -> Unit,
+        readAsset: (String) -> ByteArray,
     ) {
-        if (distro == Distro.ALPINE) ensureDoasEnv(store)
+        if (upgradeDoas && distro == Distro.ALPINE) {
+            runSetupStep(DOAS_WHEEL_PATH, onFailure) { ensureDoasEnv(access) }
+        }
         val path = "/etc/profile.d/appine.sh"
-        val old = runCatching { Native.readFile(store, path) }.getOrNull() ?: return
+        val old = runCatching { access.readFile(path) }.getOrNull() ?: return
         val earlier = String(old) in listOf(OLD_PROFILE, UNMARKED_PROFILE) ||
             hex(MessageDigest.getInstance("SHA-256").digest(old)) in REPLACED_PROFILES
         if (earlier) {
-            writeProfile(context, store, distro)
+            writeProfile(access, distro, onFailure, readAsset)
         } else {
-            ensureShellRcHooks(store, distro)
+            ensureShellRcHooks(access, distro, onFailure)
         }
     }
 
@@ -847,10 +1473,12 @@ netns = "host"
         if (runBootCommand(machine, "rm -rf /var/cache/appine/openrc") != 0) {
             throw IOException("Cannot prepare the OpenRC package cache")
         }
-        cachePackages(context, store, "openrc")
-        val libcap = context.assets.list("bubblewrap").orEmpty().single { it.startsWith("libcap2-") }
-        cachePackage(context, store, "bubblewrap/$libcap", "openrc/$libcap")
-        write(store, OPENRC_INSTALL, asset(context, "install-openrc.sh"))
+        withStore(store) { access ->
+            cachePackages(context, access, "openrc")
+            val libcap = context.assets.list("bubblewrap").orEmpty().single { it.startsWith("libcap2-") }
+            cachePackage(context, access, "bubblewrap/$libcap", "openrc/$libcap")
+            write(access, OPENRC_INSTALL, asset(context, "install-openrc.sh"))
+        }
         val logPath = "/var/log/appine-openrc.log"
         val status = runBootCommand(machine, "sh $OPENRC_INSTALL >$logPath 2>&1")
         if (status != 0) {
@@ -907,10 +1535,11 @@ netns = "host"
      * is root too. When `/etc/passwd` cannot be read, it is root with home directory `/root`.
      */
     fun loginAccount(context: Context, login: String): Account {
-        val all = accounts(context).map { it.first }
+        val entries = accounts(context)
+        val all = entries.map { it.first }
         val root = all.firstOrNull { it.name == ConsolePty.LOGIN_ROOT } ?: Account(ConsolePty.LOGIN_ROOT, 0, 0, "/root")
         return when (login) {
-            ConsolePty.LOGIN_AUTO -> regularAccounts(context).firstOrNull() ?: root
+            ConsolePty.LOGIN_AUTO -> regularAccounts(entries).firstOrNull() ?: root
             ConsolePty.LOGIN_ROOT -> root
             else -> all.firstOrNull { it.name == login } ?: root
         }
@@ -921,23 +1550,28 @@ netns = "host"
      * nologin or false), sorted by UID; the first one is the one logged in "automatically". The
      * rules are the same as in the assets' `login.sh`. Empty when it cannot be read.
      */
-    fun regularAccounts(context: Context): List<Account> = accounts(context).mapNotNull { (account, shell) ->
+    fun regularAccounts(context: Context): List<Account> = regularAccounts(accounts(context))
+
+    private fun regularAccounts(entries: List<Pair<Account, String>>): List<Account> = entries.mapNotNull { (account, shell) ->
         if (shell.isEmpty() || shell.endsWith("/nologin") || shell.endsWith("/false")) return@mapNotNull null
         if (account.uid !in 1000..65533) return@mapNotNull null
         account
     }.sortedBy { it.uid }
 
     /** The accounts in `/etc/passwd`, empty when it cannot be read. */
-    private fun accounts(context: Context): List<Pair<Account, String>> = accounts(store(context).path)
+    private fun accounts(context: Context): List<Pair<Account, String>> =
+        parsePasswd(runCatching { Native.readFile(store(context).path, "/etc/passwd") }.getOrNull())
 
-    private fun accounts(store: String): List<Pair<Account, String>> {
-        val passwd = runCatching { Native.readFile(store, "/etc/passwd") }.getOrNull()
-            ?: return emptyList()
+    private fun accounts(access: StoreAccess): List<Pair<Account, String>> =
+        parsePasswd(runCatching { access.readFile("/etc/passwd") }.getOrNull())
+
+    private fun parsePasswd(passwd: ByteArray?): List<Pair<Account, String>> {
+        if (passwd == null) return emptyList()
         return String(passwd).lines().mapNotNull { line ->
             val f = line.split(':')
             if (f.size < 7) return@mapNotNull null
-            val uid = f[2].toIntOrNull() ?: return@mapNotNull null
-            val gid = f[3].toIntOrNull() ?: return@mapNotNull null
+            val uid = f[2].toIntOrNull()?.takeIf { it >= 0 } ?: return@mapNotNull null
+            val gid = f[3].toIntOrNull()?.takeIf { it >= 0 } ?: return@mapNotNull null
             Account(f[0], uid, gid, f[5]) to f[6]
         }
     }
@@ -951,9 +1585,15 @@ netns = "host"
         private var appliedInputs: LongArray? = null
         private var pendingRefresh: Thread? = null
 
-        fun poll(context: Context): Thread? {
-            if (pendingRefresh?.isAlive == true) return null
-            val inputs = Native.loginRuleInputs(machine)
+        internal val isRefreshing: Boolean get() = pendingRefresh?.isAlive == true
+
+        fun poll(
+            context: Context,
+            sampledInputs: LongArray? = null,
+            hasSampledInputs: Boolean = false,
+        ): Thread? {
+            if (isRefreshing) return null
+            val inputs = if (hasSampledInputs) sampledInputs else Native.loginRuleInputs(machine)
             if (inputs != null && inputs.contentEquals(appliedInputs)) return null
             appliedInputs = null
             val pid = try {
@@ -1115,10 +1755,35 @@ netns = "host"
 
     private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
 
-    /** Deletes the app's store (distro switch, rootfs reset). The kernel must be stopped first. */
-    fun reset(context: Context) = access.write {
-        generation++
-        File(context.filesDir, "rootfs.tmp").deleteRecursively()
-        if (!store(context).deleteRecursively()) Log.w(TAG, "cannot delete all of the rootfs")
+    /**
+     * Retires the app's store (distro switch, rootfs reset). The kernel must be stopped first.
+     * Stages the store and any leftover trees aside under [access] and deletes them asynchronously
+     * so replacement does not block on synchronous directory removal. Throws [IOException] if the
+     * store directory still exists afterward.
+     */
+    @Throws(IOException::class)
+    fun reset(context: Context) {
+        val dir = store(context)
+        val parent = dir.parentFile ?: throw IOException("store has no parent directory")
+        val toRetire = access.write {
+            generation++
+            val tmp = File(parent, "${dir.name}.tmp")
+            val old = File(parent, "${dir.name}.old")
+            val staged = buildList {
+                for (stale in listOf(tmp, old)) {
+                    stageForCleanup(stale, dir.name, "stale ${stale.path}")?.let(::add)
+                }
+                stageForCleanup(dir, dir.name, "rootfs ${dir.path}")?.let(::add)
+            }
+            if (dir.exists()) throw IOException("cannot remove existing rootfs ${dir.path}")
+            syncDir(parent)
+            buildList {
+                addAll(staged)
+                for (trash in trashDirs(parent, dir.name)) {
+                    if (trash !in this) add(trash)
+                }
+            }
+        }
+        for (trash in toRetire) deleteInBackground(trash, "retired ${trash.path}")
     }
 }

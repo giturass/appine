@@ -3,329 +3,112 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/unix.md` for the paired decision history.
 >
-> Verified: 2026-11-23 (full mapping: 4 research concerns; 12 claims checked by 2 independent verifiers — 10 confirmed and 2 partial, all corrected below; bugs and debts recorded)
->
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: receive-time sender addresses, cross-netns pending embryos in `/proc/net/unix`, `truesize` accounting for `SIOCOUTQ`/datagrams/seqpacket, and Linux-verified `SOCK_SEQPACKET` `EPIPE` without `SIGPIPE`)
+> Verified: 2026-12-20 (full refresh: 4 research concerns, 15 claims independently verified — 14 confirmed, 1 partial patched, 0 refuted)
 
 ## Responsibilities
 
-`kernel/unix` emulates `AF_UNIX` sockets entirely inside the kernel layer, never touching host
-sockets:
+`kernel/unix` implements in-process `AF_UNIX` IPC sockets (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) and the host-bridged compositor transport:
 
-- stream, datagram and seqpacket sockets and `socketpair`;
-- pathname names (`S_IFSOCK` nodes in the store/overlay), abstract names and autobind;
-- connection lifecycle: `listen`, `connect`, `accept`, `shutdown`, `close`/`Drop`;
-- data transfer with merge/boundary rules, `SCM_RIGHTS` with guest open files, `SCM_CREDENTIALS`
-  and `SO_PEERCRED` with guest ids;
-- socket options, poll/epoll readiness, wake objects, edge-triggered arrivals, `FIONREAD`/`SIOCOUTQ`, and
-  `/proc/net/unix` enumeration;
-- a `unix_gc`-style collector breaking `Rc` cycles through in-flight `SCM_RIGHTS` messages, plus
-  in-flight snapshots for `/proc/net/unix`, unmount, detached mount collection, read-only remounts
-  and host-unshare rehoming.
+- socketpair, abstract and filesystem path binding (`Name::Path(Ino)`, `Name::Abstract`), 20-bit wrapping autobinds, listen backlogs, stream/seqpacket connection handshake, unidirectional/retargetable datagram links, and half/full `shutdown`;
+- Linux `skb->truesize` send-buffer accounting (`outq`, `sndbuf`, `(outq + 1) * 4 <= sndbuf`), chunked stream / atomic packet / datagram `holds_back` flow control, zero-copy iovec scattering (`scatter_partial`), reset-vs-EOF ordering, and deadline/signal-aware `block_on`;
+- ancillary `SCM_RIGHTS` (`SCM_MAX_FD = 253`), `SCM_CREDENTIALS` (`Ucred` / `PeerPid`), and `SCM_PIDFD` transfer with fault-safe `PendingRights` fd reservation/installation, `SO_PASSCRED`/`SO_PASSPIDFD`/`SO_PEERCRED`/`SO_PEERPIDFD`/`SO_SNDBUF`/`SO_RCVLOWAT`/`SO_ERROR`, `FIONREAD`/`SIOCOUTQ`, poll/epoll readiness/arrivals, `/proc/net/unix` row formatting, and `unix_gc`-style `Rc` cycle collection;
+- the host display bridge (`display.rs`, `Link::{HostListening, HostStream}`) backing `/run/appine/wayland-0`, guest<->host `HostFd::{Memfd, PinnedMemfd, Pipe}` translation, `ShmGuard` / `with_shm_shrink_lock` truncation serialization, and non-blocking eventfd wait integration.
 
-Root: `core/kernel/src/unix.rs`, `core/kernel/src/syscall/unix.rs`.
+Root: `core/kernel/src/unix.rs`, `core/kernel/src/syscall/unix.rs`, `core/kernel/src/display.rs`, and `core/kernel/src/syscall/display_tests.rs`. If `kernel/unix` continues growing, `display.rs` + `Link::{HostListening, HostStream}` + the host-bridge helpers in `syscall/unix.rs` + `display_tests.rs` form a clean natural split seam (`kernel/display`).
 
-Outside the module: the generic socket syscalls, address/msghdr marshaling and `SockOpts` that
-dispatch here (`kernel/net`); creating socket nodes and path resolution (`kernel/vfs`,
-`kernel/store`, `kernel/overlay`); fd tables (`kernel/files`); poll/epoll mechanics
-(`kernel/poll`); `/proc/net` file structure (`kernel/procfs`); waiting (`kernel/process`).
+Outside the module: `syscall::net` shared ABI framing, `MSG_MAX` slicing, `scatter_partial`, `epipe`, `SockOpts`, and `SO_PEERPIDFD` fd installation (`kernel/net`); `FdTable` / `FileKind::HostOwned` (`kernel/fd`); `Pipe::attach_external_source` (`kernel/pipe`); epoll/poll (`kernel/poll`); `pseudo::sockets` (`kernel/procfs`); `Vfs` socket node / bind-mount / tmpfs helpers (`kernel/vfs`); `appine-wayland` `DisplayBackend` / `DisplayConnection` and `ShmPool::access_mapped` (`core/wayland`).
 
 ## Key types
 
-- `UnixSocket` — socket type (`ty`), shared bound address cell `addr: AddrRef` (`Rc<RefCell<Vec<u8>>>`), `link: Link`, datagram/listener-wait
-  channel `rx: ChannelRef`, `peer_cred: Option<Ucred>`, `rcvtimeo`/`sndtimeo`,
-  `shut_wr`, `connections` arrival counter, `embryo` flag (unaccepted server end), `net:
-  Option<Rc<NetNs>>` (`Some` only for non-initial netns), recorded generic `SockOpts`
-  (`kernel/net`), and `outq: Rc<SenderState>` (sharing the live `addr: AddrRef` and `SIOCOUTQ`
-  `truesize` counter with outgoing packets).
-- `Link` — `None`, `Listening { backlog, pending, cred }`, `Stream { rx, tx, peer_addr }`,
-  `Dgram { tx: Weak<RefCell<Channel>>, peer_addr }`, where `peer_addr: AddrRef` shares the peer's
-  address cell so post-connect `bind()` is visible to `accept()` and `getpeername()`.
-- `Channel` (`ChannelRef = Rc<RefCell<Channel>>`) — one direction: `packets: VecDeque<Packet>`,
-  the receiving socket's `passcred`, `bytes` (payload bytes for `FIONREAD` and stream `CAPACITY =
-  212_992`), `truesize` (queued packet `truesize` sum for `has_packet_room()` and `writable()`),
-  `eof`, `closed`, `arrivals`/`taken`, `max_qlen`
-  (datagram queue cap, default `10`), `peer: Option<Weak<RefCell<Channel>>>` (set by
-  `set_dgram_link`; `None` unconnected, `Some` connected so `may_receive_from` distinguishes
-  unconnected from connected to a dead third socket), `established` (Linux's datagram
-  `TCP_ESTABLISHED` state for `/proc/net/unix`), and `reset` (one-shot pending `ECONNRESET`).
-  `Packet` holds `data`, `off`, `fds: Vec<FileRef>`, `cred: Ucred`, fallback `from: Vec<u8>`, and
-  `outq: Option<Rc<SenderState>>` (resolving `addr` at receive time and uncharging
-  `packet_truesize(data.len())` (>= 768 B) when popped/dropped).
-  `Received` holds `data`, untruncated `len`, `fds`, `cred` and `from`.
-- `Ucred` — kernel-space `(pid, uid, gid)` (global tgid, kuid, kgid) with 12-byte LE encoding.
-- `Name` — `Path(Ino)` or `Abstract(net_id, ty, bytes)`; `Names` (`Kernel::unix`) maps `Name` to
-  `Weak<RefCell<Socket>>`, holds the kernel-wide `next_auto` counter, and tracks pending
-  unaccepted server `embryos: Vec<Weak<RefCell<Socket>>>` so `inflight_sockets` surfaces them to
-  `/proc/net/unix` under each embryo's own network namespace without borrowing any socket `RefCell`.
-- `Kernel::unix_sending` holds weak references to `SendingRights`. A send with SCM_RIGHTS owns its
-  files from control-message validation until the first packet takes them or the send fails.
-- `Kernel::unix_inflight` — `Vec<Weak<RefCell<Channel>>>` of channels carrying `SCM_RIGHTS` fds.
-- `Kernel::unix_receiving` holds weak references to `PendingRights` deliveries. Each delivery owns
-  its files and reserved descriptor numbers until recvmsg finishes its output copies.
+- `UnixSocket` (`unix.rs`) — socket state (`ty`, `addr: AddrRef`, `link: Link`, `rx: ChannelRef`, `peer_cred`, `rcvtimeo`, `sndtimeo`, `shut_wr`, `connections`, `embryo`, `net`, `opts: net::SockOpts`, `outq: Rc<SenderState>`, `uid`, `gid`).
+- `Link` (`unix.rs`) — `None`, `Listening { backlog, pending, cred }`, `HostListening { backend, cred }`, `Stream { rx, tx, peer_addr }`, `HostStream { conn, peer_addr, shut_rd, shut_wr }`, `Dgram { tx, peer_addr }`.
+- `SenderState` (`unix.rs`) — shared sender accounting object held on `UnixSocket::outq` and `Packet::outq` (`addr`, `stream`, `outq`, `sndbuf` init `CAPACITY = 212_992`, `taken` generation counter, `wake_object()`).
+- `Channel` / `ChannelRef` (`unix.rs`) — one-way queue (`packets: VecDeque<Packet>`, `bytes`, `pass: Pass { cred, pidfd }`, `eof`, `closed`, `arrivals`, `taken`, `max_qlen`, `peer`, `established`, `reset`).
+- `Packet` & `Received` (`unix.rs`) — queued message (`data`, `off`, `fds`, `cred: Ucred`, `from`, `outq`) calling `outq.uncharge()` before emptying `data`; decoded read result.
+- `Names` & `Name` (`unix.rs`) — `BTreeMap<Name, Weak<RefCell<Socket>>>` (`Path(Ino)`, `Abstract(net_id, ty, bytes)`), 20-bit wrapping `next_auto` cursor, and `embryos: Vec<Weak<RefCell<Socket>>>`.
+- `Ucred` / `PeerPid` (`unix.rs`) — kernel process identity (`tgid` + `Weak<RefCell<ThreadGroup>>` surviving PID reuse and valid for unreaped zombies) and uid/gid (`Ucred::UNSTAMPED` = `0 / u32::MAX`).
+- `SendingRights` & `PendingRights` (`unix.rs`) — strong owners of in-flight / copyout-pending `FileRef`s tracked weakly on `Kernel::{unix_sending, unix_receiving}`; unreserve reserved `FdTable` slots and schedule `defer_collect()` on drop.
+- `ShmGuard` / `HostFd` / `HostMessage` / `DisplayBackend` / `DisplayConnection` (`display.rs`) — `(st_dev, st_ino)` `SHM_PINS` registry (`SHM_PIN_ACTIVE` atomic fast path) guarding `RwLock<u64>` sizes; `HostFd::{Memfd, PinnedMemfd, Pipe}`; BKL-safe (`Send + Sync`, leaf-lock-only) backend/connection traits.
+- `FileKind::HostOwned(OwnedFd)` (`fd.rs`) — guest file wrapping host fds received over `HostStream`.
 
 ## Public entry points
 
-- `syscall::unix::{socket, pair, max_dgram_qlen, bind, listen, accept, connect, send, recv,
-  recv_into, setsockopt, getsockopt, sockname, shutdown}`, dispatched from
-  `kernel/net`'s socket syscalls and socket read/write/splice paths.
-- `UnixSocket::{readiness, wake_objects, arrivals, unread, outq}` for `kernel/poll`, `FIONREAD`
-  and `SIOCOUTQ`.
-- `unix::released` (from `close`, `close_range`, `dup3`, `close_replaced`/seccomp `addfd`,
-  `execve`/`execveat`, `deliver` `MSG_CTRUNC`/`EMFILE`, AIO `io_cancel`/`released`),
-  `unix::defer_collect`/`take_deferred`/`collect_deferred`/`is_unix_file` (`UnixSocket::drop`,
-  AIO `complete_polls`/`check_polls`, syscall dispatch end), `unix::collect` (also at `task::exit`
-  when `last || fds_gone || take_deferred()`), `unix::proc_listing`, `unix::inflight_sockets`
-  (`/proc/net/unix`) and `unix::inflight_files` (`sb_busy` remount checks and `opens_of`
-  host-unshare rehoming). Mount accounting uses `try_inflight_files` so teardown can retry if a
-  channel is borrowed.
+- **Socket syscalls (`syscall/unix.rs`, `syscall/net.rs`)**: `bind`, `listen`, `accept`, `connect`, `socketpair`, `send`, `send_dgram`, `recv`, `recv_into`, `shutdown`, `getname`, `setsockopt`, `getsockopt`, `peer_cred`, `find`.
+- **Observers & lifecycle (`unix.rs`, `pseudo.rs`)**: `UnixSocket::{unread, outq, readiness, wake_objects, arrivals, receive_queue, host_listener, connect_host_stream}`, `proc_listing`, `inflight_files`, `try_inflight_files`, `inflight_sockets`, `defer_collect`, `take_deferred`, `collect_deferred`, `released`, `collect`, `is_unix_file`.
+- **Display & SHM (`display.rs`, `syscall/unix.rs`)**: `pin_shm_file`, `with_shm_shrink_lock`, `ShmGuard::{refresh_size, tracked_size, read_if_at_least}`, `send_host_stream`, `recv_host_stream`, `block_host_stream`.
 
 ## Data flow / lifecycle
 
-### Creating sockets and naming
+### Endpoints, bind, connect, shutdown, and Drop
 
-- `socket` / `socketpair`: protocol must be 0 or `AF_UNIX` (1), else `EPROTONOSUPPORT`; types are
-  `SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET` (`SOCK_RAW` maps to `SOCK_DGRAM`; others
-  `ESOCKTNOSUPPORT`). Non-initial network namespaces are recorded on `u.net`, and `max_qlen` is
-  initialized from the caller's `net.unix.max_dgram_qlen` sysctl (default 10). `socketpair`
-  connects both ends (using `set_dgram_link` for datagrams so `rx.peer` exempts the peer from
-  `max_qlen`) and stamps both with `cx.ucred()` (`tgid`, `euid`, `egid`).
-- Addresses: generic `read_addr` caps at 128 bytes (`EINVAL`); `parse` requires `2..=110` bytes
-  and `AF_UNIX`. Length 2 is unnamed; leading NUL in `sun_path` is abstract (all bytes kept);
-  otherwise a pathname cut at the first NUL.
-- `bind`: already bound -> `EINVAL`.
-  - Unnamed: `Names::autobind` tries up to `2^20` sequential `\0%05x` names (starting at `\000001`)
-    per `(net_id, ty)`, returning `ENOSPC` when exhausted.
-  - Abstract: inserts `Name::Abstract(net_id, ty, bytes)` (`EADDRINUSE` while a live socket of
-    the same namespace and type holds it).
-  - Pathname: calls `reject_trailing_slash` (`ENOENT` if missing, `EADDRINUSE` if existing),
-    resolves parent via `create_parent_at` (copying up overlay parent if needed), rejects
-    `.`/`..` (`EADDRINUSE`), runs `may_create` (`MAY_EXEC`, `!exists_in` -> `EADDRINUSE`, `!ro` ->
-    `EROFS`, `MAY_WRITE|MAY_EXEC`), limits mode 0777 by the parent default ACL or umask with setgid-directory rules, reserves
-    tmpfs room (`ENOSPC`), creates an `S_IFSOCK` inode, emits `IN_CREATE` (including on overlay
-    dir), and inserts `Name::Path(ino)`.
-- With `SO_PASSCRED` enabled, an unnamed socket autobinds on connect to a valid peer address.
-  Datagram sends and connected seqpacket sends also autobind, so a receiver can reply to the
-  sender's abstract address. Enabling the option alone leaves the socket unnamed.
-- Path names key strictly by store `Ino` (shared across network namespaces, surviving hard links,
-  bind mounts and renames; inode stays on disk after socket drop); abstract/autobind names scope by
-  `(net_id, ty)` and expire with their `Weak` reference.
+- `socket`/`socketpair` accept `SOCK_STREAM`, `SOCK_DGRAM`, and `SOCK_SEQPACKET`, initializing `sndbuf = 212_992`. Filesystem `bind` checks parent `MAY_WRITE | MAY_EXEC`, creates `S_IFSOCK` (copying up overlay parents via `create_parent_at`), and inserts `Name::Path(ino)` (`EADDRINUSE` if `Names` holds it); abstract binds key on `(net_id, ty, bytes)`; autobinds scan `next_auto = (next_auto + 1) & 0xfffff` (`00001`..`fffff`). `HostListening` is inserted at boot in `Machine::start_with_devices` -> `Machine::start_kernel` and pinned on `Kernel::display_listener`.
+- `listen` enforces `ty != SOCK_DGRAM`, `SOMAXCONN`, and switches `None` to `Listening` (preserving backlog/connections on re-listen).
+- `connect`:
+  - On `Link::HostListening`: drops the target `Socket` borrow *before* calling `DisplayBackend::accept(uid, gid, tgid)`, then sets client `Link::HostStream` with `INIT` `peer_cred`. (`accept()` on `HostListening` returns `EINVAL`; `SO_ACCEPTCONN` returns `1`.)
+  - On in-process `Listening`: nonblocking/full-backlog (`pending.len() > backlog`, ignoring `SOCK_NONBLOCK` during check) waits via `block(cx, nonblock, deadline, &queue)` with all socket/channel borrows dropped before `Cx::wait_objects`; inserts an embryo pair (`embryo = true`, `state = 2`, queued in `k.unix.embryos`), sets `Established` stream endpoints on `accept`, and records `peer_cred` on both sides (`SO_PEERCRED` reflects listener/accepted creds).
+  - On `SOCK_DGRAM`: `AF_UNSPEC` disconnects (`set_dgram_link(None)`); connected peers retarget `Link::Dgram { tx, peer_addr }` (`rx.established = true`, `rx.peer` weakly linked for `holds_back` exemption).
+- `shutdown` handles `SHUT_RD` (`rx.eof = true`), `SHUT_WR` (`shut_wr = true`, marking peer `rx.eof` on `Stream`, or forwarding `conn.shutdown_dir` on `HostStream`). `UnixSocket::Drop` directly invokes `self.wake()` (because `OpenFile::drop` skips `wake::of(s)` for `Socket::Unix`), clears `established`/`eof`/`closed`, calls `discard()` on `Stream::rx` or `self.rx` (or `conn.close()` on `HostStream`), drops all channel borrows, and triggers `defer_collect()` if `had_fds || had_pending`.
 
-### Connections, shutdown and close
+### Truesize, send, receive, and waits
 
-- `listen`: datagram -> `EOPNOTSUPP`; unbound or connected -> `EINVAL`; backlog clamped to 4096
-  (negative -> 4096). Records `cx.ucred()` on every call; re-listening with a larger backlog wakes
-  blocked connectors on `u.rx`.
-- `connect` (stream/seqpacket): listening -> `EINVAL`, already connected -> `EISCONN`. Resolves
-  target by abstract `(net_id, ty, bytes)` or by pathname (following symlinks; checks `MAY_WRITE`
-  `EACCES` before `S_IFSOCK` `ECONNREFUSED`; wrong Unix type -> `EPROTOTYPE`;
-  self or not listening -> `ECONNREFUSED`). When `pending.len() <= backlog` (capacity `backlog +
-  1`), creates a server embryo (`embryo = true`, inheriting the *client's* `net`, listener's
-  `addr`, and exchanging `cx.ucred()`/`server_cred`), pushes it onto `pending`, bumps
-  `server.connections` and wakes both `server.rx` and `client.rx`. Full backlog blocks via `block`
-  bounded by `SO_SNDTIMEO`.
-- `accept`: non-listening -> `EINVAL`; pops front embryo, clears `embryo`, inherits listener's
-  `SO_PASSCRED` (not timeouts or `SockOpts`), wakes `u.rx`, and returns peer name (2-byte
-  `unnamed()` when client unbound). Waits bounded by `SO_RCVTIMEO`.
-- Datagram connect is non-blocking. `connect` handles `AF_UNSPEC` before autobind and
-  disconnects via `set_dgram_link(Link::None)`. Otherwise `connect_dgram` resolves the target (`EPROTOTYPE` if not
-  datagram; self-connect allowed), checks `unix_may_send` (target connected to another socket ->
-  `EPERM`), and installs `Link::Dgram` (does not set `peer_cred`). `set_dgram_link` marks both
-  ends `established = true` on connect; when leaving a different previous peer (disconnect,
-  reconnect to another peer, or dead-peer disconnect on send), it purges `self.rx` (returning any
-  `SCM_RIGHTS` fds to release after borrows end and waking writers), clears the previous peer's
-  `established` if that peer is unconnected, and if `self.rx` had unread messages and the previous
-  peer is still connected back to this socket, sets `reset = true` (`ECONNRESET`) and wakes it
-  (Linux's `unix_dgram_disconnected`).
-- `shutdown`: `how` outside `0..=2` -> `EINVAL`; succeeds on any state. On `Link::Stream`,
-  `SHUT_RD` sets `rx.eof = true` and `rx.closed = true` (peer writes get `EPIPE`), `SHUT_WR` sets
-  `tx.eof = true` (peer reads EOF and polls `POLLIN|POLLRDHUP`, plus `POLLHUP` once both sides are
-  shut); on unconnected/listening/datagram sockets, `SHUT_RD` sets `self.rx.eof` and `SHUT_WR`
-  sets local `self.shut_wr`.
-- `close` / `Drop`: wakes waiters; on `Link::Stream`, sets `tx.eof = true`, sets `tx.reset |=
-  self.embryo || !rx.packets.is_empty()`, and discards `rx` (dropping queued packets *after*
-  releasing all `RefCell` borrows). Dropping a listener drops all pending embryos (each setting
-  `reset = true` on its client). Peer observes `reset` once as `ECONNRESET` on `recv` (before
-  queued data on `SOCK_SEQPACKET` and `SOCK_DGRAM`, after draining on `SOCK_STREAM`) or
-  `SO_ERROR`, and `POLLERR` until consumed. Closing a datagram socket never resets a connected
-  peer (next send disconnects it with `ECONNREFUSED` and purges its own queue, then `ENOTCONN`).
+- **Truesize & flow control (`unix.rs`)**:
+  - `linear_truesize(head_len) = 256 + (head_len.saturating_add(320)).next_power_of_two()` (`0 B -> 768 B`; `SKB_MAX_LINEAR_DGRAM = 16_064`). Above `16_064`, `packet_truesize` appends 4 KiB paged tail chunks; `stream_truesize` spills pages first (`len.saturating_sub(3776).next_multiple_of(4096)`).
+  - `SenderState::has_room()` checks `outq < sndbuf` *before* `charge(len)`, so one final packet/chunk can overshoot `sndbuf`. `SenderState::writable()` requires `(outq + 1) * 4 <= sndbuf`. Stream partial reads decrement `Channel::bytes` (`FIONREAD`) while preserving `outq` until `Packet::drop`; `Channel::read_packet` calls `p.uncharge()` *before* `mem::take(&mut p.data)`.
+  - `notify_write_space()` runs on `uncharge()` and `set_sndbuf()` growth, wrapping-incrementing `SenderState::taken` iff `writable()` and requesting wake on `outq.wake_object()`.
+- **Send admission (`syscall/unix.rs`)**:
+  - `SOCK_STREAM` chunks payloads at `stream_chunk_limit(sndbuf) = (sndbuf >> 1).saturating_sub(64).clamp(1, 36_544)`, attaches `files.take()` to the first chunk, returns partial progress on EOF, or raises `epipe(cx, flags)` (`SIGPIPE` unless `MSG_NOSIGNAL`). `net::rw` slices writes at `MSG_MAX = 1 MiB`, forcing `MSG_NOSIGNAL` after the first slice.
+  - `SOCK_SEQPACKET` checks `c.eof || c.closed` *before* `dgram_max_len(sndbuf)` (`sndbuf - 32`), returning `EPIPE` without `SIGPIPE`.
+  - `SOCK_DGRAM` rejects `shut_wr` (`EPIPE` without `SIGPIPE`), checks `may_receive_from` (`EPERM`) and `dgram_max_len` (`EMSGSIZE`), and blocks when `!outq.has_room() || c.holds_back(&own_rx)` (`packets.len() > max_qlen` while peer is not connected back to `own_rx`).
+- **Receive & waits (`syscall/unix.rs`, `unix.rs`)**:
+  - `net::rw` short-circuits zero-length `read`/`readv` before `recv_into`. `recvfrom`/`recvmsg` cap reads at `MSG_MAX = 1 MiB` and return `message.len` when input `MSG_TRUNC` is set.
+  - `recv_stream` respects `SO_RCVLOWAT` (`rcvlowat().min(max)`), `MSG_WAITALL`, `MSG_PEEK`, and credential boundary latching (`checked_cred` stops coalescing on `cred` mismatch). `Channel::read_stream_to` scatters `&p.data[p.off..]` via `net::scatter_partial` under `rx.borrow_mut()`: a fault at `len == 0` drops the borrow and returns `Err` (safe for `FUSE_RETRY`) without popping/detaching `fds`; a zero-byte fault on a later packet stops consuming before detaching that packet's `fds`, while a mid-packet partial copy (`Ok(done > 0)`) consumes `done` bytes and detaches `p.fds` before stopping (`!peek`); `peek` keeps scanning `fds` across previewed bytes. On empty progress, preserves `reset` across partial data before `take_reset()` -> `ECONNRESET` or `eof` -> `0`.
+  - `recv_packet` (`SOCK_DGRAM` / `SOCK_SEQPACKET`) ignores `SO_RCVLOWAT`/`MSG_WAITALL`, calls `c.take_reset()` before checking `packets.front()`, scatters via `net::scatter` (keeping the packet on `MSG_PEEK` or `FUSE_RETRY`, discarding on other faults), sets `MSG_TRUNC` if `n < r.len`, and handles 0-byte records.
+  - `block_on` computes `deadline` once, checks `nonblock || now >= deadline` (`EAGAIN`), maps `cx.interrupted()` to `EINTR` (with deadline) or `ERESTARTSYS`, and waits via `Cx::wait_objects`.
 
-### Sending, receiving and ancillary data
+### Ancillary rights, display bridge, and `ShmGuard`
 
-- Control messages on send (`rights`): 16-byte headers, 8-byte alignment, front-end cap 4096 B
-  (data capped at `MSG_MAX = 1 MiB` per call); trailing 1..15 bytes ignored; invalid header lengths
-  (`len < 16 || len > remaining`) -> `EINVAL`; non-`SOL_SOCKET` control messages are skipped after
-  length validation (matching Linux's `__scm_send`); unknown `SOL_SOCKET` types -> `EINVAL`.
-  `SCM_RIGHTS`: at most `253` fds total (`EINVAL`/`EBADF`).
-  `SCM_CREDENTIALS`: exact length 28; validates `uid_in`/`gid_in` (`EINVAL`), pid/uid/gid match or
-  `CAP_SYS_ADMIN` (over `pid_ns.owner`)/`CAP_SETUID`/`CAP_SETGID` (`EPERM`), and live task
-  existence (`ESRCH`). Explicit credentials are recorded on the packet. Otherwise each enqueue
-  records the sender's tgid and real uid/gid if either endpoint has `SO_PASSCRED` enabled or the
-  receiving connection is awaiting accept. Other packets carry `Ucred::UNSTAMPED`.
-- Send paths (each packet shares the sender's `AddrRef`, so `recvfrom`/`recvmsg` read the
-  sender's current bound address at receive time even if bound after send or closed before receive):
-  - `SOCK_STREAM`: destination address -> `EISCONN` (connected) or `EOPNOTSUPP` (unconnected);
-    peer gone -> `epipe` (`EPIPE` + `SIGPIPE` unless `MSG_NOSIGNAL`) or partial count; loops pushing
-    available space (files attached to first chunk; a zero-byte send carrying files requires
-    `c.space() > 0` and, when `c.bytes == 0`, `c.has_packet_room()`, waiting or returning `EAGAIN`
-    when full) and blocking on `tx`.
-  - `SOCK_SEQPACKET` (never raises `SIGPIPE`, matching Linux's `unix_seqpacket_sendmsg` ->
-    `unix_dgram_sendmsg`): ignores destination address; peer gone / `SHUT_WR` -> `EPIPE` without
-    `SIGPIPE`; `len > DGRAM_MAX_LEN (212_960)` -> `EMSGSIZE`; waits until `c.has_packet_room()`
-    (`c.truesize < CAPACITY`).
-  - `SOCK_DGRAM` (never raises `SIGPIPE`): local `shut_wr` -> `EPIPE`; dead connected peer
-    disconnects (`ECONNREFUSED`, then `ENOTCONN`); both addressed and connected unaddressed sends
-    check `unix_may_send` (`c.may_receive_from(&own_rx)`, `EPERM`);
-    target `c.eof` (`SHUT_RD`) -> `EPIPE`; `len > DGRAM_MAX_LEN (212_960)` -> `EMSGSIZE`; waits
-    until `c.has_packet_room()` (`c.truesize < CAPACITY`) and `!c.holds_back(&own_rx)` (holding
-    more than `max_qlen` packets unless target is connected back to sender, so `max_qlen + 1` queue
-    and the next waits).
-- Receive paths:
-  - `SOCK_STREAM` (`unix::recv_into`, used by `recvmsg`, `recvfrom`, `read` and `readv`): peeks from
-    `Channel` and copies into guest iovecs via `net::scatter_partial` *before* consuming, consuming
-    only the copied byte count on partial copy fault (leaving unread bytes intact) or `EFAULT` when
-    nothing was copied. `MSG_TRUNC` is ignored on `SOCK_STREAM` (matching Linux's
-    `unix_stream_read_generic`, unlike TCP). `MSG_WAITALL` loops until full (capped at 1 MiB), receipt of files,
-    a credential change once the read has taken credentials, reset (left pending on a partial read),
-    EOF or error/timeout. A waiting read can start taking credentials when the option is enabled.
-    Once taken, they delimit the rest of that read even if the option is then disabled.
-  - `Channel::read_stream` merges packets in order, taking `from` from the first packet, stopping
-    after a packet with `fds`. When the receiver has `SO_PASSCRED` enabled, it also stops before
-    a packet whose `cred` differs. Zero-length non-`MSG_PEEK` `recv*` on a non-empty queue returns 0
-    immediately while taking the head packet's `fds` (whereas zero-length `read` short-circuits in
-    `net::rw` and zero-length `readv` short-circuits earlier in `fs::vectored`). `MSG_PEEK` clones
-    `fds` without consuming or waking writers.
-  - `SOCK_DGRAM` / `SOCK_SEQPACKET` (`Channel::read_packet`): peeks/copies into user iovecs, setting
-    `MSG_TRUNC` when truncated and returning full `m.len` when input `flags & MSG_TRUNC != 0`; on
-    `EFAULT` consumes and drops the packet (releasing any `fds` via `unix::released`), while
-    `FUSE_RETRY` leaves it queued for retry.
-- Ancillary delivery (`deliver` / `put_cmsg`): `SCM_CREDENTIALS` first when `passcred` is set
-  (translated via `pid_out`, `uid_out`/`gid_out` with overflow 65534; truncated with `MSG_CTRUNC`
-  if buffer is 16..27 B), then `SCM_RIGHTS` reserving as many descriptor numbers as fit.
-  Enabling `SO_PASSCRED` after enqueue reports pid 0 and overflow uid/gid for unstamped packets.
-  A NULL control buffer supplies zero room. Buffer and fd limits set `MSG_CTRUNC` and excess
-  files are released. Reserved numbers remain unavailable to other threads during a FUSE fill.
-  After the control and header copies succeed, recvmsg installs each file with the requested
-  `MSG_CMSG_CLOEXEC`. An unwritable control buffer drops the reservations and returns the data
-  with `MSG_CTRUNC` and zero control length. A failing header copy also releases the reservations.
-- `block()` interruption: timed waits (`SO_RCVTIMEO`/`SO_SNDTIMEO`) interrupted by a signal return
-  `EINTR`; untimed waits return `ERESTARTSYS` (partial stream sends and `MSG_WAITALL` reads return
-  moved bytes instead).
+- **Ancillary send/receive (`syscall/unix.rs`, `syscall/net.rs`, `kernel.rs`, `fd.rs`)**:
+  - `rights` walks 8-byte aligned `cmsghdr` entries, caps `SCM_RIGHTS` at `SCM_MAX_FD = 253` (`EINVAL`), and validates 28-byte `SCM_CREDENTIALS` via `check_creds` (`CAP_SYS_ADMIN` / `CAP_SETUID` / `CAP_SETGID` / caller identity). `SendingRights` pins in-transit files and `Kernel::unix_inflight` tracks queued channels.
+  - `deliver` encodes `SCM_CREDENTIALS`, then `SCM_RIGHTS` (`PendingRights` reserving lowest free fds via `Cx::reserve_fd` / `FdTable::grow_for` checking `nr_open` only on expansion, calling `unix::released` on `MSG_CTRUNC` overflow), then `SCM_PIDFD` (valid for zombies via `PeerPid::file`, `always_cloexec = true`). `net::recvmsg` invokes `PendingRights::install` only after `msg_control` copyout succeeds; dropping `PendingRights` on fault/`FUSE_RETRY` unreserves slots and triggers `defer_collect()`.
+- **Display bridge (`display.rs`, `syscall/unix.rs`, `pipe.rs`, `poll.rs`)**:
+  - `send_host_stream` (`translate_host_fds`) rejects `O_PATH` (`EBADF`), dups `FileKind::Regular` -> `HostFd::PinnedMemfd` and regular `HostOwned` -> `HostFd::Memfd`, pairs writable `FileKind::Pipe` with a non-blocking host pipe attached via `Pipe::attach_external_source` only once `conn.send` drains `host_fds`, and retries on `EAGAIN` without re-duplicating fds. `recv_host_stream` rejects `MSG_PEEK` (`EOPNOTSUPP`) and wraps received `HostFd`s in `FileKind::HostOwned`.
+  - `block_host_stream` and `poll::Waits` drain `conn.wake_raw_fd()` via `conn.drain_wake()` *before* re-checking `conn.readiness()` prior to sleeping. `UnixSocket::arrivals` delegates to `conn.wake_gen()`; `Machine::kill_all` calls `display.shutdown()` outside the BKL.
+  - `pin_shm_file` deduplicates `(st_dev, st_ino)` in `SHM_PINS`; `with_shm_shrink_lock` (called from `truncate_regular`, `Store::truncate`, and `Machine::truncate_host_object`) fast-paths on `SHM_PIN_ACTIVE == 0`, else holds `ShmGuard` write lock across host `set_len` to protect `appine-wayland` `MAP_SHARED` reads.
 
-### Options, readiness and `/proc/net/unix`
+### Socket options, ioctls, readiness, `/proc/net/unix`, and `unix_gc`
 
-- `setsockopt` / `getsockopt`: non-`SOL_SOCKET` -> `EOPNOTSUPP`. Handles `SO_PASSCRED`,
-  `SO_RCVTIMEO`/`SO_SNDTIMEO` (plus `*_NEW` folded in `kernel/net`, shared `net::timeval`),
-  `SO_TYPE`, `SO_DOMAIN` (1), `SO_PROTOCOL` (0), `SO_ERROR` (consumes pending `ECONNRESET` once
-  via `receive_queue()` for stream, seqpacket and datagram sockets), `SO_ACCEPTCONN`,
-  `SO_PEERCRED` (listener's `listen`-time creds or `u.peer_cred` set by
-  `socketpair`/`connect_stream` and never cleared or updated by `connect_dgram`, translated into
-  caller namespaces; `(0, -1, -1)` when `None`, such as unconnected or `connect_dgram`-connected
-  `socket()`-created datagrams, while `socketpair(SOCK_DGRAM)` sockets keep their original creds
-  across `AF_UNSPEC` disconnect or reconnection), and recorded generic `SockOpts` (buffer sizes,
-  `SO_RCVLOWAT`, linger, keepalive, priority, etc., with no runtime effect). `setsockopt` rejects
-  read-only `SO_SNDLOWAT`, `SO_ACCEPTCONN` and `SO_PEERCRED` (as well as `SO_TYPE`, `SO_ERROR`,
-  `SO_PROTOCOL`, `SO_DOMAIN` via `SockOpts`) with `EINVAL` for `< 4` bytes and `ENOPROTOOPT`
-  otherwise; other unknown `SOL_SOCKET` names are silently ignored by `setsockopt` and return
-  `ENOPROTOOPT` from `getsockopt`. `getsockname`/`getpeername` return `u.name()`/`peer_name()`
-  (reading the live shared `AddrRef`; `ENOTCONN` if unconnected/listening).
-- Readiness: `POLLIN|POLLRDNORM` on queued data, EOF or pending accepts; `POLLOUT|POLLWRNORM` when
-  `truesize * 2 <= CAPACITY` for datagram/seqpacket (`packet_budget`) or `bytes * 4 <= CAPACITY`
-  (plus `truesize * 2 <= CAPACITY` when `bytes == 0`) for stream (or `tx.closed`, or unconnected
-  stream with `POLLHUP`), and for connected datagrams when peer is neither full nor `holds_back`
-  (ignoring peer `SHUT_RD`, matching Linux's `unix_dgram_poll`); `POLLRDHUP`/`POLLHUP` from shutdown
-  state;
-  `POLLERR` while `rx.reset` is set (on stream, seqpacket and datagram sockets). `wake_objects`
-  registers `self.rx` plus `Stream`'s `rx`/`tx` or live `Dgram` `tx`; `arrivals` exposes
-  `[connections, 0]` for listeners and `[rx.arrivals, tx.taken]` for channels. `FIONREAD` uses
-  `unread()` (`rx.bytes` payload bytes for stream/seqpacket, head packet length for datagram,
-  `EINVAL` for listener); `SIOCOUTQ` (`TIOCOUTQ`) uses `outq()` (queued packet `truesize` bytes
-  sent by this socket still in peer buffers, >= 768 B per packet; 0 on listeners).
-- `/proc/net/unix`: collects sockets from all tasks' fd tables plus `unix::inflight_sockets` (which
-  includes both `SCM_RIGHTS` in-flight sockets and tracked pending server embryos from
-  `Names::embryos`), filtered by target task's netns, sorted by `socket_ino`. State 1 for
-  unconnected/listening (`Flags = 0x10000` on listeners), 3 for connected streams and datagram
-  sockets with `rx.established`, and state 2 (`Inode = 0`, listener address) for `u.embryo` rows in
-  each embryo's own (connector's) network namespace; abstract names printed with `@` (interior NULs
-  as `@`).
-
-### Garbage collection (`unix::collect`)
-
-- Channels carrying `SCM_RIGHTS` register weak refs in `Kernel::unix_inflight` via `note_inflight`.
-  File and socket snapshots include pending sends, queued packets and pending recvmsg deliveries.
-  Pending sends and deliveries hold external references for cycle collection. A failed send that
-  still owns files, or a cancelled delivery holding a Unix socket, schedules deferred collection.
-- `unix::released` drops closed files and runs `unix::collect` when any was an AF_UNIX socket
-  (called from `close`, `close_range`, `dup3`, `close_replaced`/seccomp `addfd`, `exec`, AIO
-  `io_cancel`/`released`, `deliver` truncation, datagram `EFAULT` drop). `UnixSocket::drop` (when
-  dropping packets carrying `fds` or pending embryos) and AIO `complete_polls` set a thread-local
-  `DEFERRED_COLLECT` flag (`defer_collect`), drained via `collect_deferred` at the end of syscall
-  dispatch (covering `accept4` address-write failures and socket drops) and in AIO `check_polls`;
-  `task::exit` runs `collect` whenever `(last || fds_gone || take_deferred()) && !unix_inflight.is_empty()`
-  (covering non-last thread exit after `unshare(CLONE_FILES)`), and `collect` loops while
-  `take_deferred()` handles cascading drops.
-- Algorithm: prunes dead/fd-free channels; counts in-flight references per `FileRef`; selects
-  AF_UNIX candidates where `Rc::strong_count(f) == inflight_count + 1`; subtracts references from
-  candidates' own `inboxes` (`u.rx`, `Stream::rx`, and pending embryos' `Stream::rx`); marks
-  candidates with remaining external refs and all transitively reachable candidates; empties
-  unreachable candidates' inboxes into a local `garbage: Vec<Packet>` and drops `inflight` then
-  `garbage` after releasing all borrows.
-- Epoll `Interest`/`ExGate`/`Fasync`, OFD locks and inotify `doomed` hold `Weak<RefCell<OpenFile>>`
-  so they never pin cycles; `socket_of` (all socket syscalls), `read_file`/`write_file`/
-  `splice_read`, `ppoll`/`pselect6`, `epoll` `EPOLLEXCLUSIVE` waits, `sendmsg` passed `files` and
-  AIO `PendingPoll` hold strong `FileRef`s.
+- `unix::setsockopt` stores `SO_PASSCRED` / `SO_PASSPIDFD` directly on `receive_queue().pass` (bypassing `SockOpts::passpidfd`), `SO_RCVTIMEO`/`SO_SNDTIMEO`, requires `>= 4` bytes before `ENOPROTOOPT` on read-only names (`SO_SNDLOWAT | SO_ACCEPTCONN | SO_PEERCRED | SO_PEERPIDFD`), and delegates `SO_SNDBUF` (cap `212_992` before doubling, floor `4_608`), `SO_SNDBUFFORCE` (init-ns `CAP_NET_ADMIN`, max `2 * (i32::MAX / 2)`), and `SO_RCVLOWAT` (`< 0 -> i32::MAX`, min `1`) to `SockOpts`, propagating `outq.set_sndbuf`.
+- `net::getsockopt` intercepts `SO_PEERPIDFD` via `unix::peer_cred(u).ok_or(ENODATA)?.pid.file(cx.kr())?`; `unix::getsockopt` reports `SO_TYPE`/`SO_PROTOCOL`/`SO_DOMAIN`, `SO_ERROR` (`take_reset()` once), `SO_ACCEPTCONN`, `SO_PEERCRED` (`[0; 4]` + `[0xff; 8]` if `None`), or `SockOpts`.
+- `FIONREAD` reads `UnixSocket::unread()` (`EINVAL` on listeners, `rx.bytes` on `Stream`, `conn.unread()` on `HostStream`, front packet length on `Dgram`/`None`); `SIOCOUTQ` reads `outq.outq.get()`. `readiness` combines `rx.readiness(...)`, `outq.writable()`, `!c.holds_back(&own_rx)`, `HostStream` `conn.readiness()` + `shut_rd`/`shut_wr`, or `POLLOUT | POLLWRNORM | POLLHUP` on unconnected stream/seqpacket. `Channel::taken` increments only when `max_qlen.is_some()` on dequeue or non-empty `purge()`.
+- `collect_inflight` / `inflight_sockets` gather live queued fds and `k.unix.embryos`; `pseudo::sockets` adds `k.display_listener`; `proc_listing` formats `RefCount = 00000002`, `state = 2` (`embryo`, `ino = 0`), `flags = 0x10000`/`state = 1` (listeners), `state = 3` (streams/established dgrams), and `@` with interior NULs replaced by `@`.
+- `collect(k)` loops `collect_once(k)` while garbage was freed, `take_deferred()` flipped true, and `!k.unix_inflight.is_empty()`: `collect_once` prunes `unix_inflight`, selects `UnixSocket` candidates where `Rc::strong_count(f) == n + 1`, subtracts intra-candidate edges across `inboxes(u)`, marks reachability from `remaining > 0`, empties unreachable `inboxes` into `garbage`, and drops `inflight` *before* dropping `garbage`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/net`: socket syscalls, `Socket::Unix`, `rw`, ioctl (`FIONREAD`), readiness/wake/arrivals,
-  `accept4` fd reservation and `recvmsg` installation of pending rights.
-- `kernel/files` (`close`, `close_range`, `dup3`, `close_replaced`, `OpenFile::drop`, `splice_read`,
-  `opens_of` -> `inflight_files`), `kernel/exec` (`exec` cloexec), `kernel/process` (last-thread
-  `task::exit`), `kernel/cred` (seccomp `addfd`), `kernel/mount` (busy checks and collection),
-  `kernel/procfs` (`/proc/net/unix`).
+- `kernel/net` (socket syscall dispatch, `MSG_MAX` / `scatter_partial` / `put_cmsg` / `epipe`, `SockOpts`, `SO_PEERPIDFD`), `kernel/fileio` (`read`/`write`/`splice_read` on `SOCK_STREAM`, `truncate_regular`, `HostOwned` ops), `kernel/poll` (`readiness`, `wake_objects`, `arrivals`, `HostStream` / `HostOwned` / external pipe waits), `kernel/procfs` (`/proc/net/unix`, `pseudo::sockets`), `kernel/fd` (`OpenFile::drop`, `HostOwned`), `kernel/process` (`task::exit` cleanup, `run_post_syscall_sweeps`), `kernel/vfs` / `kernel/boot` (`Store::truncate`, `truncate_host_object`, `start_kernel`, `kill_all`), `core/wayland` (`DisplayBackend`, `DisplayConnection`, `ShmGuard`).
 
 ### Outbound
 
-- `kernel/vfs`, `kernel/store`, `kernel/overlay`, `kernel/inotify`: `create_parent_at`,
-  `lookup_at`, `may_create`, `create_in`, `tmpfs_reserve`/`tmpfs_created`, `created_events`,
-  `mknod`.
-- `kernel/net`: `SockOpts`, `Message`, `put_cmsg`, `epipe`, `timeval`, `netconf::sysctl_read`.
-- `kernel/files`, `kernel/cred`, `kernel/ns`, `kernel/process`, `kernel/signal`, `kernel/procfs`:
-  `FdTable`, `Cred`, `PidNs`/`NetNs`, `Cx::wait_objects`/`interrupted`, `request_wake_object`,
-  `pseudo::socket_ino`.
+- `appine_hal` (host fds, pipes, `fstat`), `kernel/net` (`SockOpts`), `kernel/pipe` (`Pipe::attach_external_source`), `kernel/vfs` (`Vfs`, `create_parent_at`, `tmpfs_*`), `kernel/inotify` (`created_events`), `kernel/fd` (`FdTable::{reserve, fill, unreserve}`), `kernel/cred` / `kernel/pidns` / `kernel/process` (`Cred`, `PidNs`, `Cx::wait_objects`), `kernel/syscall` (`tl_sweep::UNIX_DEFERRED`).
 
 ## Invariants and gotchas
 
-- All `Rc`/`RefCell` counts, `unix_inflight` mutations and `collect` runs assume the single-threaded
-  BKL. `UnixSocket::drop` and `unix::collect` must drop queued `Packet`s only after all `RefCell`
-  borrows end to avoid double-borrow panics when `SCM_RIGHTS` files drop sibling sockets.
-- `OpenFile::drop` skips `wake::of(s)` for `Socket::Unix` because `UnixSocket::drop` wakes its own
-  channels.
-- `Ucred` always stores global `pid` and kernel `uid`/`gid`, translating into the reader's pid and
-  user namespaces only at delivery (`SCM_CREDENTIALS`, `SO_PEERCRED`).
-- Accepted sockets inherit the *connector's* `NetNs`, not the listener's. Pathname sockets cross
-  network namespaces; abstract/autobind names isolate by `(net_id, ty)`.
-- Zero-length `read` short-circuits in `net::rw` and zero-length `readv` short-circuits earlier in
-  `fs::vectored` without detaching head `SCM_RIGHTS` fds, whereas zero-length non-`MSG_PEEK`
-  `recv`/`recvfrom`/`recvmsg` detaches them.
-- `unix::collect` emptying an unreachable stream socket's inbox before `UnixSocket::drop` suppresses
-  `ECONNRESET` to an open peer (the peer sees EOF instead).
+- All `Socket`/`Channel` borrows (`rx.borrow_mut()`, `target.borrow_mut()`) must drop before `block_on`, `DisplayBackend::accept`, or returning `FUSE_RETRY`; `collect_once` must drop `inflight` before `garbage` so cascading drops can re-borrow channels.
+- `OpenFile::drop` skips `wake::of(s)` for `Socket::Unix`; `UnixSocket::Drop` wakes its own objects directly and calls `defer_collect()` after releasing channel borrows. `HostStream` / `poll` must call `conn.drain_wake()` *before* `conn.readiness()` prior to polling `wake_raw_fd()`.
+- `DisplayBackend` / `DisplayConnection` are called under the BKL and must use only leaf locks; `SenderState::has_room()` tests `< sndbuf` before charging `truesize`.
+- `FdTable::grow_for` enforces `nr_open` only when expanding `capacity`; `PendingRights` keeps reservations across `FUSE_RETRY` and uses `Rc::into_inner` assuming no held snapshot `Rc`s outlive BKL calls.
+- Natural split seam: `display.rs` + `Link::{HostListening, HostStream}` + the host-bridge helpers in `syscall/unix.rs` + `display_tests.rs` can move cleanly into `kernel/display` if `kernel/unix` keeps growing.
 
 ## Confirmed bugs / technical debt
 
-- **Smaller Linux divergences:** `SO_SNDBUF`/`SO_RCVBUF` and `SO_RCVLOWAT` are recorded only (the
-  channel capacity stays `CAPACITY = 212_992`); `packet_truesize` approximates Linux's slab/page
-  buckets rather than exact kernel `sk_buff` allocations for payloads above 4 KiB, and `SOCK_STREAM`
-  write room still caps by payload `CAPACITY` rather than `truesize`.
+- **`recv_host_stream` message loss (`syscall/unix.rs`)**: Dequeues `HostMessage` from `conn.recv()` before `scatter_partial`, permanently dropping `msg.data` and `msg.fds` on `FUSE_RETRY` or `EFAULT` and discarding unread tails on partial copy; `max_fds` also ignores `SCM_CREDENTIALS` / `SCM_PIDFD` control overhead (`MSG_CTRUNC`).
+- **`send_dgram` wait-loop staleness (`syscall/unix.rs`)**: `shut_wr`, `may_receive_from`, and the target `rx` are checked only before the `block_on` wait loop, not re-checked after waking.
+- **`HostStream` send/sockopt/readiness gaps (`syscall/unix.rs`, `unix.rs`)**: `send_host_stream` drops `files` on `EOPNOTSUPP` without `defer_collect()`; `SO_ERROR` on `HostStream` reads unused `self.rx`; `shut_wr` alone does not mask `POLLOUT` on `HostStream::readiness()`.
+- **`UnixSocket::Drop` / `SIOCOUTQ` minor divergences**: `Drop` leaves `peer.rx.established = true` on unidirectional `Link::Dgram` peers (`/proc/net/unix`); `SIOCOUTQ`/`FIONREAD` cast `as i32`, which can wrap if `SO_SNDBUFFORCE` near `i32::MAX` lets `outq` exceed `i32::MAX`.
+- **`unix::bind_addr` overlay tmpfs accounting**: Calls `create_parent_at` then whiteout-unaware `tmpfs_reserve`/`tmpfs_created` (`+1` inode check/charge when replacing an overlay whiteout).
 
 ## Open questions
 
-None currently recorded.
-
-## To verify
-
-- Linux 6.1 comparisons above for receive-time sender addresses, `SOCK_SEQPACKET` `SIGPIPE`,
-  `SIOCOUTQ`/`truesize` and `DGRAM_MAX_LEN` were verified empirically against Linux; differential
-  tests cover common paths natively.
+None.

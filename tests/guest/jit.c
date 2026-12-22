@@ -15,8 +15,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#ifndef HWCAP_DCPOP
+#define HWCAP_DCPOP (1UL << 16)
+#endif
+#ifndef HWCAP2_DCPODP
+#define HWCAP2_DCPODP (1UL << 0)
+#endif
 
 #define CHECK(cond, ...)                                                                           \
     do {                                                                                           \
@@ -188,17 +196,35 @@ static void test_cross_thread(void)
     ok("cross_thread");
 }
 
-/* ---- Cache maintenance on an unmapped address: SIGSEGV ---- */
+/* ---- Cache maintenance on inaccessible/unmapped addresses: SIGSEGV ---- */
 
 static sigjmp_buf jump;
 static void *fault_addr;
+static int fault_code;
 
 static void on_segv(int sig, siginfo_t *info, void *uc)
 {
     (void)sig;
     (void)uc;
     fault_addr = info->si_addr;
+    fault_code = info->si_code;
     siglongjmp(jump, 1);
+}
+
+static void check_dc_persist(void *addr, int cvadp, int want_code, const char *what)
+{
+    if (sigsetjmp(jump, 1) == 0) {
+        if (cvadp)
+            __asm__ volatile("mov x0, %0\n\t.inst 0xd50b7d20" ::"r"(addr) : "x0", "memory");
+        else
+            __asm__ volatile("mov x0, %0\n\t.inst 0xd50b7c20" ::"r"(addr) : "x0", "memory");
+        CHECK(want_code == 0, "%s did not fault", what);
+        return;
+    }
+    CHECK(want_code != 0, "%s unexpectedly faulted (si_code=%d, addr=%p)", what, fault_code,
+          fault_addr);
+    CHECK(fault_code == want_code, "%s si_code %d, expected %d", what, fault_code, want_code);
+    CHECK(fault_addr == addr, "%s fault address %p, expected %p", what, fault_addr, addr);
 }
 
 static void test_unmapped(void)
@@ -221,6 +247,29 @@ static void test_unmapped(void)
         CHECK(0, "dc cvau on an unmapped page did not fault");
     }
     CHECK(fault_addr == p + 128, "dc cvau fault address %p, expected %p", fault_addr, p + 128);
+
+    char *pages = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pages != MAP_FAILED, "mmap persist pages");
+    CHECK(mprotect(pages + PAGE, PAGE, PROT_NONE) == 0, "mprotect PROT_NONE");
+    char *gone = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(gone != MAP_FAILED, "mmap gone");
+    munmap(gone, PAGE);
+    unsigned long hw = getauxval(AT_HWCAP);
+    unsigned long hw2 = getauxval(AT_HWCAP2);
+    if (hw & HWCAP_DCPOP) {
+        check_dc_persist(pages + 100, 0, 0, "dc cvap readable");
+        check_dc_persist(pages + 100, 0, 0, "dc cvap readable (cached)");
+        check_dc_persist(pages + PAGE + 8, 0, SEGV_ACCERR, "dc cvap PROT_NONE");
+        check_dc_persist(gone + 192, 0, SEGV_MAPERR, "dc cvap unmapped");
+    }
+    if (hw2 & HWCAP2_DCPODP) {
+        check_dc_persist(pages + 100, 1, 0, "dc cvadp readable");
+        check_dc_persist(pages + 100, 1, 0, "dc cvadp readable (cached)");
+        check_dc_persist(pages + PAGE + 8, 1, SEGV_ACCERR, "dc cvadp PROT_NONE");
+        check_dc_persist(gone + 256, 1, SEGV_MAPERR, "dc cvadp unmapped");
+    }
+    munmap(pages, 2 * PAGE);
+
     signal(SIGSEGV, SIG_DFL);
     ok("unmapped");
 }

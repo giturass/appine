@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.net.InetAddresses
 import androidx.core.content.edit
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -142,6 +143,20 @@ class RunPolicyTest {
     }
 
     @Test
+    fun listenEndpointsRespectTheBindAndUseTheHostPort() {
+        val v4 = InetAddresses.parseNumericAddress("192.0.2.1")
+        val v6 = InetAddresses.parseNumericAddress("2001:db8::1")
+        val local = InetAddresses.parseNumericAddress("fe80::1")
+        val lan = { sequenceOf(local, v4, v6) }
+        assertEquals("192.0.2.1:10022", Notifications.listenEndpoint("*", 10022, lan))
+        assertEquals("192.0.2.1:22", Notifications.listenEndpoint("0.0.0.0", 22, lan))
+        assertEquals("[${v6.hostAddress}]:443", Notifications.listenEndpoint("::", 443, lan))
+        assertEquals("[2001:db8::2]:443", Notifications.listenEndpoint("2001:db8::2", 443) { error("Exact bind") })
+        assertNull(Notifications.listenEndpoint("::", 22) { sequenceOf(v4, local) })
+        assertNull(Notifications.listenEndpoint("*", 22) { emptySequence() })
+    }
+
+    @Test
     fun listenNotificationKeysDistinguishHostPortRemappings() {
         val first = Notifications.listenKey(22, 10022)
         val second = Notifications.listenKey(22, 20022)
@@ -161,7 +176,7 @@ class RunPolicyTest {
         val target = InstrumentationRegistry.getInstrumentation().targetContext
         val manager = target.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel("network", "Network", NotificationManager.IMPORTANCE_DEFAULT),
+            NotificationChannel("network", "Network", NotificationManager.IMPORTANCE_HIGH),
         )
         fun post(key: Pair<String, Int>, text: String) {
             val n = Notification.Builder(target, "network")

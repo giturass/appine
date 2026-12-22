@@ -67,6 +67,14 @@ pub const LOOP_MIN_COUNT: u32 = 8;
 /// The `disk` group (6 in Alpine and Debian), which owns the loop nodes as udev's and mdev's
 /// rules set them.
 pub const DISK_GID: u32 = 6;
+/// The ALSA character device major (`CONFIG_SND_DYNAMIC_MINORS=n` static layout).
+pub const ALSA_MAJOR: u32 = 116;
+/// `/dev/snd/controlC0` (card 0 control/mixer interface).
+pub const ALSA_CONTROL_RDEV: u64 = rdev(ALSA_MAJOR, 0);
+/// `/dev/snd/pcmC0D0p` (card 0 device 0 playback PCM).
+pub const ALSA_PCM_PLAYBACK_RDEV: u64 = rdev(ALSA_MAJOR, 16);
+/// `/dev/snd/timer` (ALSA global system timer).
+pub const ALSA_TIMER_RDEV: u64 = rdev(ALSA_MAJOR, 33);
 
 /// The standard character nodes in `/dev`: name, device number, permissions, group. Terminal
 /// devices (tty, console, ptmx) are connected to PTYs by the syscall layer by device number.
@@ -96,12 +104,17 @@ const LINKS: [(&[u8], &[u8]); 4] = [
 /// mqueue.
 const DIRS: [(&[u8], u32); 3] = [(b"pts", 0o755), (b"shm", 0o1777), (b"mqueue", 0o755)];
 
+const ROOT_MOUNT_POINTS: [(&[u8], u32); 3] = [(b"proc", 0o555), (b"sys", 0o555), (b"run", 0o755)];
+
 /// Ensures that `/dev` and the standard device nodes in it exist, along with the mount points
 /// `/proc`, `/sys` and `/run` (called after importing a rootfs and at every boot). Existing
 /// entries with the same names are left alone.
 pub fn ensure_dev_nodes(store: &Store) -> Result<(), Errno> {
+    if store.snapshot(dev_nodes_present)? {
+        return Ok(());
+    }
     store.transaction(|s| {
-        for (name, perm) in [(&b"proc"[..], 0o555), (b"sys", 0o555), (b"run", 0o755)] {
+        for (name, perm) in ROOT_MOUNT_POINTS {
             if s.lookup(ROOT, name)?.is_none() {
                 s.mkdir(ROOT, name, perm, 0, 0)?;
             }
@@ -117,11 +130,36 @@ pub fn ensure_dev_nodes(store: &Store) -> Result<(), Errno> {
     })
 }
 
+pub(super) fn dev_nodes_present(s: &Store) -> Result<bool, Errno> {
+    for (name, _) in ROOT_MOUNT_POINTS {
+        if s.lookup(ROOT, name)?.is_none() {
+            return Ok(false);
+        }
+    }
+    let Some(dev) = s.lookup(ROOT, b"dev")? else {
+        return Ok(false);
+    };
+    // Population preserves an existing non-directory at /dev.
+    if !s.attrs(dev)?.is_dir() {
+        return Ok(true);
+    }
+    let entries = s.readdir(dev)?;
+    let has = |name: &[u8]| {
+        entries
+            .binary_search_by(|e| e.name.as_slice().cmp(name))
+            .is_ok()
+    };
+    Ok(NODES.iter().all(|n| has(n.0))
+        && LINKS.iter().all(|l| has(l.0))
+        && DIRS.iter().all(|d| has(d.0))
+        && (0..LOOP_MIN_COUNT).all(|n| has(format!("loop{n}").as_bytes())))
+}
+
 /// Creates the standard device nodes, symlinks and directories in directory `dev` (the tmpfs
 /// mounted on `/dev` at boot, and the store's `/dev`), with the boot loop devices' nodes.
 /// Existing entries with the same names are left alone.
 pub fn populate(store: &Store, dev: Ino) -> Result<(), Errno> {
-    store.transaction(|s| {
+    store.inode_transaction(dev, |s| {
         let missing = |name: &[u8]| -> Result<bool, Errno> { Ok(s.lookup(dev, name)?.is_none()) };
         for (name, rdev_value, perm, gid) in NODES {
             if missing(name)? {
@@ -158,7 +196,7 @@ pub fn populate(store: &Store, dev: Ino) -> Result<(), Errno> {
 
 /// Registers the render node only in this machine's boot devtmpfs.
 pub(crate) fn populate_gpu(store: &Store, dev: Ino) -> Result<(), Errno> {
-    store.transaction(|s| {
+    store.inode_transaction(dev, |s| {
         let dri = s.mkdir(dev, b"dri", 0o755, 0, 0)?;
         s.mknod(
             dri,
@@ -169,6 +207,30 @@ pub(crate) fn populate_gpu(store: &Store, dev: Ino) -> Result<(), Errno> {
             0,
         )?;
         Ok(())
+    })
+}
+
+/// Registers the virtual ALSA device nodes only in this machine's boot devtmpfs.
+pub(crate) fn populate_audio(store: &Store, dev: Ino) -> Result<(), Errno> {
+    store.inode_transaction(dev, |s| {
+        let snd = s.mkdir(dev, b"snd", 0o755, 0, 0)?;
+        for (name, node) in [
+            (&b"controlC0"[..], ALSA_CONTROL_RDEV),
+            (&b"pcmC0D0p"[..], ALSA_PCM_PLAYBACK_RDEV),
+            (&b"timer"[..], ALSA_TIMER_RDEV),
+        ] {
+            s.mknod(snd, name, mode::S_IFCHR | 0o666, node, 0, 0)?;
+        }
+        Ok(())
+    })
+}
+
+/// Registers `/run/appine/wayland-0` (`S_IFSOCK | 0666`) in this machine's boot `/run` tmpfs and
+/// returns its socket inode number.
+pub(crate) fn populate_display(store: &Store, run: Ino) -> Result<Ino, Errno> {
+    store.inode_transaction(run, |s| {
+        let appine = s.mkdir(run, b"appine", 0o755, 0, 0)?;
+        s.mknod(appine, b"wayland-0", mode::S_IFSOCK | 0o666, 0, 0, 0)
     })
 }
 

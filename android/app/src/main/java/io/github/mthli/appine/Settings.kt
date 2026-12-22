@@ -1,6 +1,7 @@
 package io.github.mthli.appine
 
 import android.content.Context
+import android.content.res.Configuration
 import androidx.core.content.edit
 
 /** Persisted screen-off policy; the notification remembers the last non-ALWAYS choice. */
@@ -19,6 +20,9 @@ internal object Settings {
     private const val PREFS = "settings"
     private const val KEY_TIER = "tier"
     private const val KEY_GPU = "gpu"
+    private const val KEY_GUI = "gui"
+    private const val KEY_DISPLAY_DIRECT_TOUCH = "display_direct_touch"
+    private const val KEY_DISPLAY_SCALE = "display_scale"
     private const val KEY_LOGIN = "login"
     private const val KEY_KEEP_AWAKE = "keep_awake"
     private const val KEY_RUN_POLICY = "run_policy"
@@ -30,6 +34,13 @@ internal object Settings {
     private const val KEY_CURSOR_BLINK = "cursor_blink"
     private const val KEY_VOLUME_KEYS_SWITCH_TABS = "volume_keys_switch_tabs"
     private const val KEY_SHOW_TAB_LIST = "show_tab_list"
+    private const val KEY_ENGLISH_KEYBOARD = "english_keyboard"
+    private const val KEY_TERMINAL_THEME = "terminal_theme"
+
+    /** The terminal theme values: follow the system, or force dark or light. */
+    const val THEME_SYSTEM = "system"
+    const val THEME_DARK = "dark"
+    const val THEME_LIGHT = "light"
 
     // The cursor shapes as recorded, Ghostty's cursor-style values
     private const val CURSOR_BLOCK = "block"
@@ -53,6 +64,39 @@ internal object Settings {
     fun gpu(context: Context): Boolean = prefs(context).getBoolean(KEY_GPU, false)
 
     fun setGpu(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GPU, on) }
+
+    /**
+     * Whether to enable the experimental Wayland graphical display compositor (off by default,
+     * effective at the next kernel start).
+     */
+    fun gui(context: Context): Boolean = prefs(context).getBoolean(KEY_GUI, false)
+
+    fun setGui(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GUI, on) }
+
+    /**
+     * Whether touchscreen fingers in [DisplayActivity] send direct `wl_touch` events instead of
+     * driving the virtual touchpad (off by default: virtual touchpad).
+     */
+    fun displayDirectTouch(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DISPLAY_DIRECT_TOUCH, false)
+
+    fun setDisplayDirectTouch(context: Context, on: Boolean) =
+        prefs(context).edit { putBoolean(KEY_DISPLAY_DIRECT_TOUCH, on) }
+
+    /** Allowed manual display scale presets (`0f` = Auto). */
+    val DISPLAY_SCALE_OPTIONS = floatArrayOf(0f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+    internal fun normalizeDisplayScale(value: Float): Float {
+        if (!value.isFinite() || value <= 0f) return 0f
+        return DISPLAY_SCALE_OPTIONS.firstOrNull { kotlin.math.abs(it - value) < 0.01f } ?: 0f
+    }
+
+    /** Persisted display scale override (`0f` = Auto, or `1.0f`/`1.25f`/`1.5f`/`2.0f`). */
+    fun displayScale(context: Context): Float =
+        normalizeDisplayScale(prefs(context).getFloat(KEY_DISPLAY_SCALE, 0f))
+
+    fun setDisplayScale(context: Context, scale: Float) =
+        prefs(context).edit { putFloat(KEY_DISPLAY_SCALE, normalizeDisplayScale(scale)) }
 
     /**
      * The login account of new tabs (the android/setup map): [ConsolePty.LOGIN_AUTO],
@@ -154,4 +198,66 @@ internal object Settings {
 
     fun setShowTabList(context: Context, on: Boolean) =
         prefs(context).edit { putBoolean(KEY_SHOW_TAB_LIST, on) }
+
+    /**
+     * Whether the terminal and search bar request an English keyboard layout by default
+     * (`EditorInfo.hintLocales`, off by default); [MainActivity] applies it on start and when
+     * settings change.
+     */
+    fun englishKeyboard(context: Context): Boolean = prefs(context).getBoolean(KEY_ENGLISH_KEYBOARD, false)
+
+    fun setEnglishKeyboard(context: Context, on: Boolean) =
+        prefs(context).edit { putBoolean(KEY_ENGLISH_KEYBOARD, on) }
+
+    /**
+     * The terminal's theme (a choice in Settings): [THEME_SYSTEM] by default follows the system's
+     * light or dark mode; [THEME_DARK] and [THEME_LIGHT] force it. Only the terminal activity, its
+     * chrome and its sessions follow it; Settings and the license pages keep the system mode.
+     */
+    fun terminalTheme(context: Context): String =
+        normalizeTerminalTheme(prefs(context).getString(KEY_TERMINAL_THEME, null))
+
+    fun setTerminalTheme(context: Context, value: String) {
+        prefs(context).edit { putString(KEY_TERMINAL_THEME, normalizeTerminalTheme(value)) }
+    }
+
+    /** Whether the terminal's colours are light under [config] ([THEME_SYSTEM] reads its night bit). */
+    fun terminalLight(context: Context, config: Configuration = context.resources.configuration): Boolean =
+        isTerminalLight(terminalTheme(context), config.uiMode)
+
+    internal fun normalizeTerminalTheme(value: String?): String = when (value) {
+        THEME_DARK -> THEME_DARK
+        THEME_LIGHT -> THEME_LIGHT
+        else -> THEME_SYSTEM
+    }
+
+    /** Night-mode bit for [Configuration.uiMode] when [theme] forces dark or light, else null. */
+    internal fun terminalNightOverride(theme: String): Int? = when (normalizeTerminalTheme(theme)) {
+        THEME_DARK -> Configuration.UI_MODE_NIGHT_YES
+        THEME_LIGHT -> Configuration.UI_MODE_NIGHT_NO
+        else -> null
+    }
+
+    /** Whether [theme] resolves to light under a [Configuration.uiMode] value. */
+    internal fun isTerminalLight(theme: String, uiMode: Int): Boolean = when (normalizeTerminalTheme(theme)) {
+        THEME_LIGHT -> true
+        THEME_DARK -> false
+        else -> (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_NO
+    }
+
+    /**
+     * Whether [MainActivity] must recreate to match [currentTheme] and [uiMode]: any change of the
+     * stored theme choice requires recreation to update [MainActivity.attachBaseContext]'s override,
+     * and [THEME_SYSTEM] also recreates when the system night bit flips.
+     */
+    internal fun needsThemeRecreation(
+        appliedTheme: String,
+        appliedLight: Boolean,
+        currentTheme: String,
+        uiMode: Int,
+    ): Boolean {
+        val current = normalizeTerminalTheme(currentTheme)
+        if (appliedTheme != current) return true
+        return current == THEME_SYSTEM && isTerminalLight(THEME_SYSTEM, uiMode) != appliedLight
+    }
 }

@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.InsetDrawable
@@ -19,6 +21,8 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.AppCompatImageButton
+import androidx.activity.result.ActivityResultLauncher
+import androidx.core.content.edit
 import androidx.core.graphics.ColorUtils
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -50,8 +54,16 @@ internal fun Context.themeColor(attr: Int): Int = MaterialColors.getColor(this, 
 
 internal fun View.themeColor(attr: Int): Int = context.themeColor(attr)
 
+/** The terminal's background for this context's theme (`values-night` has the dark one). */
+internal fun Context.terminalBackground(): Int = getColor(R.color.terminal_background)
+
+/** Whether this context's resolved configuration is in light mode. */
+internal fun Context.isLightTheme(): Boolean =
+    (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        Configuration.UI_MODE_NIGHT_NO
+
 /** Selected controls use the text role paired with their filled primary container. */
-internal fun View.terminalControlColor(selected: Boolean, backgroundColor: Int = Color.BLACK): Int {
+internal fun View.terminalControlColor(selected: Boolean, backgroundColor: Int = context.terminalBackground()): Int {
     if (selected) return themeColor(com.google.android.material.R.attr.colorOnPrimaryContainer)
     val normal = themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
     if (ColorUtils.calculateContrast(normal, backgroundColor) >= 4.5) return normal
@@ -60,7 +72,7 @@ internal fun View.terminalControlColor(selected: Boolean, backgroundColor: Int =
     ) Color.BLACK else Color.WHITE
 }
 
-internal fun View.terminalControlTint(backgroundColor: Int = Color.BLACK) = ColorStateList(
+internal fun View.terminalControlTint(backgroundColor: Int = context.terminalBackground()) = ColorStateList(
     arrayOf(intArrayOf(android.R.attr.state_selected), intArrayOf()),
     intArrayOf(terminalControlColor(selected = true), terminalControlColor(selected = false, backgroundColor = backgroundColor)),
 )
@@ -123,6 +135,33 @@ internal fun View.touchFeedback(): Drawable? = context.themeDrawable(android.R.a
 /** Opens a system settings action that takes the app's package URI. */
 internal fun Activity.openPackageSettings(action: String) {
     startActivity(Intent(action, Uri.fromParts("package", packageName, null)))
+}
+
+/** Shared `MainActivity` preferences used for banner dismissals and permission request history. */
+internal fun Context.activityPreferences() =
+    getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
+
+/**
+ * Launches a runtime [permission] request once, recording the attempt under [requestedKey] in
+ * [activityPreferences]. Returns true when the dialog was launched, or false when the caller
+ * should fall back to system settings (already granted, previously attempted, or rationale shown).
+ */
+internal fun Activity.requestPermissionOnce(
+    permission: String,
+    requestedKey: String,
+    request: ActivityResultLauncher<String>,
+): Boolean {
+    val preferences = activityPreferences()
+    if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED ||
+        preferences.getBoolean(requestedKey, false) ||
+        shouldShowRequestPermissionRationale(permission)
+    ) {
+        return false
+    }
+    // A dismissed dialog also counts as an attempt; a later tap opens settings.
+    preferences.edit { putBoolean(requestedKey, true) }
+    request.launch(permission)
+    return true
 }
 
 /** Inserts a monospace value at the localized message's ^1 placeholder, preserving its span. */

@@ -55,6 +55,15 @@
     <string name="tab_ended">%1$s (ended)</string>
     <string name="close_tab_description">Close tab %1$d: %2$s</string>
 
+    <!-- Port mappings -->
+    <string name="port_mappings">Port mappings</string>
+    <string name="port_mappings_loading">Reading port mappings…</string>
+    <string name="port_mappings_empty">No active port mappings.</string>
+    <string name="port_mappings_unavailable">Port mappings are unavailable.</string>
+    <string name="port_mapping_row">%1$s · Linux %3$d → Phone %2$d</string>
+    <string name="phone_lan_ip">Phone LAN IP: %1$s</string>
+    <string name="copy_ip">Copy IP</string>
+
     <!-- Search -->
     <string name="find">Find</string>
     <string name="find_previous">Previous match</string>
@@ -117,6 +126,18 @@
     <string name="download_failed">Cannot download %1$s: %2$s</string>
     <string name="switch_failed">Cannot prepare %1$s: %2$s\n\nUsing %3$s instead.</string>
 
+    <string name="settings_package_source">Package source</string>
+    <string name="mirror_official">Official mirror</string>
+    <string name="mirror_tuna">Tsinghua TUNA</string>
+    <string name="mirror_ustc">USTC</string>
+    <string name="mirror_aliyun">Aliyun</string>
+    <string name="mirror_custom">Custom configuration</string>
+    <string name="mirror_read_failed">Could not read the package source. Tap to retry.</string>
+    <string name="mirror_replace">Replace custom configuration?</string>
+    <string name="mirror_replace_message">Replace %1$s with the %2$s preset?</string>
+    <string name="mirror_changed">The configuration changed. Select a source again.</string>
+    <string name="mirror_write_failed">Could not write the package source</string>
+
     <string name="settings_reset">Reset rootfs</string>
     <string name="reset_summary">Delete all files and reinitialize the rootfs</string>
     <string name="reset_title">Reset the rootfs?</string>
@@ -127,11 +148,43 @@
     <string name="login_missing">%1$s (not found, so new tabs log in as root)</string>
     <string name="login_changed">New tabs log in as %1$s</string>
 
+    <string name="settings_export_backup">Export backup</string>
+    <string name="export_backup_summary">Save the Linux system as a .tar.gz archive</string>
+    <string name="export_backup_title">Export backup?</string>
+    <string name="export_backup_message">All sessions end during export and the system restarts afterward. The backup is unencrypted and contains sensitive data such as SSH keys and passwords.</string>
+    <string name="export_backup_confirm">Export</string>
+    <string name="settings_import_backup">Import backup</string>
+    <string name="import_backup_summary">Replace the Linux system from a .tar.gz archive</string>
+    <string name="import_backup_title">Import backup?</string>
+    <string name="import_backup_message">All sessions end and the current system and all its files will be replaced. Nothing changes if the import fails or is cancelled.</string>
+    <string name="import_backup_confirm">Import</string>
+    <string name="backup_exporting">Exporting backup…</string>
+    <string name="backup_exporting_progress">Exporting backup… %1$d%% (%2$s)</string>
+    <string name="backup_importing">Importing backup…</string>
+    <string name="backup_importing_progress">Importing backup… %1$d%%</string>
+    <string name="backup_importing_bytes">Importing backup… %1$s</string>
+    <string name="backup_finalizing">Finalizing backup…</string>
+    <string name="backup_cancelling">Cancelling backup…</string>
+    <string name="backup_cancel">Cancel</string>
+    <string name="backup_export_done">Backup exported</string>
+    <string name="backup_export_cancelled">Backup export cancelled</string>
+    <string name="backup_export_failed">Could not export backup: %1$s</string>
+    <string name="backup_import_done">Backup imported (%1$s)</string>
+    <string name="backup_import_cancelled">Backup import cancelled. Your previous system was kept.</string>
+    <string name="backup_import_failed">Could not import backup: %1$s</string>
+    <string name="backup_picker_missing">No file picker is available</string>
+    <string name="backup_error_no_space">Not enough storage space available</string>
+    <string name="backup_error_unsupported_distro">Only Alpine Linux and Debian backups are supported</string>
+    <string name="backup_error_wrong_arch">This backup is not for 64-bit ARM (aarch64)</string>
+    <string name="backup_error_invalid_archive">The file is not a valid Linux rootfs backup archive</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">Enable notifications</string>
     <string name="settings_notifications_summary">View background activity</string>
     <string name="settings_battery_usage">App battery usage</string>
+    <string name="settings_local_network">Local network access</string>
+    <string name="settings_local_network_summary">Connect to devices on your LAN</string>
 
     <string name="settings_run_policy">Screen-off running</string>
     <string name="allow_sleep">Allow sleep</string>
@@ -174,6 +227,11 @@
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">Terminal</string>
 
+    <string name="settings_theme">Theme</string>
+    <string name="theme_system">Follow system</string>
+    <string name="theme_dark">Dark</string>
+    <string name="theme_light">Light</string>
+
     <string name="settings_fill_wide">Enlarge CJK characters</string>
     <string name="fill_wide_on">Scale proportionally to fill two cells</string>
     <string name="fill_wide_off">Original size, centred in two cells</string>
@@ -195,6 +253,10 @@
     <string name="tab_list_on">Shown on the left of the tab bar</string>
     <string name="tab_list_off">Hidden from the tab bar</string>
 
+    <string name="settings_english_keyboard">Default to English keyboard</string>
+    <string name="english_keyboard_on">Request an English layout when the keyboard opens; depends on the keyboard</string>
+    <string name="english_keyboard_off">Keep the keyboard\'s current language</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">Debugging</string>
 
@@ -212,6 +274,24 @@
     <string name="gpu_unavailable">Unavailable on this device</string>
     <string name="gpu_enable_message">All sessions end and the system restarts with experimental Vulkan GPU enabled. Compatibility varies by device and may cause errors.</string>
     <string name="gpu_disable_message">All sessions end and the system restarts with Vulkan GPU disabled.</string>
+
+    <string name="settings_gui">Graphical display</string>
+    <string name="gui_summary">Experimental; run Wayland apps</string>
+    <string name="gui_enable_message">All sessions end and the system restarts with the experimental Wayland graphical display enabled.</string>
+    <string name="gui_disable_message">All sessions end and the system restarts with graphical display disabled.</string>
+
+    <string name="open_display">Open graphical display</string>
+    <string name="display_title">Graphical display</string>
+    <string name="display_switch_terminal">Switch to terminal</string>
+    <string name="display_close_window">Close window</string>
+    <string name="display_toolbar_toggle">Show or hide display toolbar</string>
+    <string name="display_mode_touchpad">Touchpad mode</string>
+    <string name="display_mode_direct_touch">Direct touch mode</string>
+    <string name="display_toggle_keyboard">Show or hide keyboard</string>
+    <string name="display_windows">Windows</string>
+    <string name="display_window_untitled">Window %1$d</string>
+    <string name="display_scale">Display scale</string>
+    <string name="display_scale_auto">Auto</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">Export diagnostic logs</string>
@@ -247,6 +327,8 @@
     <string name="notification_prompt_dismiss">Dismiss notification prompt</string>
     <string name="battery_prompt">Allow unrestricted battery use for background tasks</string>
     <string name="battery_prompt_dismiss">Dismiss battery usage prompt</string>
+    <string name="local_network_prompt">Allow local network access to reach LAN devices</string>
+    <string name="local_network_prompt_dismiss">Dismiss local network prompt</string>
 
     <string name="channel_sessions">Terminal sessions</string>
     <plurals name="sessions_running">
@@ -261,8 +343,11 @@
 
     <string name="channel_network">Network services</string>
     <string name="listening_title">%1$s is listening on port %2$d</string>
-    <string name="listening_mapped">Other devices connect to port %1$d: apps cannot use port %2$d on this phone, so Appine moved it there.</string>
-    <string name="listening_direct">Other devices on the network can connect to it</string>
+    <string name="listening_endpoint">Connect to %1$s</string>
+    <string name="listening_port">Connect using this phone’s local IP and port %1$d</string>
+    <string name="listening_mapped">%1$s (port %2$d is mapped to %3$d on this phone)</string>
+    <string name="copy_address">Copy address</string>
+    <string name="address_copied">Address copied</string>
 
     <string name="channel_problems">Processes and services</string>
 

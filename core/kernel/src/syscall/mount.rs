@@ -15,12 +15,18 @@
 //! that mounted it (`syscall::mqueue`).
 //! Other filesystems are ENODEV, the same as ones not built into the kernel.
 
+mod context;
+mod query;
+pub(crate) use context::FsContextFile;
+pub(super) use context::{fsconfig, fsmount, fsopen, fspick};
+pub(super) use query::{listmount, statmount};
+
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::fs::{AT_FDCWD, lookup_at, start_dir};
 use super::{SysResult, get, read_path};
-use crate::cred::{UserNs, cap};
+use crate::cred::{Cred, UserNs, cap};
 use crate::errno::Errno;
 use crate::fd::FileKind;
 use crate::kernel::Cx;
@@ -28,15 +34,14 @@ use crate::nsproxy::{Counted, NsRef};
 use crate::pseudo::NsKind;
 use crate::vfs::store::{Ino, mode};
 use crate::vfs::{
-    Dentry, Fs, MntNs, Mount, MountId, Node, PropagationType, Pseudo, PseudoNode, Target,
-    TmpfsParams, Vfs, fuse, lock, ms, overlay,
+    Dentry, Fs, MntNs, Mount, MountId, MountLocation, Node, PropagationType, Pseudo, PseudoNode,
+    Target, TmpfsParams, Vfs, fuse, lock, ms, overlay,
 };
 
 const MS_REMOUNT: u64 = 0x20;
 const MS_BIND: u64 = 0x1000;
 const MS_MOVE: u64 = 0x2000;
 const MS_REC: u64 = 0x4000;
-const MS_SILENT: u64 = 0x8000;
 const MS_UNBINDABLE: u64 = 1 << 17;
 const MS_PRIVATE: u64 = 1 << 18;
 const MS_SLAVE: u64 = 1 << 19;
@@ -129,7 +134,11 @@ pub(super) fn mount(
     if flags & MS_MOVE != 0 {
         return move_mount(cx, source.as_deref(), (node, at));
     }
-    new_mount(cx, fstype, source, (node, at), (mnt, sb), &data)
+    let mut config = FsContextFile::new(fstype.ok_or(Errno::EINVAL)?)?;
+    config.source = source;
+    config.sb_flags = sb;
+    create_mount(cx, &config, (node, at).into(), mnt, &data, false)?;
+    Ok(0)
 }
 
 /// The superblock flags `sb` of the instance mount `id` created (Linux's `fc->sb_flags`), and
@@ -156,22 +165,18 @@ fn optional_str(cx: &Cx<'_>, addr: u64) -> Result<Option<Vec<u8>>, Errno> {
     read_path(cx, addr).map(Some)
 }
 
-/// Mounts a new filesystem (Linux's `do_new_mount`) with mount flags `flags`; a new instance
-/// gets superblock flags `sb` ([`ms::PER_SB`]).
-fn new_mount(
-    cx: &mut Cx<'_>,
-    fstype: Option<Vec<u8>>,
-    source: Option<Vec<u8>>,
-    (target, at): (Node, Option<Dentry>),
-    (flags, sb): (u64, u64),
+/// Create a superblock at a mount point or as the root of an anonymous namespace.
+fn create_mount(
+    cx: &Cx<'_>,
+    config: &FsContextFile,
+    location: MountLocation,
+    flags: u64,
     data: &[u8],
-) -> SysResult {
-    let fstype = fstype.ok_or(Errno::EINVAL)?;
-    let Some(fs) = Fs::from_type(&fstype) else {
-        let name = String::from_utf8_lossy(&fstype);
-        crate::debug::log(format_args!("mount: no filesystem type {name}"));
-        return Err(Errno::ENODEV);
-    };
+    exclusive: bool,
+) -> Result<MountId, Errno> {
+    let fs = config.fs;
+    let sb = config.sb_flags;
+    let source = config.source.clone().unwrap_or_default();
     // mqueue mounts the instance of the caller's IPC namespace, which needs CAP_SYS_ADMIN in the
     // namespace's owner (Linux's mqueue_init_fs_context replaces fc->user_ns with that owner, then
     // calls mount_capable)
@@ -182,8 +187,7 @@ fn new_mount(
     // proc needs CAP_SYS_ADMIN over the owner of the caller's pid namespace, sysfs over the owner
     // of its network namespace and cgroup2 over the owner of its cgroup namespace (the
     // fc->user_ns of Linux's proc_init_fs_context, sysfs_init_fs_context and
-    // cgroup_init_fs_context, checked by mount_capable); then, outside the initial user
-    // namespace, a proc or sysfs instance must already be fully visible (mount_too_revealing)
+    // cgroup_init_fs_context, checked by mount_capable).
     let owner = match fs {
         Fs::Proc => Some(cx.pid_ns().owner.clone()),
         Fs::Sys => Some(cx.ns().net.owner.clone()),
@@ -202,7 +206,8 @@ fn new_mount(
         Fs::Sys | Fs::Cgroup => UserNs::init(),
         _ => cx.cred().user_ns.clone(),
     };
-    let inherited = if matches!(fs, Fs::Proc | Fs::Sys) {
+    // A context gets its per-mount flags and checks visibility later, in fsmount.
+    let inherited = if matches!(location, MountLocation::Point(..)) {
         visible_locks(cx, fs, flags)?
     } else {
         0
@@ -210,30 +215,44 @@ fn new_mount(
     // cgroup2 can be mounted without read-only (crun does so when mounting /sys/fs/cgroup for a
     // container), and is then writable like the boot mount
     let vfs = cx.vfs()?;
-    may_mount_on(&target)?;
-    check_mnt(cx, &vfs, target.mnt())?;
-    // A filesystem with a single instance cannot be mounted again on the root of its own mount
-    // (Linux's do_add_mount); mqueue has one instance per IPC namespace and sysfs one per network
-    // namespace
     let net = cx.ns().net;
-    let same_instance = |m: &Mount| {
-        m.fs == fs
-            && (fs != Fs::Mqueue
-                || matches!(&m.root, Node::Pseudo(_, PseudoNode::MqRoot(n)) if *n == ipc.id))
-            && (fs != Fs::Sys
-                || vfs
-                    .sys_net_ns(m.id)
-                    .map_or(crate::nsproxy::INIT_NET_NS, |n| n.id)
-                    == net.id)
+    let targets = match &location {
+        MountLocation::Anonymous(_) => Vec::new(),
+        MountLocation::Point(target, at) => {
+            may_mount_on(target)?;
+            check_mnt(cx, &vfs, target.mnt())?;
+            if !fs.new_instance()
+                && let Some(m) = vfs.mount_root(target).and_then(|id| vfs.mount(id))
+                && m.fs == fs
+                && match fs {
+                    Fs::Mqueue => {
+                        matches!(m.root, Node::Pseudo(_, PseudoNode::MqRoot(ns)) if ns == ipc.id)
+                    }
+                    Fs::Sys => {
+                        vfs.sys_net_ns(m.id)
+                            .map_or(crate::nsproxy::INIT_NET_NS, |ns| ns.id)
+                            == net.id
+                    }
+                    _ => true,
+                }
+            {
+                return Err(Errno::EBUSY);
+            }
+            if !vfs.is_dir(&cx.view(&vfs), target)? {
+                return Err(Errno::ENOTDIR);
+            }
+            plan_attach(cx, &vfs, (target, at.as_ref()), 1, 1)?
+        }
     };
-    if !fs.new_instance()
-        && let Some(id) = vfs.mount_root(&target)
-        && vfs.mount(id).is_some_and(|m| same_instance(&m))
-    {
+    let singleton_dev = match fs {
+        Fs::Sys => Some(vfs.sys_dev(&net)),
+        Fs::Mqueue => Some(vfs.mq_dev(ipc.id)),
+        Fs::Cgroup => Some(fs.dev()),
+        _ => None,
+    };
+    let reused = singleton_dev.is_some_and(|dev| vfs.has_instance(fs, dev));
+    if exclusive && reused {
         return Err(Errno::EBUSY);
-    }
-    if !vfs.is_dir(&cx.view(&vfs), &target)? {
-        return Err(Errno::ENOTDIR);
     }
     // devpts options (owner and permissions of the new instance's terminals, ptmx permissions,
     // the maximum)
@@ -248,39 +267,34 @@ fn new_mount(
         None
     };
     if fs == Fs::Overlay {
-        let ((layers, pins), options) = overlay_layers(cx, &vfs, data)?;
-        let targets = plan_attach(cx, &vfs, (&target, at.as_ref()), 1, 1)?;
+        let ((layers, pins), options) = overlay_layers(cx, &vfs, data, config)?;
         let cred = cx.cred();
         let id = vfs.new_overlay(
-            (target, at),
+            location,
             flags,
-            source.unwrap_or_default(),
+            source,
             (layers, (cred.fsuid, cred.fsgid), pins),
             options,
         );
         new_superblock(&vfs, id, sb, &sb_owner);
         propagate(cx, &vfs, id, &targets);
-        return Ok(0);
+        return Ok(id);
     }
     if fs == Fs::Fuse {
-        return fuse_mount(cx, &vfs, &fstype, source, (target, at), (flags, sb), data);
+        let id = fuse_mount(cx, &vfs, config, location, flags, data, exclusive)?;
+        propagate(cx, &vfs, id, &targets);
+        return Ok(id);
     }
     if fs == Fs::Tmpfs {
         let params = tmpfs_options(data, &cx.cred())?;
-        let source = source.unwrap_or_default();
-        let targets = plan_attach(cx, &vfs, (&target, at.as_ref()), 1, 1)?;
-        let id = vfs.new_tmpfs((target, at), flags, source, params)?;
+        let id = vfs.new_tmpfs(location, flags, source, params)?;
         new_superblock(&vfs, id, sb, &sb_owner);
         propagate(cx, &vfs, id, &targets);
-        return Ok(0);
+        return Ok(id);
     }
-    let targets = plan_attach(cx, &vfs, (&target, at.as_ref()), 1, 1)?;
     let (root, dev) = match fs {
-        Fs::Mqueue => (
-            Node::Pseudo(0, PseudoNode::MqRoot(ipc.id)),
-            Some(vfs.mq_dev(ipc.id)),
-        ),
-        Fs::Sys => (fs.root(), Some(vfs.sys_dev(&net))),
+        Fs::Mqueue => (Node::Pseudo(0, PseudoNode::MqRoot(ipc.id)), singleton_dev),
+        Fs::Sys => (fs.root(), singleton_dev),
         // The root of cgroup2 is the root of the caller's cgroup namespace (Linux's
         // cgroup_get_tree)
         Fs::Cgroup => (
@@ -289,18 +303,11 @@ fn new_mount(
         ),
         _ => (fs.root(), (!fs.own_dev()).then(|| fs.dev())),
     };
-    let id = vfs.add_mount(
-        fs,
-        root,
-        (target, at),
-        flags,
-        source.unwrap_or_default(),
-        dev,
-    );
+    let id = vfs.add_mount(fs, root, location, flags, source, dev);
     if inherited != 0 {
         vfs.update_mount(id, |m| m.locks = inherited);
     }
-    if fs.new_instance() {
+    if !reused {
         new_superblock(&vfs, id, sb, &sb_owner);
     } else {
         set_owner(&vfs, id, &sb_owner);
@@ -325,7 +332,7 @@ fn new_mount(
         vfs.set_proc_pid_ns(id, pid_ns);
     }
     propagate(cx, &vfs, id, &targets);
-    Ok(0)
+    Ok(id)
 }
 
 /// Mounts a new FUSE instance (6.1's `fuse_get_tree` and `fuse_fill_super`): type `fuse` or
@@ -335,28 +342,30 @@ fn new_mount(
 /// to the new connection and `FUSE_INIT` queued; the mount does not wait for the daemon to answer
 /// it. A device file already attached mounts its instance again.
 fn fuse_mount(
-    cx: &mut Cx<'_>,
+    cx: &Cx<'_>,
     vfs: &Vfs,
-    fstype: &[u8],
-    source: Option<Vec<u8>>,
-    (target, at): (Node, Option<Dentry>),
-    (flags, sb): (u64, u64),
+    config: &FsContextFile,
+    location: MountLocation,
+    flags: u64,
     data: &[u8],
-) -> SysResult {
+    exclusive: bool,
+) -> Result<MountId, Errno> {
+    let source = config.source.clone().unwrap_or_default();
     let cred = cx.cred();
     let mut opts = fuse::Options::parse(data, &cred)?;
     // The type's subtype is given before the options, so one there too is EINVAL (6.1's
     // do_new_mount, then "Multiple subtypes specified")
-    if let Some(sub) = fstype.strip_prefix(b"fuse.") {
+    if let Some(sub) = config.name.strip_prefix(b"fuse.") {
         if sub.is_empty() || opts.subtype.is_some() {
             return Err(Errno::EINVAL);
         }
         opts.subtype = Some(sub.to_vec());
     }
     // A descriptor that is not open is EINVAL (6.1's fuse_get_tree finds no file)
-    let file = opts
-        .fd
-        .and_then(|fd| cx.fds().get(fd).ok())
+    let file = config
+        .fuse_fd
+        .clone()
+        .or_else(|| opts.fd.and_then(|fd| cx.fds().get(fd).ok()))
         .ok_or(Errno::EINVAL)?;
     // One already attached to a connection mounts that connection's instance again, while it
     // still exists (ENOTCONN once it is gone), whatever the other options say (sget_fc keyed by
@@ -370,12 +379,13 @@ fn fuse_mount(
         if vfs.fuse().conn(dev).is_none() {
             return Err(Errno::ENOTCONN);
         }
-        let targets = plan_attach(cx, vfs, (&target, at.as_ref()), 1, 1)?;
-        let id = vfs.add_fuse_mount((target, at), flags, source.unwrap_or_default(), dev)?;
+        if exclusive {
+            return Err(Errno::EBUSY);
+        }
+        let id = vfs.add_fuse_mount(location, flags, source, dev)?;
         let owner = conn.borrow().user_ns().clone();
         set_owner(vfs, id, &owner);
-        propagate(cx, vfs, id, &targets);
-        return Ok(0);
+        return Ok(id);
     }
     let (Some(_), Some(_), Some(_)) = (opts.rootmode, opts.user_id, opts.group_id) else {
         return Err(Errno::EINVAL);
@@ -384,35 +394,40 @@ fn fuse_mount(
         FileKind::FuseDev(d) if Rc::ptr_eq(&d.opener_ns, &cred.user_ns) => {}
         _ => return Err(Errno::EINVAL),
     }
-    let targets = plan_attach(cx, vfs, (&target, at.as_ref()), 1, 1)?;
     let pid_ns = cx.pid_ns();
-    let (id, conn) = vfs.new_fuse((target, at), flags, source.unwrap_or_default(), |dev| {
+    let (id, conn) = vfs.new_fuse(location, flags, source, |dev| {
         fuse::Conn::new(dev, opts, &cred, pid_ns)
     });
-    new_superblock(vfs, id, sb, &cred.user_ns);
-    propagate(cx, vfs, id, &targets);
+    new_superblock(vfs, id, config.sb_flags, &cred.user_ns);
     if let FileKind::FuseDev(d) = &mut file.borrow_mut().kind {
         d.attach(&conn);
     }
     fuse::send_init(&conn);
     cx.shared.fast_changed();
-    Ok(0)
+    Ok(id)
 }
 
-/// The layers of a new overlay as 6.1's `ovl_fill_super` finds them, each resolved from the
-/// caller's root and current directory: the options (EINVAL as [`overlay::Options::parse`]); the
-/// upper layer and the work directory, which must both be given, be on one mount that is not
-/// read-only and be outside each other (EINVAL); the lower layers, topmost first (at least two
-/// without an upper layer, EINVAL), none of which may be inside the upper layer or the work
-/// directory (ELOOP). Every layer must be a directory in the store (EINVAL); resolution errors are
-/// their own. The work directory then gets an empty `work` directory (mode 0, the mounter's), as
-/// Linux's `ovl_make_workdir` leaves.
+/// Resolve directories from fsconfig's pins or mount(2)'s pathnames. Upper and work must
+/// share a writable mount and lie outside each other. Both regular and data-only lowers
+/// are checked for overlap with upper and work before creating the empty work/work directory.
 fn overlay_layers(
     cx: &Cx<'_>,
     vfs: &Vfs,
     data: &[u8],
+    config: &FsContextFile,
 ) -> Result<((overlay::Layers, Vec<u64>), overlay::Options), Errno> {
-    let options = overlay::Options::parse(data)?;
+    let dir = |path: &[u8], layer: Option<&context::LayerPath>| match layer {
+        Some(l) => overlay_node(cx, vfs, l.node.clone()),
+        None => overlay_dir(cx, vfs, path),
+    };
+    let layers = &config.layers;
+    let pinned = layers
+        .lower
+        .iter()
+        .chain(&layers.data)
+        .map(|layer| layer.name.as_slice());
+    let options = overlay::Options::parse_with_pinned_paths(data, pinned)?;
+    options.validate_layers()?;
     // The tmpfs instances the layers are in
     let mut pins = Vec::new();
     let mut pin = |(mnt, ino): (MountId, Ino)| {
@@ -421,7 +436,6 @@ fn overlay_layers(
         }
         (mnt, ino)
     };
-    let paths = options.lower_paths()?;
     let store = vfs.store();
     let upper = match (options.upper_path(), options.work_path()) {
         (None, _) => None,
@@ -430,26 +444,30 @@ fn overlay_layers(
             if upper.is_empty() || work.is_empty() {
                 return Err(Errno::EINVAL);
             }
-            let (mnt, upper) = pin(overlay_dir(cx, vfs, &upper)?);
+            let (mnt, upper) = pin(dir(&upper, layers.upper.as_ref())?);
             if vfs.readonly(&Node::Store(mnt, upper)) {
                 return Err(Errno::EINVAL);
             }
-            let (work_mnt, work) = pin(overlay_dir(cx, vfs, &work)?);
+            let (work_mnt, work) = pin(dir(&work, layers.work.as_ref())?);
             if work_mnt != mnt || under(store, upper, work)? || under(store, work, upper)? {
                 return Err(Errno::EINVAL);
             }
             Some((upper, work))
         }
     };
-    if upper.is_none() && paths.len() < 2 {
-        return Err(Errno::EINVAL);
-    }
-    let mut lower = Vec::new();
-    for p in &paths {
-        lower.push(pin(overlay_dir(cx, vfs, p)?).1);
-    }
+    let mut resolve =
+        |paths: &[Vec<u8>], pinned: &[context::LayerPath]| -> Result<Vec<Ino>, Errno> {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| Ok(pin(dir(path, pinned.get(i))?).1))
+                .collect()
+        };
+    let lower = resolve(&options.lower, &layers.lower)?;
+    // Data-only layers pin their instances but do not participate in directory lookup.
+    let data_only = resolve(&options.data, &layers.data)?;
     if let Some((up, work)) = upper {
-        for &l in &lower {
+        for &l in lower.iter().chain(&data_only) {
             if under(store, l, up)? || under(store, l, work)? {
                 return Err(Errno::ELOOP);
             }
@@ -473,7 +491,13 @@ fn overlay_layers(
 /// would uncover what that mount hides).
 fn overlay_dir(cx: &Cx<'_>, vfs: &Vfs, path: &[u8]) -> Result<(MountId, Ino), Errno> {
     let view = cx.view(vfs);
-    match vfs.resolve(&view, &cx.cred(), &cx.root(), &cx.cwd(), path, true)? {
+    let node = vfs.resolve(&view, &cx.cred(), &cx.root(), &cx.cwd(), path, true)?;
+    overlay_node(cx, vfs, node)
+}
+
+fn overlay_node(cx: &Cx<'_>, vfs: &Vfs, node: Node) -> Result<(MountId, Ino), Errno> {
+    let view = cx.view(vfs);
+    match node {
         node @ Node::Store(mnt, ino) if vfs.store().kind(ino)? == mode::S_IFDIR => {
             check_mnt(cx, vfs, mnt)?;
             if has_locked_children(vfs, &view, &node) {
@@ -526,6 +550,9 @@ fn remove_tree(s: &crate::vfs::store::Store, dir: Ino, name: &[u8]) -> Result<()
 /// of `/proc` or `/sys` could be undone with a new instance. EPERM when there is none; else the
 /// locks the new mount takes over from it.
 fn visible_locks(cx: &Cx<'_>, fs: Fs, flags: u64) -> Result<u64, Errno> {
+    if !matches!(fs, Fs::Proc | Fs::Sys) {
+        return Ok(0);
+    }
     let ns = cx.t.fs.borrow().mnt_ns.clone();
     if ns.owner.id == crate::cred::INIT_USER_NS {
         return Ok(0);
@@ -537,17 +564,21 @@ fn visible_locks(cx: &Cx<'_>, fs: Fs, flags: u64) -> Result<u64, Errno> {
         .filter(|c| c.locks & lock::MOUNT != 0 && !c.point.as_ref().is_some_and(empty_mount_point))
         .filter_map(Mount::parent)
         .collect();
-    let visible = mounts.iter().find(|m| {
-        m.fs == fs
-            && m.root == fs.root().in_mount(m.id)
-            && (m.locks & lock::READONLY == 0 || flags & ms::RDONLY != 0)
-            && (m.locks & lock::ATIME == 0 || m.flags & ATIME == flags & ATIME)
-            && !blocked.contains(&m.id)
-    });
-    match visible {
-        Some(m) => Ok(m.locks & (lock::READONLY | lock::ATIME)),
-        None => Err(Errno::EPERM),
+    for m in mounts {
+        if m.fs != fs || m.root != fs.root().in_mount(m.id) || blocked.contains(&m.id) {
+            continue;
+        }
+        let mut locks = m.locks & (lock::READONLY | lock::ATIME);
+        if vfs.sb_readonly(&m) {
+            locks |= lock::READONLY;
+        }
+        if (locks & lock::READONLY == 0 || flags & ms::RDONLY != 0)
+            && (locks & lock::ATIME == 0 || m.flags & ATIME == flags & ATIME)
+        {
+            return Ok(locks);
+        }
     }
+    Err(Errno::EPERM)
 }
 
 /// A directory of proc or sysfs that is always empty, made only to have something mounted on it
@@ -559,8 +590,8 @@ fn empty_mount_point(point: &Node) -> bool {
 /// The parameters of a newly mounted tmpfs: defaults for what is not given (permissions 1777,
 /// owner and group the mounting process's fsuid and fsgid, size and inode count half of physical
 /// memory, inode64).
-fn tmpfs_options(data: &[u8], cred: &crate::cred::Cred) -> Result<TmpfsParams, Errno> {
-    let o = parse_tmpfs(data)?;
+fn tmpfs_options(data: &[u8], cred: &Cred) -> Result<TmpfsParams, Errno> {
+    let o = parse_tmpfs(data, cred)?;
     // uid= and gid= are IDs in the mounter's user namespace (shmem_parse_one's make_kuid), EINVAL
     // when unmapped there
     let uid = o
@@ -579,6 +610,7 @@ fn tmpfs_options(data: &[u8], cred: &crate::cred::Cred) -> Result<TmpfsParams, E
         blocks: o.blocks.unwrap_or(default),
         inodes: o.inodes.unwrap_or(default),
         inode64: o.inode64.unwrap_or(true),
+        noswap: o.noswap,
     })
 }
 
@@ -680,9 +712,13 @@ fn bind_ns(
         return Err(Errno::ENOTDIR);
     }
     let targets = plan_attach(cx, vfs, (&target, at.as_ref()), 1, 1)?;
+    let ns_pin = super::inotify::pin_ns(cx.kr(), id);
     let fs = Fs::Nsfs;
     let id = vfs.add_mount(fs, src, (target, at), 0, b"nsfs".to_vec(), Some(fs.dev()));
-    vfs.update_mount(id, |m| m.pin = Some(ns));
+    vfs.update_mount(id, |m| {
+        m.pin = Some(ns);
+        m.ns_pin = Some(ns_pin);
+    });
     propagate(cx, vfs, id, &targets);
     Ok(0)
 }
@@ -715,56 +751,11 @@ fn remount(
     if !m.keeps_locked(flags) {
         return Err(Errno::EPERM);
     }
-    // Without MS_BIND the instance changes, which needs CAP_SYS_ADMIN over the user namespace
-    // owning it (6.1's do_remount: after parsing the options, before reconfigure_super's writer
-    // check), so root of a user namespace cannot remount the boot root or a shared tmpfs
-    if let Some((data, _)) = data {
-        if m.fs == Fs::Tmpfs {
-            tmpfs_options(data, &cx.cred())?;
-        }
-        let init = UserNs::init();
-        if !cx
-            .cred()
-            .ns_capable(m.owner.as_ref().unwrap_or(&init), cap::SYS_ADMIN)
-        {
-            return Err(Errno::EPERM);
-        }
-    }
-    // Going read-only: the superblock while it is not busy (sb_prepare_remount_readonly), or just
-    // this mount while it has no writers (mnt_make_readonly)
-    let sb_ro = vfs.sb_readonly(&m);
-    let busy = match data {
-        Some((_, sb)) if sb & ms::RDONLY != 0 && !sb_ro => sb_busy(cx.kr(), &vfs, m.dev),
-        None if flags & ms::RDONLY != 0 && m.flags & ms::RDONLY == 0 => {
-            writers(cx.kr()).contains(&id)
-        }
-        _ => false,
-    };
-    if busy {
+    if let Some((data, sb)) = data {
+        reconfigure_super(cx, &vfs, &m, sb, ms::REMOUNT_SB, data)?;
+    } else if flags & ms::RDONLY != 0 && m.flags & ms::RDONLY == 0 && writers(cx.kr()).contains(&id)
+    {
         return Err(Errno::EBUSY);
-    }
-    // An overlay without an upper layer stays read-only (6.1's ovl_remount)
-    if data.is_some()
-        && m.fs == Fs::Overlay
-        && flags & ms::RDONLY == 0
-        && vfs
-            .overlay()
-            .instance(m.dev)
-            .is_some_and(|i| i.upper.is_none())
-    {
-        return Err(Errno::EROFS);
-    }
-    // Without MS_BIND the superblock changes too: a tmpfs's size and inode count; on error the
-    // mount's flags do not change either
-    if let Some((data, _)) = data
-        && m.fs == Fs::Tmpfs
-    {
-        super::fs::evict_unlinked_tmpfs(cx.kr(), &vfs);
-        remount_tmpfs(&vfs, m.dev, data)?;
-    }
-    if let Some((_, sb)) = data {
-        let old = vfs.sb_flags(&m);
-        vfs.set_sb_flags(m.dev, (old & !ms::REMOUNT_SB) | (sb & ms::REMOUNT_SB));
     }
     vfs.update_mount(id, |m| m.flags = flags);
     // Once the root filesystem becomes nosymfollow, resolution without the BKL is no longer
@@ -773,13 +764,65 @@ fn remount(
     Ok(0)
 }
 
+fn check_super_admin(cx: &Cx<'_>, m: &Mount) -> Result<(), Errno> {
+    let init = UserNs::init();
+    if !cx
+        .cred()
+        .ns_capable(m.owner.as_ref().unwrap_or(&init), cap::SYS_ADMIN)
+    {
+        return Err(Errno::EPERM);
+    }
+    Ok(())
+}
+
+/// Reconfigure the shared superblock, including writers on detached mounts of it.
+fn reconfigure_super(
+    cx: &mut Cx<'_>,
+    vfs: &Vfs,
+    m: &Mount,
+    flags: u64,
+    mask: u64,
+    data: &[u8],
+) -> Result<(), Errno> {
+    if m.fs == Fs::Tmpfs {
+        tmpfs_options(data, &cx.cred())?;
+    }
+    check_super_admin(cx, m)?;
+    if mask & !ms::REMOUNT_SB != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let old = vfs.sb_flags(m);
+    let sb = (old & !mask) | (flags & mask);
+    if sb & ms::RDONLY != 0 && old & ms::RDONLY == 0 && sb_busy(cx.kr(), vfs, m.dev) {
+        return Err(Errno::EBUSY);
+    }
+    if m.fs == Fs::Overlay
+        && sb & ms::RDONLY == 0
+        && vfs
+            .overlay()
+            .instance(m.dev)
+            .is_some_and(|i| i.upper.is_none())
+    {
+        return Err(Errno::EROFS);
+    }
+    if m.fs == Fs::Tmpfs {
+        super::fs::evict_unlinked_tmpfs_refresh(cx.k(), vfs);
+        remount_tmpfs(vfs, m.dev, data, &cx.cred())?;
+    }
+    vfs.set_sb_flags(m.dev, sb);
+    Ok(())
+}
+
 /// Changes a tmpfs's superblock on remount (Linux 6.1's `shmem_reconfigure`): when a nonzero
 /// `size=` or `nr_inodes=` is given, an unlimited value cannot become limited and a limit cannot
 /// go below what is already used (both EINVAL); the given size and inode count (0 makes it
 /// unlimited) and inode32/64 are applied as given; `mode=`, `uid=` and `gid=` stay unchanged.
-fn remount_tmpfs(vfs: &Vfs, dev: u64, data: &[u8]) -> Result<(), Errno> {
-    let o = parse_tmpfs(data)?;
+fn remount_tmpfs(vfs: &Vfs, dev: u64, data: &[u8], cred: &Cred) -> Result<(), Errno> {
+    let o = parse_tmpfs(data, cred)?;
     vfs.tmpfs_reconfigure(dev, |p, pages, inodes| {
+        if o.noswap && !p.noswap {
+            return Err(Errno::EINVAL);
+        }
         if let Some(b) = o.blocks.filter(|&b| b != 0)
             && (p.blocks == 0 || b < pages)
         {
@@ -803,7 +846,7 @@ fn remount_tmpfs(vfs: &Vfs, dev: u64, data: &[u8]) -> Result<(), Errno> {
 fn change_type(cx: &mut Cx<'_>, target: &Node, flags: u64) -> SysResult {
     let vfs = cx.vfs()?;
     let id = vfs.any_mount_root(target).ok_or(Errno::EINVAL)?;
-    let kind = propagation_type(flags & !(MS_REC | MS_SILENT)).ok_or(Errno::EINVAL)?;
+    let kind = propagation_type(flags & !(MS_REC | ms::SILENT)).ok_or(Errno::EINVAL)?;
     vfs.set_propagation(id, kind, flags & MS_REC != 0);
     Ok(0)
 }
@@ -830,7 +873,7 @@ fn move_mount(
 ) -> SysResult {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
     let src = lookup_at(cx, AT_FDCWD, source, true)?;
-    move_tree(cx, &src, (target, at))
+    move_tree(cx, &src, (target, at), false)
 }
 
 /// The tmpfs mount options that were given (the `shmem_options` parsed by Linux 6.1's
@@ -844,9 +887,10 @@ struct TmpfsOptions {
     blocks: Option<u64>,
     inodes: Option<u64>,
     inode64: Option<bool>,
+    noswap: bool,
 }
 
-fn parse_tmpfs(data: &[u8]) -> Result<TmpfsOptions, Errno> {
+fn parse_tmpfs(data: &[u8], cred: &Cred) -> Result<TmpfsOptions, Errno> {
     const PAGE: u64 = crate::vfs::TMPFS_PAGE;
     let mut o = TmpfsOptions::default();
     for opt in data.split(|&b| b == b',').filter(|o| !o.is_empty()) {
@@ -884,6 +928,12 @@ fn parse_tmpfs(data: &[u8]) -> Result<TmpfsOptions, Errno> {
             }
             (b"uid", Some(v)) => o.uid = Some(id(v)?),
             (b"gid", Some(v)) => o.gid = Some(id(v)?),
+            (b"noswap", None) => {
+                if !cred.capable(cap::SYS_ADMIN) {
+                    return Err(Errno::EINVAL);
+                }
+                o.noswap = true;
+            }
             (b"inode64", None) => o.inode64 = Some(true),
             (b"inode32", None) => o.inode64 = Some(false),
             (
@@ -962,28 +1012,42 @@ const AT_RECURSIVE: u32 = 0x8000;
 
 /// move_mount flags (`MOVE_MOUNT_*`).
 mod move_flags {
-    pub const F_SYMLINKS: u32 = 1;
-    pub const F_EMPTY_PATH: u32 = 4;
-    pub const T_SYMLINKS: u32 = 0x10;
-    pub const T_EMPTY_PATH: u32 = 0x40;
-    pub const SET_GROUP: u32 = 0x100;
-    /// All that 6.1 knows (`MOVE_MOUNT__MASK`).
-    pub const MASK: u32 = 0x177;
+    pub(super) const F_SYMLINKS: u32 = 1;
+    pub(super) const F_EMPTY_PATH: u32 = 4;
+    pub(super) const T_SYMLINKS: u32 = 0x10;
+    pub(super) const T_EMPTY_PATH: u32 = 0x40;
+    pub(super) const SET_GROUP: u32 = 0x100;
+    pub(super) const BENEATH: u32 = 0x200;
+    pub(super) const MASK: u32 = 0x377;
 }
 
 /// Mount attributes (`MOUNT_ATTR_*`).
 mod attr {
-    pub const RDONLY: u64 = 1;
-    pub const NOSUID: u64 = 2;
-    pub const NODEV: u64 = 4;
-    pub const NOEXEC: u64 = 8;
-    pub const ATIME: u64 = 0x70;
-    pub const NOATIME: u64 = 0x10;
-    pub const STRICTATIME: u64 = 0x20;
-    pub const NODIRATIME: u64 = 0x80;
-    pub const IDMAP: u64 = 0x10_0000;
-    pub const NOSYMFOLLOW: u64 = 0x20_0000;
-    pub const VALID: u64 =
+    pub(super) const RDONLY: u64 = 1;
+    pub(super) const NOSUID: u64 = 2;
+    pub(super) const NODEV: u64 = 4;
+    pub(super) const NOEXEC: u64 = 8;
+    pub(super) const ATIME: u64 = 0x70;
+    pub(super) const NOATIME: u64 = 0x10;
+    pub(super) const STRICTATIME: u64 = 0x20;
+    pub(super) const NODIRATIME: u64 = 0x80;
+    pub(super) const IDMAP: u64 = 0x10_0000;
+    pub(super) const NOSYMFOLLOW: u64 = 0x20_0000;
+    pub(super) const FLAGS: [(u64, u64); 6] = [
+        (RDONLY, super::ms::RDONLY),
+        (NOSUID, super::ms::NOSUID),
+        (NODEV, super::ms::NODEV),
+        (NOEXEC, super::ms::NOEXEC),
+        (NODIRATIME, super::ms::NODIRATIME),
+        (NOSYMFOLLOW, super::ms::NOSYMFOLLOW),
+    ];
+    pub(super) fn to_ms(attrs: u64) -> u64 {
+        FLAGS
+            .iter()
+            .filter(|(a, _)| attrs & a != 0)
+            .fold(0, |flags, (_, m)| flags | m)
+    }
+    pub(super) const VALID: u64 =
         RDONLY | NOSUID | NODEV | NOEXEC | ATIME | NODIRATIME | IDMAP | NOSYMFOLLOW;
 }
 
@@ -1028,7 +1092,9 @@ pub(super) fn open_tree(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32) -> S
             // mount pinning the namespace. `mnt_ns_loop` is checked on attach in `move_tree`.
             let pinned = super::ns::find(cx.kr(), Some(&vfs), kind, ns_id).ok_or(Errno::ENOENT)?;
             let ns = alloc_anon_ns(cx, &vfs)?;
+            let ns_pin = super::inotify::pin_ns(cx.kr(), ns_id);
             let id = vfs.clone_ns_mount(&node, pinned, ns.id);
+            vfs.update_mount(id, |m| m.ns_pin = Some(ns_pin));
             (ns, id)
         } else {
             if vfs.propagation(node.mnt()).unbindable {
@@ -1072,6 +1138,7 @@ pub(super) fn open_tree(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32) -> S
         crate::fd::OpenFile::with_path(crate::fd::FileKind::Path(node), o_path, path)
     };
     file.borrow_mut().pin_fuse_path(&vfs)?;
+    file.borrow_mut().pin_ns(cx.kr());
     let cloexec = flags & OPEN_TREE_CLOEXEC != 0;
     Ok(cx.install_fd(file, cloexec)? as u64)
 }
@@ -1091,7 +1158,7 @@ pub(super) fn sys_move_mount(
     if !may_mount(cx) {
         return Err(Errno::EPERM);
     }
-    if flags & !MASK != 0 {
+    if flags & !MASK != 0 || flags & (SET_GROUP | BENEATH) == SET_GROUP | BENEATH {
         return Err(Errno::EINVAL);
     }
     let (src, _) = walk_at(cx, from, flags & F_EMPTY_PATH != 0, flags & F_SYMLINKS != 0)?;
@@ -1099,7 +1166,7 @@ pub(super) fn sys_move_mount(
     if flags & SET_GROUP != 0 {
         return set_group(cx, &src, &target.0);
     }
-    move_tree(cx, &src, target)
+    move_tree(cx, &src, target, flags & BENEATH != 0)
 }
 
 /// `move_mount(MOVE_MOUNT_SET_GROUP)` (Linux 6.1's `do_set_group`): copies the propagation peer
@@ -1241,20 +1308,8 @@ pub(super) fn mount_setattr(
     if anon_root_ns(&vfs, id).is_none() {
         check_mnt(cx, &vfs, id)?;
     }
-    let bit = |a: u64, m: u64| if set & a != 0 { m } else { 0 };
-    let set_ms = bit(attr::RDONLY, ms::RDONLY)
-        | bit(attr::NOSUID, ms::NOSUID)
-        | bit(attr::NODEV, ms::NODEV)
-        | bit(attr::NOEXEC, ms::NOEXEC)
-        | bit(attr::NODIRATIME, ms::NODIRATIME)
-        | bit(attr::NOSYMFOLLOW, ms::NOSYMFOLLOW);
-    let cleared = |a: u64, m: u64| if clr & a != 0 { m } else { 0 };
-    let clr_ms = cleared(attr::RDONLY, ms::RDONLY)
-        | cleared(attr::NOSUID, ms::NOSUID)
-        | cleared(attr::NODEV, ms::NODEV)
-        | cleared(attr::NOEXEC, ms::NOEXEC)
-        | cleared(attr::NODIRATIME, ms::NODIRATIME)
-        | cleared(attr::NOSYMFOLLOW, ms::NOSYMFOLLOW);
+    let set_ms = attr::to_ms(set);
+    let clr_ms = attr::to_ms(clr);
     let recursive = flags & AT_RECURSIVE != 0;
     let changed = |m: &Mount| {
         let mut f = (m.flags & !clr_ms) | set_ms;
@@ -1288,7 +1343,17 @@ fn walk_at(
     empty: bool,
     follow: bool,
 ) -> Result<(Node, Option<Dentry>), Errno> {
-    let path = cx.mm().read_cstr(path, super::PATH_MAX - 1)?;
+    let path = read_path(cx, path)?;
+    walk_path_at(cx, dirfd, &path, empty, follow)
+}
+
+fn walk_path_at(
+    cx: &Cx<'_>,
+    dirfd: i32,
+    path: &[u8],
+    empty: bool,
+    follow: bool,
+) -> Result<(Node, Option<Dentry>), Errno> {
     let vfs = cx.vfs()?;
     if path.is_empty() {
         if !empty {
@@ -1305,15 +1370,8 @@ fn walk_at(
         let at = f.current_dentry().filter(|_| !dir && !f.dentry_unlinked());
         return Ok((node, at));
     }
-    let start = start_dir(cx, dirfd, &path)?;
-    vfs.walk(
-        &cx.view(&vfs),
-        &cx.cred(),
-        &cx.root(),
-        &start,
-        &path,
-        follow,
-    )
+    let start = start_dir(cx, dirfd, path)?;
+    vfs.walk(&cx.view(&vfs), &cx.cred(), &cx.root(), &start, path, follow)
 }
 
 // ---- pivot_root and umount2 ----
@@ -1423,7 +1481,8 @@ pub(super) fn umount2(cx: &mut Cx<'_>, target: u64, flags: u32) -> SysResult {
     let id = vfs.mount_root(&node).ok_or(Errno::EINVAL)?;
     check_mnt(cx, &vfs, id)?;
     // A mount locked in place stays (Linux's can_umount)
-    if vfs.mount(id).is_some_and(|m| m.locks & lock::MOUNT != 0) {
+    let m = vfs.mount(id).ok_or(Errno::EINVAL)?;
+    if m.locks & lock::MOUNT != 0 {
         return Err(Errno::EINVAL);
     }
     let own_root = id == cx.root().mnt();
@@ -1448,17 +1507,25 @@ pub(super) fn umount2(cx: &mut Cx<'_>, target: u64, flags: u32) -> SysResult {
     {
         vfs.fuse().conn_of(root)?.borrow_mut().abort();
     }
-    // The root of a mount tree cannot be unmounted; the mount the caller's root directory is in
-    // can only be unmounted with MNT_DETACH (without it, Linux remounts the root filesystem
-    // read-only)
-    if vfs.mount(id).is_some_and(|m| m.point.is_none()) {
+    // do_umount remounts the caller's root superblock read-only before checking mount holders.
+    if own_root && !detach {
+        let flags = vfs.sb_flags(&m);
+        if flags & ms::RDONLY != 0 {
+            check_super_admin(cx, &m)?;
+        } else {
+            reconfigure_super(cx, &vfs, &m, ms::RDONLY, ms::RDONLY, &[])?;
+            cx.shared.fast_changed();
+        }
+        return Ok(0);
+    }
+    if m.point.is_none() {
         return Err(if detach { Errno::EINVAL } else { Errno::EBUSY });
     }
-    if !detach && (own_root || busy(cx, &vfs, id) || vfs.propagated_busy(id, &in_use(cx.kr()))) {
+    if !detach && (busy(cx, &vfs, id) || vfs.propagated_busy(id, &in_use(cx.kr()))) {
         return Err(Errno::EBUSY);
     }
     vfs.umount_tree(id);
-    vfs.collect(&in_use(cx.kr()));
+    collect_now(cx.kr(), &vfs);
     cx.shared.fast_changed();
     Ok(0)
 }
@@ -1472,8 +1539,8 @@ fn busy(cx: &Cx<'_>, vfs: &Vfs, id: MountId) -> bool {
 /// When a thread exits: a mount namespace no longer used (the last process using it exited)
 /// takes its mounts down, and the detached mounts whose last use were the thread's files or
 /// directories go ([`collect_released`]).
-pub(crate) fn collect_unused(k: &crate::kernel::Kernel, vfs: &Vfs) {
-    super::fs::evict_unlinked_tmpfs(k, vfs);
+pub(crate) fn collect_unused(k: &mut crate::kernel::Kernel, vfs: &Vfs) {
+    super::fs::evict_unlinked_tmpfs(k, vfs, true);
     if vfs.released_detached() || vfs.has_dead_ns() {
         collect_now(k, vfs);
     }
@@ -1483,8 +1550,15 @@ pub(crate) fn collect_unused(k: &crate::kernel::Kernel, vfs: &Vfs) {
 /// unattached anonymous mount namespace whose last open_tree fd closed, goes
 /// ([`crate::vfs::released`]; a lazily unmounted FUSE mount then aborts its connection, so its
 /// daemon exits).
-pub(super) fn collect_released(k: &crate::kernel::Kernel, vfs: &Vfs) {
-    super::fs::evict_unlinked_tmpfs(k, vfs);
+pub(super) fn collect_released(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+    released_inos: crate::syscall::tl_sweep::ReleasedInos,
+) {
+    if check_ephemeral || !released_inos.is_empty() || vfs.has_inode_sweep() {
+        super::fs::evict_unlinked_tmpfs_for_released(k, vfs, check_ephemeral, released_inos);
+    }
     if vfs.released_detached() || vfs.has_dead_ns() {
         collect_now(k, vfs);
     }
@@ -1551,7 +1625,7 @@ fn waits_on_files_only(nr: u64) -> bool {
 }
 
 fn collect_now(k: &crate::kernel::Kernel, vfs: &Vfs) {
-    match try_in_use(k) {
+    match try_in_use(k, true) {
         Some(used) => vfs.collect(&used),
         // Something is borrowed (not expected between syscalls): retry on the next pass on any
         // thread
@@ -1561,11 +1635,11 @@ fn collect_now(k: &crate::kernel::Kernel, vfs: &Vfs) {
 
 /// Mounts held by tasks and by files being transferred over AF_UNIX sockets.
 fn in_use(k: &crate::kernel::Kernel) -> HashSet<MountId> {
-    try_in_use(k).expect("mount holders are available during unmount")
+    try_in_use(k, false).expect("mount holders are available during unmount")
 }
 
 /// [`in_use`], or None when a holder is borrowed during teardown.
-fn try_in_use(k: &crate::kernel::Kernel) -> Option<HashSet<MountId>> {
+fn try_in_use(k: &crate::kernel::Kernel, collecting: bool) -> Option<HashSet<MountId>> {
     let mut used = HashSet::new();
     let mut seen_mm = HashSet::new();
     for task in k.tasks.values() {
@@ -1581,14 +1655,14 @@ fn try_in_use(k: &crate::kernel::Kernel) -> Option<HashSet<MountId>> {
         }
         let fds = res.fds.try_borrow().ok()?;
         for file in fds.open_fds().into_iter().filter_map(|fd| fds.get(fd).ok()) {
-            note_file_mount(&file, &mut used)?;
+            note_file_mount(&file, &mut used, collecting)?;
         }
     }
     for file in crate::unix::try_inflight_files(k)? {
-        note_file_mount(&file, &mut used)?;
+        note_file_mount(&file, &mut used, collecting)?;
     }
     for file in k.loops.try_backing_files()? {
-        note_file_mount(&file, &mut used)?;
+        note_file_mount(&file, &mut used, collecting)?;
     }
     for group in k.groups.values() {
         let g = group.try_borrow().ok()?;
@@ -1602,12 +1676,19 @@ fn try_in_use(k: &crate::kernel::Kernel) -> Option<HashSet<MountId>> {
     Some(used)
 }
 
-fn note_file_mount(file: &crate::fd::FileRef, used: &mut HashSet<MountId>) -> Option<()> {
+fn note_file_mount(
+    file: &crate::fd::FileRef,
+    used: &mut HashSet<MountId>,
+    collecting: bool,
+) -> Option<()> {
     let file = file.try_borrow().ok()?;
     if let Some(node) = file.node() {
         used.insert(node.mnt());
     } else if matches!(file.kind, FileKind::MessageQueue(_)) && !file.pseudo {
         used.insert(file.mnt);
+    }
+    if let FileKind::FsContext(ctx) = &file.kind {
+        ctx.try_borrow().ok()?.note_mounts(used, collecting);
     }
     if let FileKind::Pty(end) = &file.kind
         && end.pin
@@ -1631,10 +1712,14 @@ fn writers(k: &crate::kernel::Kernel) -> HashSet<MountId> {
             }
     };
     let mut mounts = HashSet::new();
+    let mut seen_fds = HashSet::new();
     for task in k.tasks.values() {
         let res = task.res.borrow();
+        if !seen_fds.insert(Rc::as_ptr(&res.fds) as usize) {
+            continue;
+        }
         let fds = res.fds.borrow();
-        for file in fds.open_fds().into_iter().filter_map(|fd| fds.get(fd).ok()) {
+        for file in fds.files() {
             let f = file.borrow();
             if writes(&f)
                 && let Some(node) = f.node()
@@ -1834,7 +1919,12 @@ fn propagate(cx: &Cx<'_>, vfs: &Vfs, id: MountId, targets: &[Target]) {
 /// of a tree copied by open_tree and not yet attached (it is attached, and the tree enters the
 /// caller's namespace). The target must be in the caller's namespace, must be a directory if and
 /// only if `src` is (EINVAL), and must not be inside the mount being moved (ELOOP).
-fn move_tree(cx: &mut Cx<'_>, src: &Node, (target, at): (Node, Option<Dentry>)) -> SysResult {
+fn move_tree(
+    cx: &mut Cx<'_>,
+    src: &Node,
+    (target, at): (Node, Option<Dentry>),
+    beneath: bool,
+) -> SysResult {
     let vfs = cx.vfs()?;
     let view = cx.view(&vfs);
     // Lift target to the topmost mount (Linux's lock_mount in do_move_mount): mount(2)'s MS_MOVE
@@ -1856,6 +1946,23 @@ fn move_tree(cx: &mut Cx<'_>, src: &Node, (target, at): (Node, Option<Dentry>)) 
     if vfs.is_dir(&view, src)? != vfs.is_dir(&view, &target)? {
         return Err(Errno::EINVAL);
     }
+    let (target, at, covered) = if beneath {
+        let top = vfs
+            .mount(vfs.mount_root(&target).ok_or(Errno::EINVAL)?)
+            .ok_or(Errno::EINVAL)?;
+        if top.id == cx.root().mnt()
+            || top.locks & lock::MOUNT != 0
+            || vfs.mounted(src.clone()) != *src
+            || vfs.is_under(&view, src, &top.root)
+        {
+            return Err(Errno::EINVAL);
+        }
+        let point = top.point.ok_or(Errno::EINVAL)?;
+        check_mnt(cx, &vfs, point.mnt())?;
+        (point, top.at, Some(top.id))
+    } else {
+        (target, at, None)
+    };
     may_mount_on(&target)?;
     // A mount in a shared parent does not move, nor a tree holding an unbindable mount onto a
     // shared mount (do_move_mount)
@@ -1893,6 +2000,16 @@ fn move_tree(cx: &mut Cx<'_>, src: &Node, (target, at): (Node, Option<Dentry>)) 
     if min_pinned.is_some_and(|p| targets.iter().any(|t| t.ns >= p)) {
         return Err(Errno::EINVAL);
     }
+    // Propagation onto either root would cover the source with its own copy
+    // or put a copy above the mount that must remain on top.
+    if let Some(top) = covered
+        && targets.iter().any(|t| {
+            vfs.mount_root(&t.point)
+                .is_some_and(|mid| mid == top || mid == id)
+        })
+    {
+        return Err(Errno::EINVAL);
+    }
     if let Some(ns_id) = anon_ns {
         vfs.attach_tree(id, (target, at), cx.mnt_ns());
         // Free the emptied anonymous namespace immediately (Linux 6.1's do_move_mount calls
@@ -1904,6 +2021,11 @@ fn move_tree(cx: &mut Cx<'_>, src: &Node, (target, at): (Node, Option<Dentry>)) 
     }
     vfs.attached(id);
     propagate(cx, &vfs, id, &targets);
+    // Propagate only the moved tree. Each recipient already tucks its covered
+    // mount over the copy; now do the same at the primary destination.
+    if let Some(top) = covered {
+        vfs.move_mount(top, Some((src.clone(), None)));
+    }
     Ok(0)
 }
 
@@ -1969,5 +2091,191 @@ fn check_mnt(cx: &Cx<'_>, vfs: &Vfs, id: MountId) -> Result<(), Errno> {
     match vfs.mount_ns(id) {
         Some(ns) if ns == cx.mnt_ns() => Ok(()),
         _ => Err(Errno::EINVAL),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fd::{OpenFile, oflags};
+    use crate::kernel::Kernel;
+    use crate::process::Tier;
+    use crate::vfs::{ROOT_DEV, ROOT_MOUNT, tests::tmpfs_at_root_dev_boundary};
+
+    #[test]
+    fn unmount_shared_root_stack_then_remount_own_root_readonly() {
+        use crate::syscall::fs::{
+            self,
+            tests::{with_guest, write_cstr},
+        };
+        with_guest(0, |cx, path, _| {
+            let vfs = cx.vfs().unwrap();
+            let fstype = path + 256;
+            write_cstr(cx, path, b"/tmp");
+            write_cstr(cx, fstype, b"tmpfs");
+            mount(cx, 0, path, fstype, ms::SYNCHRONOUS, 0).unwrap();
+            fs::chroot(cx, path).unwrap();
+            write_cstr(cx, path, b"/");
+            mount(cx, 0, path, 0, MS_SHARED | MS_REC, 0).unwrap();
+            let root = vfs.mount(cx.root().mnt()).unwrap();
+            for binds in 1..=7 {
+                mount(cx, path, path, 0, MS_BIND, 0).unwrap();
+                assert_eq!(vfs.subtree(root.id).len(), 1 << binds);
+            }
+            for unmount in 1..=7 {
+                assert_eq!(umount2(cx, path, 0), Ok(0));
+                assert_eq!(vfs.subtree(root.id), vec![root.id]);
+                assert_eq!(vfs.sb_readonly(&root), unmount >= 2);
+                assert_ne!(vfs.sb_flags(&root) & ms::SYNCHRONOUS, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn move_beneath_preserves_peer_stacks_and_rejects_invalid_targets() {
+        use crate::syscall::fs::{
+            self,
+            tests::{with_guest, write_cstr},
+        };
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let src_path = addr;
+            let dest = addr + 256;
+            let fstype = addr + 512;
+            write_cstr(cx, fstype, b"tmpfs");
+            for path in [b"/tmp/parent".as_slice(), b"/tmp/src", b"/tmp/plain"] {
+                write_cstr(cx, dest, path);
+                fs::mkdirat(cx, AT_FDCWD, dest, 0o700).unwrap();
+                if path != b"/tmp/plain" {
+                    mount(cx, 0, dest, fstype, 0, 0).unwrap();
+                }
+            }
+            let parent = lookup_at(cx, AT_FDCWD, b"/tmp/parent", true).unwrap();
+            let src = lookup_at(cx, AT_FDCWD, b"/tmp/src", true).unwrap();
+            vfs.set_propagation(parent.mnt(), PropagationType::Shared, false);
+            write_cstr(cx, dest, b"/tmp/parent/top");
+            fs::mkdirat(cx, AT_FDCWD, dest, 0o700).unwrap();
+            mount(cx, 0, dest, fstype, 0, 0).unwrap();
+            let top = lookup_at(cx, AT_FDCWD, b"/tmp/parent/top", true).unwrap();
+            let (peer, map) = vfs.copy_ns(cx.mnt_ns(), cx.cred().user_ns);
+            let move_to = |cx: &mut Cx<'_>, from: &[u8], to: &[u8], flags| {
+                write_cstr(cx, src_path, from);
+                write_cstr(cx, dest, to);
+                sys_move_mount(cx, (AT_FDCWD, src_path), (AT_FDCWD, dest), flags)
+            };
+            use move_flags::{BENEATH, F_EMPTY_PATH, SET_GROUP};
+            for target in [b"/tmp/plain".as_slice(), b"/", b"/tmp/src"] {
+                assert_eq!(
+                    move_to(cx, b"/tmp/src", target, BENEATH),
+                    Err(Errno::EINVAL)
+                );
+            }
+            let path = b"/tmp/parent/top";
+            assert_eq!(
+                move_to(cx, b"/tmp/src", path, BENEATH | SET_GROUP),
+                Err(Errno::EINVAL)
+            );
+            vfs.update_mount(top.mnt(), |m| m.locks |= lock::MOUNT);
+            assert_eq!(move_to(cx, b"/tmp/src", path, BENEATH), Err(Errno::EINVAL));
+            vfs.update_mount(top.mnt(), |m| m.locks &= !lock::MOUNT);
+            assert_eq!(move_to(cx, b"/tmp/src", path, BENEATH), Ok(0));
+            assert_eq!(lookup_at(cx, AT_FDCWD, path, true).unwrap(), top);
+            assert_eq!(vfs.mount(top.mnt()).unwrap().parent(), Some(src.mnt()));
+            let peer_top = vfs.mount(map[&top.mnt()]).unwrap();
+            let peer_src = vfs.mount(peer_top.parent().unwrap()).unwrap();
+            assert_eq!(peer_src.ns, peer.id);
+            assert_eq!(peer_src.dev, vfs.mount(src.mnt()).unwrap().dev);
+            assert_eq!(peer_src.parent(), Some(map[&parent.mnt()]));
+            assert_eq!(vfs.mounted(peer_src.root), peer_top.root);
+            write_cstr(cx, dest, path);
+            umount2(cx, dest, 0).unwrap();
+            assert_eq!(lookup_at(cx, AT_FDCWD, path, true).unwrap(), src);
+            // Repeat with a detached clone. Its namespace is released when the fd's tree attaches.
+            write_cstr(cx, src_path, b"/tmp/plain");
+            let clone = open_tree(cx, AT_FDCWD, src_path, OPEN_TREE_CLONE).unwrap() as i32;
+            let root = cx.fds().get(clone).unwrap().borrow().node().unwrap();
+            write_cstr(cx, src_path, b"");
+            assert_eq!(
+                sys_move_mount(
+                    cx,
+                    (clone, src_path),
+                    (AT_FDCWD, dest),
+                    F_EMPTY_PATH | BENEATH
+                ),
+                Ok(0)
+            );
+            assert_eq!(vfs.mount(src.mnt()).unwrap().parent(), Some(root.mnt()));
+            assert!(cx.fds().get(clone).unwrap().borrow().tree.is_none());
+            umount2(cx, dest, 0).unwrap();
+            assert_eq!(lookup_at(cx, AT_FDCWD, path, true).unwrap(), root);
+        });
+    }
+
+    #[test]
+    fn tmpfs_noswap_is_privileged_and_fixed_at_mount() {
+        let root = Cred::root();
+        let mut child = root.clone();
+        child.enter_user_ns(UserNs::child(&root.user_ns, 0, true));
+        let mut unprivileged = root.clone();
+        unprivileged.cap_effective &= !(1 << cap::SYS_ADMIN);
+        for cred in [&child, &unprivileged] {
+            assert!(matches!(tmpfs_options(b"noswap", cred), Err(Errno::EINVAL)));
+        }
+        for opt in [b"noswap=1".as_slice(), b"quota", b"usrquota", b"grpquota"] {
+            assert!(matches!(tmpfs_options(opt, &root), Err(Errno::EINVAL)));
+        }
+
+        let (vfs, ordinary, dir) = tmpfs_at_root_dev_boundary("tmpfs-noswap");
+        assert_eq!(
+            remount_tmpfs(&vfs, ordinary.dev, b"noswap", &root),
+            Err(Errno::EINVAL)
+        );
+        let params = tmpfs_options(b"noswap", &root).unwrap();
+        assert_eq!(params.options(), ",inode64,noswap");
+        let id = vfs
+            .new_tmpfs((ordinary.root, None), 0, Vec::new(), params)
+            .unwrap();
+        let m = vfs.mount(id).unwrap();
+        assert_eq!(
+            remount_tmpfs(&vfs, m.dev, b"noswap", &child),
+            Err(Errno::EINVAL)
+        );
+        remount_tmpfs(&vfs, m.dev, b"noswap", &root).unwrap();
+        remount_tmpfs(&vfs, m.dev, b"size=4M,inode32", &root).unwrap();
+        assert_eq!(vfs.sb_options(&m), ",size=4096k,inode32,noswap");
+        drop(vfs);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sb_busy_counts_writers_only_on_their_own_device() {
+        let (vfs, tmpfs, dir) = tmpfs_at_root_dev_boundary("tmpfs-sb-busy");
+        let mut k = Kernel::new(Tier::Interpreter);
+        let (proc, _, _cpu) = crate::pseudo::tests::add_task(&mut k, 20, 0, true, b"");
+        let fds = k.tasks[&proc.pid].res.borrow().fds.clone();
+        for (mount, other_dev) in [
+            (vfs.mount(ROOT_MOUNT).unwrap(), tmpfs.dev),
+            (tmpfs, ROOT_DEV),
+        ] {
+            let (ino, file) = vfs
+                .store()
+                .create_file(mount.root.ino().unwrap(), b"writer", 0o644, 0, 0)
+                .unwrap();
+            let writer = OpenFile::new(
+                FileKind::Regular {
+                    ino,
+                    file,
+                    cow: false,
+                },
+                oflags::O_WRONLY,
+            );
+            writer.borrow_mut().mnt = mount.id;
+            let fd = fds.borrow_mut().install(writer, false, 0..1).unwrap();
+            assert!(sb_busy(&k, &vfs, mount.dev));
+            assert!(!sb_busy(&k, &vfs, other_dev));
+            fds.borrow_mut().close(fd).unwrap();
+        }
+        drop(vfs);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

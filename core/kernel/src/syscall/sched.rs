@@ -7,9 +7,10 @@
 //! ([`appine_hal::host_cpus`]). Real-time policies and real-time priorities are only recorded
 //! (visible in procfs and through the matching get calls). Permissions are checked by Linux's
 //! rules: changing another's settings needs the same effective user ID, raising priority needs
-//! `RLIMIT_NICE` to allow it or `CAP_SYS_NICE`, and real-time policies need `CAP_SYS_NICE`.
-//! `SCHED_DEADLINE` parameters are checked by Linux's rules and recorded, with no bandwidth
-//! admission control.
+//! `RLIMIT_NICE` to allow it or `CAP_SYS_NICE`, real-time policies (`SCHED_FIFO`/`SCHED_RR`) are
+//! gated by the target's `RLIMIT_RTPRIO` or `CAP_SYS_NICE`, and `SCHED_DEADLINE` needs
+//! `CAP_SYS_NICE`. `SCHED_DEADLINE` parameters are checked by Linux's rules and recorded, with no
+//! bandwidth admission control.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -19,7 +20,7 @@ use crate::cell::RefCell;
 use crate::cred::{Cred, cap};
 use crate::errno::Errno;
 use crate::kernel::{Cx, INIT};
-use crate::process::{RLIMIT_NICE, ThreadGroup};
+use crate::process::{RLIMIT_NICE, RLIMIT_RTPRIO, ThreadGroup};
 use crate::task::Task;
 
 const PRIO_PROCESS: i32 = 0;
@@ -32,6 +33,7 @@ const SCHED_RR: i32 = 2;
 const SCHED_BATCH: i32 = 3;
 const SCHED_IDLE: i32 = 5;
 const SCHED_DEADLINE: i32 = 6;
+const SCHED_EXT: i32 = 7;
 pub(super) const SCHED_RESET_ON_FORK: i32 = 0x4000_0000;
 const SCHED_FLAG_RESET_ON_FORK: u64 = 1;
 /// Keep the current policy, or the current parameters (nice, priority, deadline), and set only the
@@ -164,7 +166,7 @@ fn targets(cx: &Cx<'_>, which: i32, who: i32) -> Result<Vec<Target>, Errno> {
     Ok(found)
 }
 
-// ---- I/O priority (Linux 6.1's block/ioprio.c, blk-ioc.c) ----
+// ---- I/O priority (Linux 6.12's block/ioprio.c, blk-ioc.c) ----
 
 const IOPRIO_WHO_PROCESS: i32 = 1;
 const IOPRIO_WHO_PGRP: i32 = 2;
@@ -177,6 +179,7 @@ const IOPRIO_CLASS_BE: u16 = 2;
 const IOPRIO_CLASS_IDLE: u16 = 3;
 /// The number of RT and BE levels (0 is highest).
 const IOPRIO_NR_LEVELS: u16 = 8;
+const IOPRIO_LEVEL_MASK: u16 = IOPRIO_NR_LEVELS - 1;
 
 pub(super) fn ioprio_set(cx: &mut Cx<'_>, which: i32, who: i32, ioprio: i32) -> SysResult {
     let cred = cx.cred();
@@ -207,22 +210,13 @@ pub(super) fn ioprio_set(cx: &mut Cx<'_>, which: i32, who: i32, ioprio: i32) -> 
 /// RT needs `CAP_SYS_ADMIN` or `CAP_SYS_NICE`, RT and BE levels are 0–7, the NONE level must be
 /// 0, and the IDLE level is not checked.
 fn ioprio_check(cred: &Cred, ioprio: u16) -> Result<(), Errno> {
-    let data = ioprio & ((1 << IOPRIO_CLASS_SHIFT) - 1);
+    let level = ioprio & IOPRIO_LEVEL_MASK;
     match ioprio_class(ioprio) {
-        IOPRIO_CLASS_RT | IOPRIO_CLASS_BE => {
-            if ioprio_class(ioprio) == IOPRIO_CLASS_RT
-                && !cred.capable(cap::SYS_ADMIN)
-                && !cred.capable(cap::SYS_NICE)
-            {
-                return Err(Errno::EPERM);
-            }
-            if data >= IOPRIO_NR_LEVELS {
-                return Err(Errno::EINVAL);
-            }
-            Ok(())
+        IOPRIO_CLASS_RT if !cred.capable(cap::SYS_ADMIN) && !cred.capable(cap::SYS_NICE) => {
+            Err(Errno::EPERM)
         }
-        IOPRIO_CLASS_IDLE => Ok(()),
-        IOPRIO_CLASS_NONE if data == 0 => Ok(()),
+        IOPRIO_CLASS_RT | IOPRIO_CLASS_BE | IOPRIO_CLASS_IDLE => Ok(()),
+        IOPRIO_CLASS_NONE if level == 0 => Ok(()),
         _ => Err(Errno::EINVAL),
     }
 }
@@ -581,35 +575,46 @@ fn set_policy(
     let rt = match base {
         SCHED_FIFO | SCHED_RR => true,
         SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => false,
+        // Linux 6.12 rejects SCHED_EXT while the scheduler is disabled.
         _ => return Err(Errno::EINVAL),
     };
     if rt && !(1..=99).contains(&priority) || !rt && priority != 0 {
         return Err(Errno::EINVAL);
     }
     let cred = cx.cred();
-    if !same_owner(&cred, &cred_of(task)) || rt && !cred.capable(cap::SYS_NICE) {
+    if !same_owner(&cred, &cred_of(task)) {
         return Err(Errno::EPERM);
     }
-    // Without CAP_SYS_NICE (__sched_setscheduler): SCHED_IDLE counts as nice 20, so leaving it
-    // needs the RLIMIT_NICE that would allow the current nice value; and reset-on-fork, once set,
-    // cannot be cleared
-    if let Some(t) = task
-        && !cred.capable(cap::SYS_NICE)
-    {
-        let cur = t.sched.get().0;
-        let rlimit_nice = cx
-            .kr()
-            .groups
-            .get(&t.tgid)
-            .map_or(u64::MAX, |g| g.borrow().rlimits[RLIMIT_NICE as usize].0);
-        if cur & !SCHED_RESET_ON_FORK == SCHED_IDLE
-            && base != SCHED_IDLE
-            && (20 - t.nice.get()) as u64 > rlimit_nice
-        {
-            return Err(Errno::EPERM);
+    // Without CAP_SYS_NICE (__sched_setscheduler): RT policies are gated by the target's
+    // RLIMIT_RTPRIO (changing RT policy needs a non-zero limit, raising RT priority needs it within
+    // the limit, and lowering an existing RT priority is allowed); SCHED_IDLE counts as nice 20, so
+    // leaving it (even for an RT policy) needs the RLIMIT_NICE that would allow the current nice
+    // value; and reset-on-fork, once set, cannot be cleared.
+    if !cred.capable(cap::SYS_NICE) {
+        let (cur, cur_prio) = task.map_or((SCHED_OTHER, 0), |t| t.sched.get());
+        let cur_base = cur & !SCHED_RESET_ON_FORK;
+        let rlimit = |res: u32, default: u64| {
+            task.and_then(|t| cx.kr().groups.get(&t.tgid))
+                .map_or(default, |g| g.borrow().rlimits[res as usize].0)
+        };
+        if rt {
+            let rlim_rtprio = rlimit(RLIMIT_RTPRIO, 0);
+            if (base != cur_base && rlim_rtprio == 0)
+                || (priority > cur_prio && (priority as u64) > rlim_rtprio)
+            {
+                return Err(Errno::EPERM);
+            }
         }
-        if cur & SCHED_RESET_ON_FORK != 0 && policy & SCHED_RESET_ON_FORK == 0 {
-            return Err(Errno::EPERM);
+        if let Some(t) = task {
+            if cur_base == SCHED_IDLE
+                && base != SCHED_IDLE
+                && (20 - t.nice.get()) as u64 > rlimit(RLIMIT_NICE, u64::MAX)
+            {
+                return Err(Errno::EPERM);
+            }
+            if cur & SCHED_RESET_ON_FORK != 0 && policy & SCHED_RESET_ON_FORK == 0 {
+                return Err(Errno::EPERM);
+            }
         }
     }
     if let Some(t) = task.filter(|_| apply) {
@@ -728,7 +733,7 @@ pub(super) fn sched_yield(cx: &mut Cx<'_>) -> SysResult {
 pub(super) fn sched_priority_range(policy: i32, max: bool) -> SysResult {
     match policy {
         SCHED_FIFO | SCHED_RR => Ok(if max { 99 } else { 1 }),
-        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => Ok(0),
+        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE | SCHED_EXT => Ok(0),
         _ => Err(Errno::EINVAL),
     }
 }
@@ -820,12 +825,12 @@ fn apply_host_ioprio(t: &Task, reset: bool) {
         return;
     }
     let raw = raw_ioprio(t);
-    let host = if ioprio_class(raw) == IOPRIO_CLASS_RT {
-        ioprio_value(IOPRIO_CLASS_BE, raw & ((1 << IOPRIO_CLASS_SHIFT) - 1))
-    } else {
-        raw
+    let class = match ioprio_class(raw) {
+        IOPRIO_CLASS_RT => IOPRIO_CLASS_BE,
+        class => class,
     };
-    appine_hal::set_thread_ioprio(tid, host);
+    // Older Android hosts interpret hint bits as part of the priority level.
+    appine_hal::set_thread_ioprio(tid, ioprio_value(class, raw & IOPRIO_LEVEL_MASK));
 }
 
 // ---- Shared helpers ----
@@ -887,4 +892,46 @@ fn ioprio_class(ioprio: u16) -> u16 {
 
 fn ioprio_value(class: u16, data: u16) -> u16 {
     (class << IOPRIO_CLASS_SHIFT) | data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syscall::fs::tests::with_guest;
+
+    #[test]
+    fn ioprio_hints_roundtrip_and_none_requires_level_zero() {
+        with_guest(0, |cx, _, _| {
+            for (class, data) in [(0, 8), (1, 16), (2, 11), (2, 0x1fff), (3, 0x1fff)] {
+                let value = ioprio_value(class, data);
+                assert_eq!(ioprio_set(cx, 1, 0, value.into()), Ok(0));
+                assert_eq!(ioprio_get(cx, 1, 0), Ok(value.into()));
+            }
+            for (class, data) in [(0, 1), (0, 9), (4, 0), (7, 8)] {
+                assert_eq!(
+                    ioprio_set(cx, 1, 0, ioprio_value(class, data).into()),
+                    Err(Errno::EINVAL)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn disabled_sched_ext_has_zero_priority_range() {
+        with_guest(0, |cx, addr, _| {
+            for max in [false, true] {
+                assert_eq!(sched_priority_range(SCHED_EXT, max), Ok(0));
+            }
+            put(cx, addr, [0; 4]).unwrap();
+            assert_eq!(
+                sched_setscheduler(cx, 0, SCHED_EXT, addr),
+                Err(Errno::EINVAL)
+            );
+            let mut attr = [0; SCHED_ATTR_SIZE];
+            attr[..4].copy_from_slice(&(SCHED_ATTR_SIZE as u32).to_le_bytes());
+            attr[4..8].copy_from_slice(&SCHED_EXT.to_le_bytes());
+            put(cx, addr, attr).unwrap();
+            assert_eq!(sched_setattr(cx, 0, addr, 0), Err(Errno::EINVAL));
+        });
+    }
 }

@@ -1,4 +1,4 @@
-# Native AIO beyond compat.sh's basics (Linux 6.1's fs/aio.c): a pending IOCB_CMD_POLL completes
+# Native AIO beyond compat.sh's basics (Linux fs/aio.c): a pending IOCB_CMD_POLL completes
 # from the file's wake-up, so its eventfd is signalled without anyone in io_getevents (the poll,
 # resfd and epoll pattern), also for a host socket; the eventfd is the one aio_resfd named at
 # submission; io_cancel's completion signals it too; a poll that has become ready can no longer be
@@ -25,6 +25,7 @@ cat > aio2.c <<'C'
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
@@ -293,7 +294,7 @@ int main(void)
     printf("bad events buffer %ld %s\n", n, strerror(errno));
     events(1, "after the fault");
 
-    /* What io_submit refuses before running anything (6.1's aio_poll, aio_fsync, aio_read and
+    /* What io_submit refuses before running anything (Linux's aio_poll, aio_fsync, aio_read and
      * aio_write): fields a poll or fsync does not use, files without fsync or without
      * read_iter/write_iter, O_PATH fds; and the rw flags are checked before the open mode */
     syscall(SYS_io_setup, 64, &ctx2);
@@ -322,8 +323,28 @@ int main(void)
     struct mq_attr qa = {.mq_maxmsg = 4, .mq_msgsize = 8};
     mqd_t mq = mq_open("/aio-queue", O_RDWR | O_CREAT, 0600, &qa);
     int full = open("/dev/full", O_WRONLY), zero = open("/dev/zero", O_RDWR);
-    /* Not a timerfd or signalfd: 6.10 gave them read_iter, so CI's newer kernel reads them while
-     * 6.1 and 6.8 answer EINVAL (tests/guest/linux61.c checks 6.1's answer) */
+    /* The earlier timer poll left one expiration pending. */
+    fcntl(tfd, F_SETFL, O_NONBLOCK);
+    uint64_t ticks;
+    c = cb(tfd, IOCB_CMD_PREAD, &ticks, sizeof ticks, 0, 46);
+    printf("submit ready timerfd %ld\n", submit(&c));
+    events(1, "ready timerfd read");
+    printf("submit empty timerfd %ld\n", submit(&c));
+    events(1, "empty timerfd read");
+
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &mask, NULL);
+    int sfd = signalfd(-1, &mask, SFD_NONBLOCK);
+    struct signalfd_siginfo info;
+    c = cb(sfd, IOCB_CMD_PREAD, &info, sizeof info, 0, 47);
+    printf("submit empty signalfd %ld\n", submit(&c));
+    events(1, "empty signalfd read");
+    raise(SIGUSR1);
+    printf("submit ready signalfd %ld\n", submit(&c));
+    events(1, "ready signalfd read");
+
     struct { const char *name; int fd; } reads[] = {
         {"inotify", ifd}, {"epoll", ep}, {"pidfd", pfd},
         {"directory", dfd}, {"message queue", mq}, {"eventfd", efd}, {"/dev/zero", zero},
@@ -335,7 +356,7 @@ int main(void)
     }
     uint64_t one = 1;
     struct { const char *name; int fd; } writes[] = {
-        {"timerfd", tfd}, {"epoll", ep}, {"message queue", mq}, {"eventfd", efd},
+        {"timerfd", tfd}, {"signalfd", sfd}, {"epoll", ep}, {"message queue", mq}, {"eventfd", efd},
         {"/dev/full", full}, {"/dev/zero", zero},
     };
     for (unsigned i = 0; i < sizeof writes / sizeof *writes; i++) {

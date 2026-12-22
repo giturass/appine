@@ -5,6 +5,7 @@
 //! they are passed through byte for byte here. Host sockets are always nonblocking; blocking
 //! semantics are emulated by the kernel layer in its common waiting mechanism.
 
+#[cfg(any(not(target_os = "android"), test))]
 use std::time::Duration;
 
 use super::last_errno;
@@ -93,6 +94,54 @@ pub fn getsockopt(fd: i32, level: i32, name: i32, len: usize) -> Result<Vec<u8>,
     Ok(buf)
 }
 
+/// Byte offset of the input capacity and output match count in Linux's tcp_ao_getsockopt.
+pub const TCP_AO_NKEYS: usize = 272;
+pub const TCP_AO_GET_KEYS: i32 = 41;
+
+/// A TCP-AO key dump. Records use the query's stride. Linux returns the native record size
+/// in optlen and the total number of matches even for a count-only query.
+pub struct TcpAoKeys {
+    pub records: Vec<u8>,
+    pub record_size: u32,
+    pub matched: u32,
+}
+
+pub fn get_ao_keys(fd: i32, query: &[u8]) -> Result<TcpAoKeys, i32> {
+    const COUNT_END: usize = TCP_AO_NKEYS + 4;
+    const MAX_DUMP: usize = 1 << 20;
+    let stride = query.len();
+    if stride > MAX_DUMP {
+        return Err(libc::ENOBUFS);
+    }
+    // Linux zero-extends a short input struct and writes nkeys even for short strides.
+    let mut buf = vec![0; stride.max(COUNT_END)];
+    buf[..stride].copy_from_slice(query);
+    let requested = u32::from_ne_bytes(buf[TCP_AO_NKEYS..COUNT_END].try_into().unwrap());
+    let capacity = requested.min((MAX_DUMP / stride.max(1)) as u32);
+    buf[TCP_AO_NKEYS..COUNT_END].copy_from_slice(&capacity.to_ne_bytes());
+    buf.resize(buf.len().max(capacity as usize * stride), 0);
+    let mut size = stride as libc::socklen_t;
+    check(unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_AO_GET_KEYS,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    })?;
+    let matched = u32::from_ne_bytes(buf[TCP_AO_NKEYS..COUNT_END].try_into().unwrap());
+    if matched.min(requested) > capacity {
+        return Err(libc::ENOBUFS);
+    }
+    buf.truncate(matched.min(capacity) as usize * stride);
+    Ok(TcpAoKeys {
+        records: buf,
+        record_size: size,
+        matched,
+    })
+}
+
 /// getsockopt(`SO_GET_FILTER`): the classic BPF program attached to a socket. Linux's
 /// `sk_get_filter` takes optlen as a count of instructions, 8 bytes each, and answers the
 /// program's count, so the buffer holds `count` instructions (with 0 only the count is asked);
@@ -123,21 +172,93 @@ pub fn sendmsg(
     control: &[u8],
     flags: i32,
 ) -> Result<usize, i32> {
-    let mut iov = libc::iovec {
+    let mut iov = [libc::iovec {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),
-    };
+    }];
+    // SAFETY: `data` is valid for reads of `data.len()` bytes for the duration of the call.
+    unsafe { sendmsg_raw(fd, &mut iov, addr, control, flags) }
+}
+
+/// Vectored sendmsg(2) directly from caller-validated host buffers. Always adds `MSG_NOSIGNAL`.
+///
+/// # Safety
+/// Every `(ptr, len)` in `iovecs` must be valid for reads of `len` bytes for the duration of the
+/// call.
+pub unsafe fn sendmsg_iov(
+    fd: i32,
+    iovecs: &[(*const u8, usize)],
+    addr: &[u8],
+    control: &[u8],
+    flags: i32,
+) -> Result<usize, i32> {
+    with_iovecs(
+        iovecs,
+        |ptr| ptr as *mut libc::c_void,
+        |iov| {
+            // SAFETY: Caller guarantees every `(ptr, len)` in `iovecs` is valid for reads of
+            // `len` bytes for the duration of the call.
+            unsafe { sendmsg_raw(fd, iov, addr, control, flags) }
+        },
+    )
+}
+
+/// Builds a stack-backed `libc::iovec` array (up to 64 spans, heap fallback above) and passes it
+/// to `f`.
+#[inline]
+fn with_iovecs<P: Copy, R>(
+    iovecs: &[(P, usize)],
+    to_void: impl Fn(P) -> *mut libc::c_void,
+    f: impl FnOnce(&mut [libc::iovec]) -> R,
+) -> R {
+    const STACK_IOV: usize = 64;
+    if iovecs.len() <= STACK_IOV {
+        let mut iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; STACK_IOV];
+        for (dst, &(ptr, len)) in iov.iter_mut().zip(iovecs) {
+            dst.iov_base = to_void(ptr);
+            dst.iov_len = len;
+        }
+        f(&mut iov[..iovecs.len()])
+    } else {
+        let mut iov: Vec<libc::iovec> = iovecs
+            .iter()
+            .map(|&(ptr, len)| libc::iovec {
+                iov_base: to_void(ptr),
+                iov_len: len,
+            })
+            .collect();
+        f(&mut iov)
+    }
+}
+
+/// # Safety
+/// Every entry in `iov` must refer to a readable buffer of `iov_len` bytes for the duration of the
+/// syscall.
+unsafe fn sendmsg_raw(
+    fd: i32,
+    iov: &mut [libc::iovec],
+    addr: &[u8],
+    control: &[u8],
+    flags: i32,
+) -> Result<usize, i32> {
+    // SAFETY: `libc::msghdr` is a plain C struct; all-zero is a valid empty header.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     if !addr.is_empty() {
         msg.msg_name = addr.as_ptr() as *mut libc::c_void;
         msg.msg_namelen = addr.len() as libc::socklen_t;
     }
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
+    if !iov.is_empty() {
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = iov.len() as _;
+    }
     if !control.is_empty() {
         msg.msg_control = control.as_ptr() as *mut libc::c_void;
         msg.msg_controllen = control.len() as _;
     }
+    // SAFETY: `iov` (per caller), `addr`, and `control` remain valid for reads during the syscall.
     let n = unsafe { libc::sendmsg(fd, &msg, flags | libc::MSG_NOSIGNAL) };
     if n < 0 {
         Err(last_errno())
@@ -161,33 +282,162 @@ pub struct Received {
 /// recvmsg(2): reads the data into `buf` and takes at most `control_len` bytes of control
 /// messages.
 pub fn recvmsg(fd: i32, buf: &mut [u8], control_len: usize, flags: i32) -> Result<Received, i32> {
-    let mut iov = libc::iovec {
+    recvmsg_opt(fd, buf, control_len, true, flags)
+}
+
+/// recvmsg(2) with optional peer-address capture: when `need_addr` is false, `msg_name` is left
+/// null so the host skips copying the peer sockaddr and no address `Vec` is allocated; when
+/// `control_len == 0`, `msg_control` is left null and no control buffer is allocated.
+pub fn recvmsg_opt(
+    fd: i32,
+    buf: &mut [u8],
+    control_len: usize,
+    need_addr: bool,
+    flags: i32,
+) -> Result<Received, i32> {
+    let mut iov = [libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
-    };
-    let mut addr = [0u8; 128];
-    let mut control = vec![0u8; control_len];
+    }];
+    // SAFETY: `buf` is valid for writes of `buf.len()` bytes for the duration of the call.
+    unsafe { recvmsg_raw(fd, &mut iov, control_len, need_addr, flags) }
+}
+
+/// Vectored recvmsg(2) directly into caller-validated host buffers.
+///
+/// # Safety
+/// Every `(ptr, len)` in `iovecs` must be valid for writes of `len` bytes for the duration of the
+/// call.
+pub unsafe fn recvmsg_iov(
+    fd: i32,
+    iovecs: &[(*mut u8, usize)],
+    control_len: usize,
+    need_addr: bool,
+    flags: i32,
+) -> Result<Received, i32> {
+    with_iovecs(iovecs, <*mut u8>::cast, |iov| {
+        // SAFETY: Caller guarantees every `(ptr, len)` in `iovecs` is valid for writes of `len`
+        // bytes for the duration of the call.
+        unsafe { recvmsg_raw(fd, iov, control_len, need_addr, flags) }
+    })
+}
+
+/// Issues `recvmsg(2)` with optional caller-owned scratch buffers for `msg_name` and
+/// `msg_control`, returning `(len, addr_len, control_len, msg_flags)` with lengths clamped to the
+/// provided buffer capacities.
+///
+/// # Safety
+/// Every entry in `iov` must refer to a writable buffer of `iov_len` bytes for the duration of the
+/// syscall.
+#[inline]
+unsafe fn recvmsg_call(
+    fd: i32,
+    iov: &mut [libc::iovec],
+    addr: Option<&mut [u8]>,
+    control: Option<&mut [u8]>,
+    flags: i32,
+) -> Result<(usize, usize, usize, i32), i32> {
+    // SAFETY: `libc::msghdr` is a plain C struct; all-zero is a valid empty header.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = addr.as_mut_ptr().cast();
-    msg.msg_namelen = addr.len() as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    if control_len > 0 {
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = control_len as _;
+    if !iov.is_empty() {
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = iov.len() as _;
     }
+    let addr_cap = if let Some(a) = addr {
+        msg.msg_name = a.as_mut_ptr().cast();
+        msg.msg_namelen = a.len() as libc::socklen_t;
+        a.len()
+    } else {
+        0
+    };
+    let ctrl_cap = if let Some(c) = control {
+        msg.msg_control = c.as_mut_ptr().cast();
+        msg.msg_controllen = c.len() as _;
+        c.len()
+    } else {
+        0
+    };
+    // SAFETY: `iov` (per caller), `addr`, and `control` remain valid for writes during the syscall.
     let n = unsafe { libc::recvmsg(fd, &mut msg, flags) };
     if n < 0 {
         return Err(last_errno());
     }
-    // msg_controllen is size_t in glibc and bionic but socklen_t in musl
+    let alen = (msg.msg_namelen as usize).min(addr_cap);
+    // msg_controllen is size_t in glibc and bionic but socklen_t in musl.
     #[allow(clippy::unnecessary_cast)]
-    control.truncate(msg.msg_controllen as usize);
+    let clen = (msg.msg_controllen as usize).min(ctrl_cap);
+    Ok((n as usize, alen, clen, msg.msg_flags))
+}
+
+/// # Safety
+/// Every entry in `iov` must refer to a writable buffer of `iov_len` bytes for the duration of the
+/// syscall.
+unsafe fn recvmsg_raw(
+    fd: i32,
+    iov: &mut [libc::iovec],
+    control_len: usize,
+    need_addr: bool,
+    flags: i32,
+) -> Result<Received, i32> {
+    // Fast path for address-less, control-less receives (e.g. TCP read/recv): avoid initializing
+    // stack buffers for sockaddr and ancillary data or touching the heap.
+    if !need_addr && control_len == 0 {
+        // SAFETY: Caller guarantees `iov` buffers are writable for the duration of the syscall.
+        let (len, _, _, msg_flags) = unsafe { recvmsg_call(fd, iov, None, None, flags) }?;
+        return Ok(Received {
+            len,
+            addr: Vec::new(),
+            control: Vec::new(),
+            flags: msg_flags,
+        });
+    }
+    const STACK_CONTROL: usize = 512;
+    let mut addr_buf = [0u8; 128];
+    let addr_slice = need_addr.then_some(&mut addr_buf[..]);
+    let ((len, alen, _, msg_flags), control) = if control_len == 0 {
+        // SAFETY: Caller guarantees `iov` buffers are writable for the duration of the syscall.
+        let res = unsafe { recvmsg_call(fd, iov, addr_slice, None, flags) }?;
+        (res, Vec::new())
+    } else if control_len <= STACK_CONTROL {
+        let mut stack_ctrl = [0u8; STACK_CONTROL];
+        // SAFETY: Caller guarantees `iov` buffers are writable for the duration of the syscall.
+        let res = unsafe {
+            recvmsg_call(
+                fd,
+                iov,
+                addr_slice,
+                Some(&mut stack_ctrl[..control_len]),
+                flags,
+            )
+        }?;
+        let ctrl = if res.2 > 0 {
+            stack_ctrl[..res.2].to_vec()
+        } else {
+            Vec::new()
+        };
+        (res, ctrl)
+    } else {
+        let mut heap_ctrl = vec![0u8; control_len];
+        // SAFETY: Caller guarantees `iov` buffers are writable for the duration of the syscall.
+        let res = unsafe { recvmsg_call(fd, iov, addr_slice, Some(&mut heap_ctrl), flags) }?;
+        let ctrl = if res.2 > 0 {
+            heap_ctrl.truncate(res.2);
+            heap_ctrl
+        } else {
+            Vec::new()
+        };
+        (res, ctrl)
+    };
+    let addr = if alen > 0 {
+        addr_buf[..alen].to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(Received {
-        len: n as usize,
-        addr: addr[..(msg.msg_namelen as usize).min(addr.len())].to_vec(),
+        len,
+        addr,
         control,
-        flags: msg.msg_flags,
+        flags: msg_flags,
     })
 }
 
@@ -235,16 +485,13 @@ pub fn interfaces() -> Vec<Interface> {
     while !cur.is_null() {
         let a = unsafe { &*cur };
         cur = a.ifa_next;
-        let name = unsafe { std::ffi::CStr::from_ptr(a.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        let index = unsafe { libc::if_nametoindex(a.ifa_name) };
-        let entry = match list.iter_mut().position(|i| i.name == name) {
+        let name = unsafe { std::ffi::CStr::from_ptr(a.ifa_name) }.to_string_lossy();
+        let entry = match list.iter_mut().position(|i| i.name == name.as_ref()) {
             Some(i) => &mut list[i],
             None => {
                 list.push(Interface {
-                    name,
-                    index,
+                    name: name.into_owned(),
+                    index: 0,
                     flags: a.ifa_flags,
                     mtu: if a.ifa_flags & libc::IFF_LOOPBACK as u32 != 0 {
                         65536
@@ -279,6 +526,9 @@ pub fn interfaces() -> Vec<Interface> {
             }
             libc::AF_PACKET => {
                 let ll = unsafe { &*(a.ifa_addr as *const libc::sockaddr_ll) };
+                if ll.sll_ifindex > 0 {
+                    entry.index = ll.sll_ifindex as u32;
+                }
                 if ll.sll_halen == 6 {
                     let mut mac = [0u8; 6];
                     mac.copy_from_slice(&ll.sll_addr[..6]);
@@ -289,6 +539,14 @@ pub fn interfaces() -> Vec<Interface> {
         }
     }
     unsafe { libc::freeifaddrs(ifa) };
+    // Fallback if the host omitted an AF_PACKET entry for an interface: query its index once.
+    for entry in &mut list {
+        if entry.index == 0
+            && let Ok(name) = std::ffi::CString::new(entry.name.as_str())
+        {
+            entry.index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        }
+    }
     list.sort_by_key(|i| i.index);
     list
 }
@@ -436,14 +694,22 @@ pub fn source_for(dst: &[u8]) -> Result<Vec<u8>, i32> {
 
 // ---- DNS ----
 
-#[cfg(target_os = "android")]
-type AndroidResNsend = unsafe extern "C" fn(u64, *const u8, usize, u32) -> i32;
-#[cfg(target_os = "android")]
-type AndroidResNresult = unsafe extern "C" fn(i32, *mut i32, *mut u8, usize) -> i32;
-#[cfg(target_os = "android")]
-type AndroidResCancel = unsafe extern "C" fn(i32);
+pub const DNS_MAX_INFLIGHT: usize = 128;
+
+#[cfg(any(target_os = "android", test))]
+mod android_dns;
 
 #[cfg(target_os = "android")]
+pub use android_dns::submit_dns;
+
+#[cfg(any(target_os = "android", test))]
+type AndroidResNsend = unsafe extern "C" fn(u64, *const u8, usize, u32) -> i32;
+#[cfg(any(target_os = "android", test))]
+type AndroidResNresult = unsafe extern "C" fn(i32, *mut i32, *mut u8, usize) -> i32;
+#[cfg(any(target_os = "android", test))]
+type AndroidResCancel = unsafe extern "C" fn(i32);
+
+#[cfg(any(target_os = "android", test))]
 struct AndroidResolver {
     send: AndroidResNsend,
     result: AndroidResNresult,
@@ -492,48 +758,21 @@ pub fn preload_android_resolver() -> Result<(), i32> {
     android_resolver().map(|_| ())
 }
 
-/// Hands a DNS query (message) to the host to resolve and returns the answer message (the DNS
-/// stub in the kernel/net map).
-///
-/// On Android it goes to `android_res_nsend`, so Private DNS, VPN and per-network routing
-/// settings all apply; on Linux hosts the name servers in the host's `/etc/resolv.conf` are asked
-/// in turn. It blocks, so the caller must not hold locks.
-#[cfg(target_os = "android")]
-pub fn dns_query(query: &[u8]) -> Result<Vec<u8>, i32> {
-    /// `NETWORK_UNSPECIFIED`: the system's default network.
-    const DEFAULT_NETWORK: u64 = 0;
-    if query.len() < 12 {
-        return Err(libc::EINVAL);
-    }
-    let resolver = android_resolver()?;
-    let fd = unsafe { (resolver.send)(DEFAULT_NETWORK, query.as_ptr(), query.len(), 0) };
-    if fd < 0 {
-        return Err(-fd);
-    }
-    // The system resolver retries and times out on its own; this only guards against it never
-    // answering
-    let mut pfd = [(fd, libc::POLLIN, 0)];
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    if !matches!(poll_until(&mut pfd, deadline), Ok(1)) {
-        unsafe { (resolver.cancel)(fd) };
-        return Err(libc::ETIMEDOUT);
-    }
-    let mut answer = vec![0u8; 65535];
-    let mut rcode = 0;
-    let n = unsafe { (resolver.result)(fd, &mut rcode, answer.as_mut_ptr(), answer.len()) };
-    if n < 0 {
-        return Err(-n);
-    }
-    answer.truncate(n as usize);
-    Ok(answer)
+#[cfg(not(target_os = "android"))]
+pub fn submit_dns(
+    query: Vec<u8>,
+    done: impl FnOnce(&[u8], Result<Vec<u8>, i32>) + Send + 'static,
+) -> Result<(), i32> {
+    std::thread::Builder::new()
+        .name("dns-stub".into())
+        .spawn(move || done(&query, dns_query(&query)))
+        .map(|_| ())
+        .map_err(|_| libc::EAGAIN)
 }
 
 /// Hands a DNS query (message) to the host to resolve and returns the answer message (the DNS
 /// stub in the kernel/net map).
 ///
-/// On Android it goes to `android_res_nsend`, so Private DNS, VPN and per-network routing
-/// settings all apply; on Linux hosts the name servers in the host's `/etc/resolv.conf` are asked
-/// in turn. It blocks, so the caller must not hold locks.
 #[cfg(not(target_os = "android"))]
 pub fn dns_query(query: &[u8]) -> Result<Vec<u8>, i32> {
     if query.len() < 12 {
@@ -577,7 +816,7 @@ fn query_server(server: &[u8], query: &[u8]) -> Result<Vec<u8>, i32> {
         let deadline = std::time::Instant::now() + TIMEOUT;
         loop {
             wait_fd(fd, libc::POLLIN, deadline)?;
-            let r = recvmsg(fd, &mut buf, 0, 0)?;
+            let r = recvmsg_opt(fd, &mut buf, 0, false, 0)?;
             // Accept only answers with the same ID as the query
             if r.len >= 12 && buf[..2] == query[..2] {
                 buf.truncate(r.len);
@@ -621,7 +860,7 @@ fn query_tcp(server: &[u8], query: &[u8], timeout: Duration) -> Result<Vec<u8>, 
                 }
             }
             wait_fd(fd, libc::POLLIN, deadline)?;
-            match recvmsg(fd, &mut buf, 0, 0)?.len {
+            match recvmsg_opt(fd, &mut buf, 0, false, 0)?.len {
                 0 => return Err(libc::ECONNRESET),
                 n => answer.extend_from_slice(&buf[..n]),
             }
@@ -643,6 +882,7 @@ fn wait_fd(fd: i32, events: i16, deadline: std::time::Instant) -> Result<(), i32
 
 /// Polls until `deadline`, going on after a host signal interrupts the wait (the CLI's SIGWINCH
 /// handler, say): an EINTR is not the server failing to answer.
+#[cfg(any(not(target_os = "android"), test))]
 fn poll_until(fds: &mut [(i32, i16, i16)], deadline: std::time::Instant) -> Result<usize, i32> {
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -711,5 +951,126 @@ mod tests {
         assert_eq!(r[0].dst[..2], [0xfe, 0x80]);
         assert_eq!(r[1].gateway.as_ref().map(|g| g[15]), Some(1));
         assert_eq!(r[1].metric, 1024);
+    }
+
+    #[test]
+    fn recvmsg_opt_and_vectored_io_skip_unused_addr_and_control() {
+        // UDP: need_addr=false skips address capture; need_addr=true captures it; control_len
+        // works across 0, stack (<=512), and heap (>512) thresholds.
+        let srv = socket(libc::AF_INET, libc::SOCK_DGRAM, 0).unwrap();
+        let cli = socket(libc::AF_INET, libc::SOCK_DGRAM, 0).unwrap();
+        let lo = sockaddr("127.0.0.1:0".parse().unwrap());
+        bind(srv, &lo).unwrap();
+        let srv_addr = sockname(srv, false).unwrap();
+        setsockopt(srv, libc::SOL_IP, libc::IP_PKTINFO, &1i32.to_ne_bytes()).unwrap();
+
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            recvmsg_opt(srv, &mut buf, 0, false, 0).err(),
+            Some(libc::EAGAIN)
+        );
+        assert_eq!(
+            recvmsg_opt(srv, &mut buf, 128, false, 0).err(),
+            Some(libc::EAGAIN)
+        );
+
+        sendmsg(cli, b"first", &srv_addr, &[], 0).unwrap();
+        let r = recvmsg_opt(srv, &mut buf, 0, false, 0).unwrap();
+        assert_eq!((r.len, &buf[..r.len]), (5, &b"first"[..]));
+        assert!(r.addr.is_empty());
+        assert!(r.control.is_empty());
+
+        sendmsg(cli, b"second", &srv_addr, &[], 0).unwrap();
+        let r = recvmsg_opt(srv, &mut buf, 128, true, 0).unwrap();
+        assert_eq!((r.len, &buf[..r.len]), (6, &b"second"[..]));
+        assert_eq!(r.addr.len(), 16);
+        assert!(!r.control.is_empty());
+
+        sendmsg(cli, b"third", &srv_addr, &[], 0).unwrap();
+        let r = recvmsg_opt(srv, &mut buf, 1024, false, 0).unwrap();
+        assert_eq!((r.len, &buf[..r.len]), (5, &b"third"[..]));
+        assert!(r.addr.is_empty());
+        assert!(!r.control.is_empty());
+
+        close(cli);
+        close(srv);
+
+        // TCP: vectored sendmsg_iov / recvmsg_iov round-trip across multiple spans.
+        let listener = socket(libc::AF_INET, libc::SOCK_STREAM, 0).unwrap();
+        bind(listener, &lo).unwrap();
+        listen(listener, 4).unwrap();
+        let laddr = sockname(listener, false).unwrap();
+        let c = socket(libc::AF_INET, libc::SOCK_STREAM, 0).unwrap();
+        match connect(c, &laddr) {
+            Ok(()) | Err(libc::EINPROGRESS) => {}
+            Err(e) => panic!("connect failed: {e}"),
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let wait_ready = |fd: i32, events: i16| {
+            let mut fds = [(fd, events, 0)];
+            assert_eq!(poll_until(&mut fds, deadline), Ok(1));
+        };
+        wait_ready(listener, libc::POLLIN);
+        let (s, _) = accept(listener).unwrap();
+        wait_ready(c, libc::POLLOUT);
+
+        let p1 = b"hello ";
+        let p2 = b"vectored ";
+        let p3 = b"world!";
+        let tx = [
+            (p1.as_ptr(), p1.len()),
+            (p2.as_ptr(), p2.len()),
+            (p3.as_ptr(), p3.len()),
+        ];
+        let sent = unsafe { sendmsg_iov(c, &tx, &[], &[], 0) }.unwrap();
+        assert_eq!(sent, p1.len() + p2.len() + p3.len());
+
+        wait_ready(s, libc::POLLIN);
+        let mut r1 = [0u8; 5];
+        let mut r2 = [0u8; 16];
+        let rx = [(r1.as_mut_ptr(), r1.len()), (r2.as_mut_ptr(), r2.len())];
+        let got = unsafe { recvmsg_iov(s, &rx, 0, false, 0) }.unwrap();
+        assert_eq!(got.len, sent);
+        assert!(got.addr.is_empty());
+        assert!(got.control.is_empty());
+        assert_eq!(&r1, b"hello");
+        assert_eq!(&r2[..got.len - r1.len()], b" vectored world!");
+
+        // Exercise heap fallback (> 64 spans) in both sendmsg_iov and recvmsg_iov.
+        let many_tx: Vec<u8> = (0u8..70).collect();
+        let tx_many: Vec<(*const u8, usize)> =
+            many_tx.iter().map(|b| (b as *const u8, 1)).collect();
+        let sent_many = unsafe { sendmsg_iov(c, &tx_many, &[], &[], 0) }.unwrap();
+        assert_eq!(sent_many, many_tx.len());
+        wait_ready(s, libc::POLLIN);
+        let mut many_rx = vec![0u8; 70];
+        let rx_many: Vec<(*mut u8, usize)> =
+            many_rx.iter_mut().map(|b| (b as *mut u8, 1)).collect();
+        let got_many = unsafe { recvmsg_iov(s, &rx_many, 0, false, 0) }.unwrap();
+        assert_eq!(got_many.len, many_tx.len());
+        assert_eq!(many_rx, many_tx);
+
+        close(s);
+        close(c);
+        close(listener);
+    }
+
+    #[test]
+    fn interfaces_deduplicate_names_and_match_if_nametoindex() {
+        let list = interfaces();
+        assert!(!list.is_empty(), "expected at least loopback interface");
+        let mut names = std::collections::HashSet::new();
+        for iface in &list {
+            assert!(
+                names.insert(iface.name.as_str()),
+                "duplicate interface name {}",
+                iface.name
+            );
+            let cname = std::ffi::CString::new(iface.name.as_str()).unwrap();
+            let expected = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+            assert_eq!(iface.index, expected, "index mismatch for {}", iface.name);
+            assert!(iface.index > 0);
+        }
+        assert!(list.windows(2).all(|w| w[0].index <= w[1].index));
     }
 }

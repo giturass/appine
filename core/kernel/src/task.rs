@@ -20,15 +20,19 @@ use crate::cell::RefCell;
 use crate::errno::Errno;
 use crate::fd::FdTable;
 use crate::kernel::{Cx, Doing, Entry, Kernel, Shared, Tid, request_wake_on, wake};
-use crate::mm::{CodeSpace, Generations, Mm};
+use crate::mm::{CodeSpace, DiskLoads, Generations, Mm};
 use crate::process::{CpuTime, ExitStatus, Signal, ThreadGroup, Tier};
 use crate::signal::{self, AltStack, Pending, SigInfo, code};
-use crate::syscall::fast::Fast;
+use crate::syscall::fast::{Fast, FastOutcome};
 use crate::syscall::{self, Flow};
 use crate::uaccess::UserSlice;
 use crate::vfs::{Node, Vfs};
 
 /// State shared without locks between the run loop and the rest of the kernel.
+///
+/// Cache-line aligned so per-thread `in_guest` updates never share a 64-byte line with another
+/// thread's `TaskSync` (or its own `Arc` refcounts).
+#[repr(align(64))]
 pub(crate) struct TaskSync {
     /// Whether the thread is running guest code (a TLB shootdown waits for it to leave).
     pub in_guest: AtomicBool,
@@ -41,7 +45,8 @@ pub(crate) struct TaskSync {
 /// What a thread entered the kernel with and has not yet gone back to guest code from, as Linux's
 /// `task_current_syscall` sees it: the syscall number (-1 for a fault, a kick or another
 /// exception), x0 to x5 and sp and pc at the entry. Published with atomics, since the no-BKL path
-/// enters syscalls too, and only while the thread is in the kernel.
+/// enters blocking syscalls too, and only while the thread is stopped, sleeping, or on the BKL path
+/// (running threads read as `"running\n"` in `/proc/<pid>/syscall`).
 #[derive(Default)]
 pub(crate) struct KernelEntry {
     inside: AtomicBool,
@@ -50,7 +55,7 @@ pub(crate) struct KernelEntry {
 
 impl KernelEntry {
     /// The thread enters the kernel with the registers `state`, for a syscall when `svc`.
-    fn enter(&self, state: &CpuState, svc: bool) {
+    pub(crate) fn enter(&self, state: &CpuState, svc: bool) {
         let x = &state.x;
         let nr = if svc { x[8] } else { u64::MAX };
         let regs = [nr, x[0], x[1], x[2], x[3], x[4], x[5], state.sp, state.pc];
@@ -58,6 +63,12 @@ impl KernelEntry {
             r.store(v, Ordering::Relaxed);
         }
         self.inside.store(true, Ordering::Release);
+    }
+
+    /// Whether [`KernelEntry::enter`] has recorded the current kernel entry (read by the owning
+    /// thread only).
+    fn is_inside(&self) -> bool {
+        self.inside.load(Ordering::Relaxed)
     }
 
     /// Linux's `forget_syscall`, which signal delivery does first: the thread is still in the
@@ -459,8 +470,8 @@ impl Task {
 }
 
 /// Starts a host thread for `task` and registers it in the kernel, the thread group and the
-/// address space. The caller holds the BKL; the thread starts running only after the caller
-/// releases the BKL.
+/// address space. A new leader also publishes its group before cgroup observers sample it.
+/// The host thread runs the guest only after the caller releases the BKL.
 pub(crate) fn start(
     shared: &Arc<Shared>,
     k: &mut Kernel,
@@ -492,6 +503,10 @@ pub(crate) fn start(
             unsafe { task.sync.kicker.kick() };
         }
         st.mm.borrow_mut().add_user(task.sync.clone());
+        if tid == task.tgid {
+            k.groups.insert(tid, st.group.clone());
+            k.console_meta_changed();
+        }
         group.cgroup
     };
     k.tasks.insert(tid, task);
@@ -629,6 +644,28 @@ fn thread_main(shared: Arc<Shared>, tid: Tid, mut cpu: Cpu, reused: bool) {
     }
 }
 
+/// Called outside guest mode so a shootdown can finish while the cache read blocks.
+fn load_disk(shared: &Shared, task: &Task, pending: DiskLoads) {
+    let mut images = pending.cache.read_for_load(&pending.sources, pending.regs);
+    if images.is_empty() {
+        return;
+    }
+    // Exec or a mapping change during I/O may have invalidated either identity.
+    {
+        let _k = shared.lock();
+        let state = task.state.borrow();
+        let mm = state.mm.borrow();
+        for loaded in &mut images {
+            if mm.accepts_disk_load(&pending.space, loaded.src) {
+                pending
+                    .cache
+                    .install_loaded(&pending.space.space, mm.mmu(), pending.regs, loaded);
+            }
+        }
+    }
+    pending.cache.finish_load(images);
+}
+
 /// `reused`: the host thread has run other guest threads ([`pool`]).
 fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // What this thread holds the BKL for, for the watchdog (crate::watchdog)
@@ -669,72 +706,101 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // shared by several address spaces of the same program (crate::mm::CodeGroup). Mm is accessed
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
     let space_of = |k: &Kernel| match tier {
-        Tier::Interpreter => None,
-        Tier::Dbt => task
-            .state
-            .borrow()
-            .mm
-            .borrow_mut()
-            .code_space(&k.code_groups),
+        Tier::Interpreter => (None, None),
+        Tier::Dbt => {
+            let state = task.state.borrow();
+            let mut mm = state.mm.borrow_mut();
+            let space = mm.code_space(&k.code_groups, k.dbt_cache.as_ref());
+            (space, mm.take_disk_loads())
+        }
     };
-    let attach = |space: Option<Arc<CodeSpace>>| {
-        space.and_then(|s| Dbt::attach(&s.space, s.tag).map(|d| (d, s)))
+    let attach = |(space, pending): (Option<Arc<CodeSpace>>, Option<DiskLoads>)| {
+        if let Some(pending) = pending {
+            load_disk(shared, &task, pending);
+        }
+        space.and_then(|s| {
+            let d = if s.private_only {
+                Dbt::attach_private(&s.space, s.tag)
+            } else {
+                Dbt::attach(&s.space, s.tag)
+            };
+            d.map(|d| (d, s))
+        })
     };
     let space = space_of(&k);
     let mut fast = Fast::new(shared, &task, &task.state.borrow());
-    drop(k);
-    let mut dbt = attach(space);
     let load = |g: &Generations| {
-        let tlb = g.tlb.load(Ordering::SeqCst);
         (
-            tlb,
-            g.code.load(Ordering::SeqCst),
-            g.space.load(Ordering::SeqCst),
+            g.tlb.load(Ordering::Relaxed),
+            g.code.load(Ordering::Relaxed),
+            g.space.load(Ordering::Relaxed),
         )
     };
     let mut seen = load(&generations);
+    drop(k);
+    let mut dbt = attach(space);
+    let mut in_guest = false;
     loop {
-        // When every thread is waiting, the timer thread's periodic checks stop (crate::oom,
-        // crate::loadavg)
-        shared.resume_checks();
-        // Mark first, then read the generations, pairing with Mm::sync's "change the generation
-        // first, then look at the flags"
-        sync.in_guest.store(true, Ordering::SeqCst);
-        sync.entry.leave();
-        let now = load(&generations);
-        // The address space has left its shared-translation group (crate::mm::CodeGroup): switch
-        // to its own translations. Leaving did a shootdown, so this thread will not run the
-        // group's translations again
-        if now.2 != seen.2 {
-            sync.in_guest.store(false, Ordering::SeqCst);
-            if dbt.take().is_some() {
-                let space = space_of(&shared.lock());
-                dbt = attach(space);
+        if !in_guest {
+            // When every thread is waiting, the timer thread's periodic checks stop (crate::oom,
+            // crate::loadavg)
+            shared.resume_checks();
+            sync.entry.leave();
+            // Mark first, fence SeqCst, then read the generations, pairing with Mm::sync and
+            // Mm::shootdown's SeqCst generation bump followed by SeqCst in_guest load: under
+            // C++20/Rust fence-atomic coherence, either we read the new generation or the mutator
+            // observes in_guest == true and kicks/waits for us.
+            sync.in_guest.store(true, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            in_guest = true;
+            let now = load(&generations);
+            // The address space has left its shared-translation group (crate::mm::CodeGroup):
+            // switch to its own translations. Leaving did a shootdown, so this thread will not run
+            // the group's translations again
+            if now.2 != seen.2 {
+                sync.in_guest.store(false, Ordering::Release);
+                in_guest = false;
+                if dbt.take().is_some() {
+                    let space = space_of(&shared.lock());
+                    dbt = attach(space);
+                }
+                seen.2 = now.2;
+                continue;
             }
-            seen.2 = now.2;
+            if now.0 != seen.0 {
+                // Synchronize with Mm::sync/Mm::shootdown's SeqCst generation bump so PTE updates
+                // are visible to subsequent guest refills (including Tier 1's inline walker).
+                std::sync::atomic::fence(Ordering::Acquire);
+                cpu.tlb_flush();
+            }
+            // Translations need invalidating only when code changed: invalidate page by page over
+            // the missed ranges, or flush everything when the record is incomplete. Translations
+            // are shared, so it is enough for the first thread that sees the new generation to do
+            // it once
+            if now.1 != seen.1
+                && let Some((d, space)) = &mut dbt
+            {
+                let mut done = space.seen.lock().unwrap();
+                if *done < now.1 {
+                    match generations.log.lock().unwrap().since(*done, now.1) {
+                        Some(ranges) => ranges
+                            .iter()
+                            .for_each(|&(start, len)| d.invalidate(cpu, start, len)),
+                        None => d.flush(),
+                    }
+                    *done = now.1;
+                }
+            }
+            seen = now;
+        } else if dbt.is_some() && generations.code.load(Ordering::Relaxed) != seen.1 {
+            // Stayed in guest mode across a non-sleeping fast syscall: TLB and code-space changes
+            // always kick in-guest threads (caught at engine entry via cpu->pending), while
+            // code-only invalidations do not kick. Leave guest mode to process space/tlb/code in
+            // canonical order.
+            sync.in_guest.store(false, Ordering::Release);
+            in_guest = false;
             continue;
         }
-        if now.0 != seen.0 {
-            cpu.tlb_flush();
-        }
-        // Translations need invalidating only when code changed: invalidate page by page over the
-        // missed ranges, or flush everything when the record is incomplete. Translations are
-        // shared, so it is enough for the first thread that sees the new generation to do it once
-        if now.1 != seen.1
-            && let Some((d, space)) = &mut dbt
-        {
-            let mut done = space.seen.lock().unwrap();
-            if *done < now.1 {
-                match generations.log.lock().unwrap().since(*done, now.1) {
-                    Some(ranges) => ranges
-                        .iter()
-                        .for_each(|&(start, len)| d.invalidate(cpu, start, len)),
-                    None => d.flush(),
-                }
-                *done = now.1;
-            }
-        }
-        seen = now;
         // PTRACE_SINGLESTEP: the interpreter executes only one instruction. When it is done (ic
         // ivau counts too) enter the kernel to report; an svc reports after the syscall
         // completes, and memory faults and brk deliver their own signals (crate::ptrace)
@@ -762,21 +828,35 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             (exit, false)
         };
         // Syscalls that can complete without the BKL (syscall::fast). While it accesses guest
-        // memory it is still marked as running guest code. A kernel-layer bug ends only this
-        // process, as on the locked path (crate::bug): the frames unwound through here hold no
-        // Rc; it used to unwind all the way to thread_main and terminate the whole app
+        // memory it is still marked as running guest code. Non-sleeping fast syscalls stay in
+        // guest mode directly into the next iteration (skipping KernelEntry, in_guest toggle,
+        // resume_checks and full generation reload); sleeping/yielding fast syscalls clear
+        // in_guest themselves and re-enter through the full header. A kernel-layer bug ends only
+        // this process, as on the locked path (crate::bug): the frames unwound through here hold
+        // no Rc; it used to unwind all the way to thread_main and terminate the whole app
         let svc = matches!(exit, Exit::Svc { .. });
-        sync.entry.enter(cpu.state(), svc);
         let done = if svc {
             crate::bug::catch(|| fast.syscall(shared, &task, cpu))
         } else {
-            Some(false)
+            Some(FastOutcome::Fallback)
         };
-        sync.in_guest.store(false, Ordering::SeqCst);
         match done {
-            Some(true) => continue,
-            Some(false) => {}
+            Some(FastOutcome::InGuest) => continue,
+            Some(FastOutcome::LeftGuest) => {
+                in_guest = false;
+                continue;
+            }
+            Some(FastOutcome::Fallback) => {
+                // Fast sleep already published KernelEntry before clearing in_guest; avoid
+                // rewriting regs while inside == true (concurrent /proc/<pid>/syscall readers).
+                if !sync.entry.is_inside() {
+                    sync.entry.enter(cpu.state(), svc);
+                }
+                sync.in_guest.store(false, Ordering::Release);
+                in_guest = false;
+            }
             None => {
+                sync.in_guest.store(false, Ordering::Release);
                 task.sleeping.store(false, Ordering::SeqCst);
                 let nr = cpu.state().x[8];
                 crate::kernel::doing(entry(Some(&task), Doing::Syscall(nr), cpu.state().pc));
@@ -820,17 +900,25 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 crate::syscall::flush_at_exit(&mut cx);
             }
             fast.refresh(shared, cx.task, cx.t);
-            flow
+            let pending = if dbt.is_some() && matches!(flow, Flow::Continue) {
+                cx.mm_mut().take_disk_loads()
+            } else {
+                None
+            };
+            (flow, pending)
         });
-        let flow = entered.unwrap_or_else(|| {
+        let (flow, pending) = entered.unwrap_or_else(|| {
             task.sleeping.store(false, Ordering::SeqCst);
             let what = match exit {
                 Exit::Svc { .. } => format!("kernel panic in syscall {}", cpu.state().x[8]),
                 _ => format!("kernel panic while handling {exit:?}"),
             };
             crate::bug::kill(&shared.lock(), &task, pc, format_args!("{what}"));
-            Flow::Exit
+            (Flow::Exit, None)
         });
+        if let Some(pending) = pending {
+            load_disk(shared, &task, pending);
+        }
         match flow {
             Flow::Continue => {}
             Flow::Exec => {
@@ -1119,7 +1207,6 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
             let mut g = group.borrow_mut();
             g.leader_exit = Some((task.comm.get(), cpu));
             g.leader_serial = Some(task.serial);
-            g.leader_net = Some(Rc::downgrade(&task.ns.borrow().net));
         }
         let mut st = task.state.borrow_mut();
         // The process's last thread: sample the peak resident memory once before exiting
@@ -1285,7 +1372,7 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
     // The last thread using a mount namespace exited: take down its mounts (the tmpfs in them
     // are deleted with them); detached mounts whose last use was its files or directories go too
     if let Some(vfs) = &vfs
-        && crate::bug::catch(|| crate::syscall::collect_unused(&k, vfs)).is_none()
+        && crate::bug::catch(|| crate::syscall::collect_unused(&mut k, vfs)).is_none()
     {
         failed(&k, "collecting mount namespaces");
     }
@@ -1293,8 +1380,15 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
     if crate::bug::catch(|| k.collect_ipc()).is_none() {
         failed(&k, "collecting IPC namespaces");
     }
-    // A cgroup may have lost its last process (cgroup.events' populated)
-    if crate::bug::catch(|| crate::cgroup::notify_changes(&mut k)).is_none() {
+    if crate::bug::catch(|| {
+        // Finishing a group can also reap orphaned children and traced zombies.
+        if last {
+            crate::cgroup::prune_removed(&mut k);
+        }
+        crate::cgroup::notify_changes(&mut k);
+    })
+    .is_none()
+    {
         failed(&k, "notifying cgroup changes");
     }
     // Child state changes are requested separately by finish_group (wake::CHILD), the vfork
@@ -1327,6 +1421,7 @@ fn add_stats(total: &mut DbtStats, s: &DbtStats) {
     total.insns_grouped += s.insns_grouped;
     total.ungrouped += s.ungrouped;
     total.fast_loops += s.fast_loops;
+    total.traces += s.traces;
 }
 
 /// The thread leaves its address space (exit, execve): processes the robust futex list, zeroes
@@ -1445,5 +1540,152 @@ mod tests {
             )
         );
         assert_eq!(signal::abort_name(info.esr), "level 0 translation fault");
+    }
+
+    #[test]
+    fn task_sync_is_cache_line_aligned() {
+        assert!(std::mem::align_of::<TaskSync>() >= 64);
+    }
+
+    #[test]
+    fn fast_syscall_loop_responds_to_quiesce_and_code_invalidation() {
+        use std::time::{Duration, Instant};
+
+        fn wait_until(tier: Tier, msg: &str, mut cond: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(Instant::now() < deadline, "{msg} ({tier:?})");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let write_insns = |mm: &Mm, addr: u64, insns: &[u32]| {
+            let bytes: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+            mm.write(UserSlice::new(addr, bytes.len()), &bytes).unwrap();
+        };
+
+        for tier in [Tier::Interpreter, Tier::Dbt] {
+            let mut kernel = Kernel::new(tier);
+            let (proc, _, mut cpu) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+            let code_addr: u64 = 0x1000_0000;
+            let data_addr: u64 = 0x2000_0000;
+            let (mm_rc, task) = {
+                kernel.groups.remove(&proc.pid).unwrap();
+                let task = kernel.tasks.remove(&proc.pid).unwrap();
+                let mm = task.state.borrow().mm.clone();
+                {
+                    let mut m = mm.borrow_mut();
+                    m.map_anonymous(code_addr, PAGE_SIZE, prot::READ | prot::WRITE | prot::EXEC)
+                        .unwrap();
+                    m.map_anonymous(data_addr, PAGE_SIZE, prot::READ | prot::WRITE)
+                        .unwrap();
+                    // Tight loop of non-sleeping fast syscalls (getpid = 172) incrementing [x2]:
+                    //   0: movz x8, #172
+                    //   4: svc  #0
+                    //   8: ldr  w1, [x2]
+                    //  12: add  w1, w1, #1
+                    //  16: str  w1, [x2]
+                    //  20: b    -20
+                    write_insns(
+                        &m,
+                        code_addr,
+                        &[
+                            0xd280_1588, // movz x8, #172
+                            0xd400_0001, // svc #0
+                            0xb940_0041, // ldr w1, [x2]
+                            0x1100_0421, // add w1, w1, #1
+                            0xb900_0041, // str w1, [x2]
+                            0x17ff_fffb, // b -20
+                        ],
+                    );
+                    // Reset users list so start() registers the running thread cleanly.
+                    m.remove_user(&task.sync);
+                }
+                {
+                    let st = cpu.state_mut();
+                    st.pc = code_addr;
+                    st.x[2] = data_addr;
+                    st.x[3] = data_addr + 8;
+                }
+                // Remove task from group.threads so start() re-adds it once.
+                task.state.borrow().group.borrow_mut().threads.clear();
+                (mm, task)
+            };
+
+            let shared = Arc::new(Shared::new(kernel));
+            {
+                let mut k = shared.lock();
+                start(&shared, &mut k, task.clone(), cpu).unwrap();
+            }
+
+            let read_u32 = |addr: u64| -> u32 {
+                let _k = shared.lock();
+                let mut b = [0u8; 4];
+                mm_rc
+                    .borrow()
+                    .read(UserSlice::new(addr, 4), &mut b)
+                    .unwrap();
+                u32::from_le_bytes(b)
+            };
+            // Wait until the guest thread is actively looping in fast getpid syscalls.
+            wait_until(tier, "guest loop did not progress", || {
+                read_u32(data_addr) >= 50
+            });
+
+            // Keep dummy_cpu alive as long as caller_sync holds its Kicker.
+            let dummy_cpu = unsafe { Cpu::new(mm_rc.borrow().mmu()) };
+            let caller_sync = Arc::new(TaskSync {
+                in_guest: AtomicBool::new(false),
+                kicker: dummy_cpu.kicker(),
+                entry: KernelEntry::default(),
+            });
+
+            // 1. Mm::quiesce must kick and stop the fast-syscall loop without starving.
+            {
+                let _k = shared.lock();
+                mm_rc.borrow().quiesce(&caller_sync);
+                assert!(!task.sync.in_guest.load(Ordering::SeqCst));
+            }
+
+            // Confirm the loop resumes after BKL release.
+            let after_quiesce = read_u32(data_addr);
+            wait_until(tier, "guest loop did not resume after quiesce", || {
+                read_u32(data_addr) >= after_quiesce + 50
+            });
+
+            // 2. Code-only invalidation (bumps generations.code without kicking) must be observed
+            // by the fast-syscall loop (both Tier 0 and Tier 1): patch the branch at +20 to write
+            // sentinel 0x42 to [x3] and call exit(0).
+            {
+                let _k = shared.lock();
+                let mut mm = mm_rc.borrow_mut();
+                // Write tail instructions first (+24..+36), then replace the branch at +20.
+                write_insns(
+                    &mm,
+                    code_addr + 24,
+                    &[
+                        0xb900_0060, // str w0, [x3]
+                        0xd280_0ba8, // movz x8, #93 (exit)
+                        0xd400_0001, // svc #0
+                    ],
+                );
+                write_insns(&mm, code_addr + 20, &[0x5280_0840]); // movz w0, #0x42
+                mm.invalidate_code(code_addr, PAGE_SIZE);
+                mm.sync(&caller_sync);
+            }
+
+            // Wait for the guest thread to observe the code invalidation and exit cleanly.
+            wait_until(
+                tier,
+                "guest loop did not observe code-only invalidation",
+                || !shared.lock().tasks.contains_key(&proc.pid),
+            );
+            assert_eq!(read_u32(data_addr + 8), 0x42);
+            drop(caller_sync);
+            drop(dummy_cpu);
+            drop(task);
+            drop(mm_rc);
+            drop(shared);
+        }
     }
 }

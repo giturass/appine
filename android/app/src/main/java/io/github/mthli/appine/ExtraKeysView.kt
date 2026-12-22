@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -128,7 +127,7 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
     private val symView: TextView
 
     private val density = resources.displayMetrics.density
-    private var surfaceColor = Color.BLACK
+    private var surfaceColor = context.terminalBackground()
     private val fixedBackground = surfaceColor.toDrawable()
 
     /**

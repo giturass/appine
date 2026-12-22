@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 appine-kernel.workspace = true
+appine-wayland.workspace = true
 jni = "0.21.1"
 libc.workspace = true
 

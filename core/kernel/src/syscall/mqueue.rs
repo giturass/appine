@@ -32,9 +32,11 @@ use crate::vfs::store::{Stat, mode};
 
 /// Upper bound of priorities (exclusive).
 const MQ_PRIO_MAX: u32 = 32768;
-/// The limits with `CAP_SYS_RESOURCE` (Linux's HARD_MSGMAX, HARD_MSGSIZEMAX).
-const HARD_MSGMAX: u64 = 65536;
-const HARD_MSGSIZEMAX: u64 = 16 << 20;
+// Linux ipc_namespace.h bounds for the message count and size sysctls.
+const MIN_MSGMAX: i32 = 1;
+const HARD_MSGMAX: i32 = 65536;
+const MIN_MSGSIZEMAX: i32 = 128;
+const HARD_MSGSIZEMAX: i32 = 16 << 20;
 const NAME_MAX: usize = 255;
 
 const SIGEV_SIGNAL: i32 = 0;
@@ -48,16 +50,16 @@ const NOTIFY_REMOVED: u8 = 2;
 
 /// `/proc/sys/fs/mqueue/*`.
 pub(crate) struct Limits {
-    pub queues_max: u64,
-    pub msg_max: u64,
-    pub msgsize_max: u64,
-    pub msg_default: u64,
-    pub msgsize_default: u64,
+    queues_max: i32,
+    msg_max: i32,
+    msgsize_max: i32,
+    msg_default: i32,
+    msgsize_default: i32,
 }
 
 impl Limits {
     /// The value of `/proc/sys/fs/mqueue/<name>`.
-    pub fn get(&self, name: &[u8]) -> Option<u64> {
+    pub fn get(&self, name: &[u8]) -> Option<i32> {
         Some(match name {
             b"queues_max" => self.queues_max,
             b"msg_max" => self.msg_max,
@@ -69,15 +71,21 @@ impl Limits {
     }
 
     /// Writes `/proc/sys/fs/mqueue/<name>`.
-    pub fn slot(&mut self, name: &[u8]) -> Option<&mut u64> {
-        Some(match name {
-            b"queues_max" => &mut self.queues_max,
-            b"msg_max" => &mut self.msg_max,
-            b"msgsize_max" => &mut self.msgsize_max,
-            b"msg_default" => &mut self.msg_default,
-            b"msgsize_default" => &mut self.msgsize_default,
-            _ => return None,
-        })
+    pub fn set(&mut self, name: &[u8], data: &[u8]) -> Result<(), Errno> {
+        let value = i32::try_from(crate::netconf::parse_int(data)?).map_err(|_| Errno::EINVAL)?;
+        let (slot, bounds) = match name {
+            b"queues_max" => (&mut self.queues_max, i32::MIN..=i32::MAX),
+            b"msg_max" => (&mut self.msg_max, MIN_MSGMAX..=HARD_MSGMAX),
+            b"msg_default" => (&mut self.msg_default, MIN_MSGMAX..=HARD_MSGMAX),
+            b"msgsize_max" => (&mut self.msgsize_max, MIN_MSGSIZEMAX..=HARD_MSGSIZEMAX),
+            b"msgsize_default" => (&mut self.msgsize_default, MIN_MSGSIZEMAX..=HARD_MSGSIZEMAX),
+            _ => return Err(Errno::EINVAL),
+        };
+        if !bounds.contains(&value) {
+            return Err(Errno::EINVAL);
+        }
+        *slot = value;
+        Ok(())
     }
 }
 
@@ -468,7 +476,7 @@ pub(super) fn mq_open(cx: &mut Cx<'_>, name: u64, flags: u32, perm: u32, attr: u
                 } else {
                     (limits.msg_max, limits.msgsize_max)
                 };
-                if m <= 0 || s <= 0 || m as u64 > cap_m || s as u64 > cap_s {
+                if m <= 0 || s <= 0 || m > i64::from(cap_m) || s > i64::from(cap_s) {
                     return Err(Errno::EINVAL);
                 }
                 size = Some((m as u64, s as u64));
@@ -508,12 +516,13 @@ pub(crate) fn new_queue(
 ) -> Result<Rc<RefCell<MessageQueue>>, Errno> {
     let ipc = cx.kr().ipc(ns);
     let limits = &ipc.mq_limits;
-    if ipc.mqueues.len() as u64 >= limits.queues_max && !cred.capable(cap::SYS_RESOURCE) {
+    // queues_max uses signed sysctl I/O over an unsigned int in ipc_namespace.
+    if ipc.mqueues.len() >= limits.queues_max as u32 as usize && !cred.capable(cap::SYS_RESOURCE) {
         return Err(Errno::ENOSPC);
     }
     let (maxmsg, msgsize) = size.unwrap_or((
-        limits.msg_default.min(limits.msg_max),
-        limits.msgsize_default.min(limits.msgsize_max),
+        limits.msg_default.min(limits.msg_max) as u64,
+        limits.msgsize_default.min(limits.msgsize_max) as u64,
     ));
     let limit = cx.t.group.borrow().rlimits[crate::process::RLIMIT_MSGQUEUE as usize].0;
     create_queue(&cx.kr().mq_usage, ns, cred, limit, perm, (maxmsg, msgsize))
@@ -937,6 +946,56 @@ pub(crate) fn find(ipc: &crate::ipc::Ipc, ino: u64) -> Option<(&[u8], &Rc<RefCel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mqueue_sysctl_bounds() {
+        use crate::pseudo::{self, PinnedIpc, PseudoNode};
+        let mut k = crate::kernel::Kernel::new(crate::process::Tier::Interpreter);
+        let ns = k.init_ns.clone();
+        let pid_ns = crate::pidns::PidNs::init();
+        let cred = Cred::root();
+        for (path, min, max) in [
+            (b"sys/fs/mqueue/msg_max".as_slice(), 1_i64, 65536_i64),
+            (b"sys/fs/mqueue/msg_default", 1, 65536),
+            (b"sys/fs/mqueue/msgsize_max", 128, 16777216),
+            (b"sys/fs/mqueue/msgsize_default", 128, 16777216),
+            (
+                b"sys/fs/mqueue/queues_max",
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+            ),
+        ] {
+            let node = PseudoNode::IpcSysctl(path, PinnedIpc(ns.ipc.clone()));
+            let name = path.strip_prefix(b"sys/fs/mqueue/").unwrap();
+            for (value, accepted) in [
+                (min, true),
+                (max, true),
+                (min - 1, false),
+                (max + 1, false),
+                (0, min <= 0),
+            ] {
+                let previous = k.ipc(ns.ipc.id).mq_limits.get(name);
+                let text = value.to_string();
+                let len = text.len();
+                let result = pseudo::write(
+                    &mut k,
+                    (1, &cred, &cred),
+                    (&ns, &pid_ns),
+                    &node,
+                    text.as_bytes(),
+                    (0, len),
+                );
+                let stored = k.ipc(ns.ipc.id).mq_limits.get(name);
+                if accepted {
+                    assert_eq!(result, Ok((len, len as u64)));
+                    assert_eq!(stored, Some(value as i32));
+                } else {
+                    assert_eq!(result, Err(Errno::EINVAL));
+                    assert_eq!(stored, previous);
+                }
+            }
+        }
+    }
 
     #[test]
     fn child_user_namespace_charges_its_creator() {

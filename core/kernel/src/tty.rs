@@ -23,10 +23,15 @@
 
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak as SyncWeak};
+use std::time::Instant;
+
+use appine_hal::Event;
 
 use crate::cell::RefCell;
-use crate::kernel::{Tid, request_wake_object, wake};
+use crate::kernel::{FastPipeGate, Tid, bkl_holder, request_wake_object, wake};
 use crate::process::Signal;
+use crate::terminal::ConsoleForegroundKey;
 
 /// The major number of PTY slaves (`/dev/pts/<n>`).
 pub const PTS_MAJOR: u32 = 136;
@@ -366,10 +371,6 @@ impl Termios {
         self.iflag & f != 0
     }
 
-    fn o(&self, f: u32) -> bool {
-        self.oflag & f != 0
-    }
-
     /// Whether `c` is a given special character (`_POSIX_VDISABLE`, i.e. 0, means disabled).
     fn is(&self, c: u8, which: usize) -> bool {
         self.cc[which] != 0 && self.cc[which] == c
@@ -481,6 +482,575 @@ struct InputByte {
     flow_handled: bool,
 }
 
+/// Lightweight host-console metadata cached inside [`TtyOutput`] and invalidated whenever
+/// [`crate::kernel::Shared::console_meta_epoch`] advances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedConsoleMeta {
+    pub password_input: bool,
+    pub fg_pgrp: Option<Tid>,
+    pub fg_key: Option<ConsoleForegroundKey>,
+}
+
+/// Outcome of one lock-free host console read ([`TtyOutput::read_blocking`]).
+pub(crate) enum ConsoleDrain {
+    Data {
+        len: usize,
+        background: bool,
+        meta: Option<CachedConsoleMeta>,
+        wake_guest: bool,
+    },
+    Eof {
+        meta: Option<CachedConsoleMeta>,
+    },
+    Closed,
+    Timeout,
+}
+
+/// Decoupled PTY output ring and host-console wakeup channel.
+///
+/// Lock order: **BKL -> `TtyOutput::state`** always. Non-BKL callers (`Machine::read_console*`
+/// and `Fast::tty_write`) must never acquire the BKL while holding `state`, and must signal
+/// `host_wake` only after dropping `state` (and any `FastPipeGate`).
+pub(crate) struct TtyOutput {
+    kernel_id: usize,
+    host_wake: Option<Arc<Event>>,
+    state: Mutex<TtyOutputState>,
+}
+
+/// RAII cleanup for `TtyOutput::read_blocking` if waiting unwinds.
+struct HostWaitGuard<'a>(&'a TtyOutput, bool);
+
+impl Drop for HostWaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            let mut st = self.0.lock_state();
+            st.host_waiters = st.host_waiters.saturating_sub(1);
+            st.host_signaled = false;
+        }
+    }
+}
+
+#[derive(Default)]
+struct TtyOutputState {
+    buf: VecDeque<u8>,
+    /// Cumulative bytes taken from `buf` so far: origin for `background` ranges.
+    taken: u64,
+    /// Parts of `buf` written by a non-foreground process group (`take_output_run`).
+    background: VecDeque<std::ops::Range<u64>>,
+    /// Cursor column tracked by output processing (Linux's `ldata->column`).
+    column: usize,
+    /// Column where the canonical line being edited started (`ECHO_OP_SET_CANON_COL`).
+    canon_column: usize,
+    /// Number of output arrivals (contributes to master `EPOLLET` arrivals).
+    arrivals: u64,
+    /// Mirrored BKL-owned flags checked by BKL-free `Fast::tty_write`.
+    oflag: u32,
+    iflag: u32,
+    stopped: bool,
+    echoes_pending: bool,
+    fg: Option<Tid>,
+    masters: usize,
+    slaves: usize,
+    hung_up: bool,
+    slave_vhangup: u32,
+    /// Host-console session lifecycle and wakeup coordination.
+    console_attached: bool,
+    console_ended: bool,
+    console_closed: bool,
+    host_waiters: usize,
+    host_signaled: bool,
+    guest_waiting: bool,
+    meta_epoch: u64,
+    cached_meta: Option<CachedConsoleMeta>,
+    /// Coalesced 8-second-granularity mtime stamped by `Fast::tty_write`.
+    fast_mtime_sec: Option<i64>,
+}
+
+impl TtyOutputState {
+    fn new(termios: Termios) -> Self {
+        Self {
+            oflag: termios.oflag,
+            iflag: termios.iflag,
+            ..Self::default()
+        }
+    }
+
+    fn cached_meta_if_current(
+        &self,
+        need_meta: bool,
+        meta_epoch: &impl Fn() -> u64,
+    ) -> Option<CachedConsoleMeta> {
+        if !need_meta {
+            return None;
+        }
+        let epoch = meta_epoch();
+        (self.meta_epoch == epoch)
+            .then_some(self.cached_meta)
+            .flatten()
+    }
+
+    fn take_host_wake(&mut self, host_wake: &Option<Arc<Event>>) -> Option<Arc<Event>> {
+        if self.host_waiters > 0 && !self.host_signaled {
+            self.host_signaled = true;
+            host_wake.clone()
+        } else {
+            None
+        }
+    }
+
+    fn force_host_wake(&mut self, host_wake: &Option<Arc<Event>>) -> Option<Arc<Event>> {
+        if self.host_waiters > 0 {
+            self.host_signaled = true;
+            host_wake.clone()
+        } else {
+            None
+        }
+    }
+
+    fn processed_len(&self, oflag: u32, c: u8) -> usize {
+        match c {
+            _ if oflag & OPOST == 0 => 1,
+            b'\n' if oflag & ONLCR != 0 => 2,
+            b'\r' if oflag & ONOCR != 0 && self.column == 0 => 0,
+            b'\t' if oflag & TABDLY == XTABS => 8 - self.column % 8,
+            _ => 1,
+        }
+    }
+
+    fn continuation(iflag: u32, c: u8) -> bool {
+        iflag & IUTF8 != 0 && c & 0xc0 == 0x80
+    }
+
+    /// One byte of output (Linux's `do_output_char`), following the cursor column: with OPOST, NL
+    /// becomes CR NL (ONLCR) and returns the carriage (ONLRET), CR is dropped at column 0 (ONOCR)
+    /// or becomes NL (OCRNL), tabs expand to spaces (XTABS), and other printable characters go
+    /// upper case (OLCUC); a UTF-8 continuation byte (IUTF8) takes no column, a control character
+    /// none. Without OPOST it goes out as it is.
+    fn output_char(&mut self, oflag: u32, iflag: u32, mut c: u8) {
+        if oflag & OPOST == 0 {
+            self.buf.push_back(c);
+            return;
+        }
+        match c {
+            b'\n' => {
+                if oflag & ONLRET != 0 {
+                    self.column = 0;
+                }
+                if oflag & ONLCR != 0 {
+                    self.column = 0;
+                    self.canon_column = 0;
+                    self.buf.extend(b"\r\n");
+                    return;
+                }
+                self.canon_column = self.column;
+            }
+            b'\r' => {
+                if oflag & ONOCR != 0 && self.column == 0 {
+                    return;
+                }
+                if oflag & OCRNL != 0 {
+                    c = b'\n';
+                    if oflag & ONLRET != 0 {
+                        self.column = 0;
+                        self.canon_column = 0;
+                    }
+                } else {
+                    self.column = 0;
+                    self.canon_column = 0;
+                }
+            }
+            b'\t' => {
+                let spaces = 8 - self.column % 8;
+                self.column += spaces;
+                if oflag & TABDLY == XTABS {
+                    self.buf.extend(std::iter::repeat_n(b' ', spaces));
+                    return;
+                }
+            }
+            b'\x08' => self.column = self.column.saturating_sub(1),
+            _ if !is_ctrl(c) => {
+                if oflag & OLCUC != 0 {
+                    c = to_upper(c);
+                }
+                if !Self::continuation(iflag, c) {
+                    self.column += 1;
+                }
+            }
+            _ => {}
+        }
+        self.buf.push_back(c);
+    }
+
+    fn write_output_inner(&mut self, data: &[u8], oflag: u32, iflag: u32) -> (usize, bool) {
+        if oflag & OPOST == 0 {
+            let n = data.len().min(OUTPUT_MAX.saturating_sub(self.buf.len()));
+            if n > 0 {
+                self.buf.extend(&data[..n]);
+                self.arrivals += 1;
+            }
+            return (n, n > 0);
+        }
+        let before = self.buf.len();
+        let consumed = if oflag & OLCUC == 0 {
+            // Without OLCUC, printable ASCII (0x20..=0x7e) never translates, never counts as a
+            // UTF-8 continuation byte, takes 1 output byte and 1 column, and leaves canon_column
+            // untouched, so contiguous runs can be bulk-extended.
+            let onlcr = oflag & ONLCR != 0;
+            let mut consumed = 0;
+            while consumed < data.len() {
+                let room = OUTPUT_MAX.saturating_sub(self.buf.len());
+                if room > 0 {
+                    let scan = &data[consumed..consumed + (data.len() - consumed).min(room)];
+                    let run = scan
+                        .iter()
+                        .position(|&b| !(0x20..0x7f).contains(&b))
+                        .unwrap_or(scan.len());
+                    if run > 0 {
+                        self.buf.extend(&scan[..run]);
+                        self.column += run;
+                        consumed += run;
+                        continue;
+                    }
+                }
+                let c = data[consumed];
+                if onlcr && c == b'\n' {
+                    if room < 2 {
+                        break;
+                    }
+                    self.column = 0;
+                    self.canon_column = 0;
+                    self.buf.extend(b"\r\n");
+                    consumed += 1;
+                    continue;
+                }
+                // Even when `room == 0`, zero-output bytes (e.g. CR dropped by ONOCR at col 0)
+                // still have `processed_len(c) == 0` and must be consumed.
+                if self.processed_len(oflag, c) > room {
+                    break;
+                }
+                self.output_char(oflag, iflag, c);
+                consumed += 1;
+            }
+            consumed
+        } else {
+            self.write_output_bytewise(data, oflag, iflag)
+        };
+        let produced = self.buf.len() > before;
+        if produced {
+            self.arrivals += 1;
+        }
+        (consumed, produced)
+    }
+
+    fn write_output_bytewise(&mut self, data: &[u8], oflag: u32, iflag: u32) -> usize {
+        let mut consumed = 0;
+        for &c in data {
+            if self.processed_len(oflag, c) > OUTPUT_MAX.saturating_sub(self.buf.len()) {
+                break;
+            }
+            self.output_char(oflag, iflag, c);
+            consumed += 1;
+        }
+        consumed
+    }
+
+    /// Whether the entire `data` slice fits into `buf` without blocking under `(oflag, iflag)`
+    /// (with `OLCUC` already excluded). Never mutates `self`.
+    fn can_fit_all(&self, data: &[u8]) -> bool {
+        let room = OUTPUT_MAX.saturating_sub(self.buf.len());
+        if self.oflag & OPOST == 0 {
+            return data.len() <= room;
+        }
+        let xtabs = self.oflag & TABDLY == XTABS;
+        if !xtabs && data.len().saturating_mul(2) <= room {
+            return true;
+        }
+        let mut need = 0usize;
+        let mut col = self.column;
+        let onlcr = self.oflag & ONLCR != 0;
+        let onlret = self.oflag & ONLRET != 0;
+        let onocr = self.oflag & ONOCR != 0;
+        let ocrnl = self.oflag & OCRNL != 0;
+        for &c in data {
+            let add = match c {
+                b'\n' => {
+                    if onlret || onlcr {
+                        col = 0;
+                    }
+                    if onlcr { 2 } else { 1 }
+                }
+                b'\r' => {
+                    if onocr && col == 0 {
+                        0
+                    } else {
+                        if !ocrnl || onlret {
+                            col = 0;
+                        }
+                        1
+                    }
+                }
+                b'\t' => {
+                    let spaces = 8 - col % 8;
+                    col += spaces;
+                    if xtabs { spaces } else { 1 }
+                }
+                b'\x08' => {
+                    col = col.saturating_sub(1);
+                    1
+                }
+                _ if !is_ctrl(c) => {
+                    if !Self::continuation(self.iflag, c) {
+                        col += 1;
+                    }
+                    1
+                }
+                _ => 1,
+            };
+            need += add;
+            if need > room {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn take_output_vec(&mut self, max: usize) -> Vec<u8> {
+        let n = max.min(self.buf.len());
+        self.taken += n as u64;
+        while self.background.front().is_some_and(|b| b.end <= self.taken) {
+            self.background.pop_front();
+        }
+        self.buf.drain(..n).collect()
+    }
+
+    fn take_output_into(&mut self, dst: &mut [u8]) -> usize {
+        let n = dst.len().min(self.buf.len());
+        if n == 0 {
+            return 0;
+        }
+        let (front, back) = self.buf.as_slices();
+        let first = n.min(front.len());
+        dst[..first].copy_from_slice(&front[..first]);
+        if n > first {
+            dst[first..n].copy_from_slice(&back[..n - first]);
+        }
+        self.buf.drain(..n);
+        self.taken += n as u64;
+        while self.background.front().is_some_and(|b| b.end <= self.taken) {
+            self.background.pop_front();
+        }
+        n
+    }
+
+    fn run_limit(&self, max: usize) -> (usize, bool) {
+        let (run, background) = match self.background.front() {
+            Some(b) if b.start <= self.taken => (b.end - self.taken, true),
+            Some(b) => (b.start - self.taken, false),
+            None => (u64::MAX, false),
+        };
+        (
+            max.min(usize::try_from(run).unwrap_or(usize::MAX)),
+            background,
+        )
+    }
+
+    #[cfg(test)]
+    fn take_output_run_vec(&mut self, max: usize) -> (Vec<u8>, bool) {
+        let (limit, background) = self.run_limit(max);
+        (self.take_output_vec(limit), background)
+    }
+
+    fn take_output_run_into(&mut self, dst: &mut [u8]) -> (usize, bool) {
+        let (limit, background) = self.run_limit(dst.len());
+        (self.take_output_into(&mut dst[..limit]), background)
+    }
+
+    fn clip_background(&mut self) {
+        let end = self.taken + self.buf.len() as u64;
+        self.background.retain_mut(|b| {
+            b.end = b.end.min(end);
+            b.start < b.end
+        });
+    }
+}
+
+impl TtyOutput {
+    fn new(termios: Termios, console: bool) -> Arc<Self> {
+        let host_wake = console
+            .then(|| Arc::new(Event::new().expect("cannot create an eventfd for the console")));
+        Arc::new(Self {
+            kernel_id: bkl_holder(),
+            host_wake,
+            state: Mutex::new(TtyOutputState::new(termios)),
+        })
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, TtyOutputState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn is_console(&self) -> bool {
+        self.host_wake.is_some()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock_state().buf.len()
+    }
+
+    pub(crate) fn mark_console_closed(&self) {
+        let wake = {
+            let mut st = self.lock_state();
+            st.console_closed = true;
+            st.force_host_wake(&self.host_wake)
+        };
+        if let Some(ev) = wake {
+            ev.signal();
+        }
+    }
+
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    pub(crate) fn wake_host(&self) {
+        let wake = self.lock_state().force_host_wake(&self.host_wake);
+        if let Some(ev) = wake {
+            ev.signal();
+        }
+    }
+
+    pub(crate) fn update_cached_meta(&self, epoch: u64, meta: CachedConsoleMeta) {
+        let mut st = self.lock_state();
+        st.meta_epoch = epoch;
+        st.cached_meta = Some(meta);
+    }
+
+    /// Lock-free host console read path used by `Machine::read_console*`. Copies directly into
+    /// `buf` and waits on `host_wake` without acquiring the BKL.
+    pub(crate) fn read_blocking(
+        &self,
+        buf: &mut [u8],
+        run_mode: bool,
+        need_meta: bool,
+        deadline: Option<Instant>,
+        meta_epoch: impl Fn() -> u64,
+        is_shutting_down: impl Fn() -> bool,
+    ) -> ConsoleDrain {
+        let mut waited = false;
+        loop {
+            let mut st = self.lock_state();
+            if waited {
+                st.host_waiters = st.host_waiters.saturating_sub(1);
+                st.host_signaled = false;
+                waited = false;
+            }
+            if crate::bug::host_call_armed() {
+                drop(st);
+                crate::bug::trap(crate::bug::Trap::HostCall, crate::bug::HOST);
+                continue;
+            }
+            if st.console_closed || is_shutting_down() {
+                return ConsoleDrain::Closed;
+            }
+            if !st.buf.is_empty() && !buf.is_empty() {
+                let (len, background) = if run_mode {
+                    st.take_output_run_into(buf)
+                } else {
+                    (st.take_output_into(buf), false)
+                };
+                let wake_guest = std::mem::take(&mut st.guest_waiting);
+                let meta = st.cached_meta_if_current(need_meta, &meta_epoch);
+                // If another host reader is also parked and unread bytes remain, wake it too.
+                let wake_other = if !st.buf.is_empty() {
+                    st.take_host_wake(&self.host_wake)
+                } else {
+                    None
+                };
+                drop(st);
+                if let Some(ev) = wake_other {
+                    ev.signal();
+                }
+                return ConsoleDrain::Data {
+                    len,
+                    background,
+                    meta,
+                    wake_guest,
+                };
+            }
+            if st.console_ended && st.buf.is_empty() {
+                let meta = st.cached_meta_if_current(need_meta, &meta_epoch);
+                let wake_other = st.force_host_wake(&self.host_wake);
+                drop(st);
+                if let Some(ev) = wake_other {
+                    ev.signal();
+                }
+                return ConsoleDrain::Eof { meta };
+            }
+            let remaining = match deadline {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return ConsoleDrain::Timeout;
+                    }
+                    Some(d - now)
+                }
+                None => None,
+            };
+            let Some(wake) = self.host_wake.as_ref() else {
+                return ConsoleDrain::Closed;
+            };
+            st.host_waiters += 1;
+            st.host_signaled = false;
+            drop(st);
+            let mut guard = HostWaitGuard(self, true);
+            let woke = wake.wait(remaining).unwrap_or(true);
+            if woke {
+                wake.clear();
+            }
+            guard.1 = false;
+            waited = true;
+        }
+    }
+
+    /// BKL-free foreground slave write used by `syscall::fast`. Never blocks while holding
+    /// `FastPipeGate`; falls back cleanly (`None`) on any contention, edge-case flag, background
+    /// writer, or buffer-full condition without mutating state.
+    pub(crate) fn try_fast_write(
+        &self,
+        gate: &FastPipeGate<'_>,
+        pgid: Tid,
+        born: u32,
+        data: &[u8],
+    ) -> Option<(usize, Option<Arc<Event>>)> {
+        if self.kernel_id == 0 || self.kernel_id != gate.kernel_id() || data.is_empty() {
+            return None;
+        }
+        let mut st = self.state.try_lock().ok()?;
+        if st.masters == 0
+            || st.hung_up
+            || st.slave_vhangup != born
+            || st.stopped
+            || st.echoes_pending
+            || st.fg.is_some_and(|fg| fg != pgid)
+            || st.oflag & OLCUC != 0
+            || !st.can_fit_all(data)
+        {
+            return None;
+        }
+        let (oflag, iflag) = (st.oflag, st.iflag);
+        let (consumed, produced) = st.write_output_inner(data, oflag, iflag);
+        debug_assert_eq!(consumed, data.len());
+        let sec = wall_ns().div_euclid(NS);
+        if st.fast_mtime_sec.is_none_or(|prev| (sec ^ prev) & !7 != 0) {
+            st.fast_mtime_sec = Some(sec);
+        }
+        let wake = if produced {
+            st.take_host_wake(&self.host_wake)
+        } else {
+            None
+        };
+        Some((consumed, wake))
+    }
+}
+
 /// A PTY pair.
 pub struct Tty {
     /// `/dev/pts/<index>`.
@@ -502,19 +1072,8 @@ pub struct Tty {
     raw: VecDeque<u8>,
     /// Echoes not written to the output yet ([`Echo`]).
     echoes: Vec<Echo>,
-    /// Output waiting for the master to read it.
-    output: VecDeque<u8>,
-    /// How many bytes of output the master has taken so far: where `output` starts in the stream
-    /// of everything written, which `background` counts in
-    taken: u64,
-    /// The parts of `output` written by a process group that was not in the foreground, for the
-    /// host console ([`Tty::take_output_run`])
-    background: VecDeque<std::ops::Range<u64>>,
-    /// The cursor column output processing follows (Linux's `ldata->column`), and the column the
-    /// canonical line being edited started at (`canon_column`): erasing a tab moves back by what
-    /// it took.
-    column: usize,
-    canon_column: usize,
+    /// Output queue, cursor column, background ranges and host-console wakeup channel.
+    output: Arc<TtyOutput>,
     /// The next character is entered literally (LNEXT).
     lnext: bool,
     /// An ECHOPRT erase (`\` and the erased characters) is open; the next character typed closes
@@ -568,24 +1127,34 @@ pub struct Tty {
     /// chmod can change them, and the change lasts until the terminal is closed.
     pub owner: (u32, u32),
     pub mode: u32,
-    /// How many times data arrived for input (read by the slave) and output (read by the master):
-    /// as on Linux, each arrival makes the reader's `EPOLLET` fire again.
+    /// Input arrivals (slave `EPOLLET`) and packet-status arrivals (added to `TtyOutput::arrivals`
+    /// for master `EPOLLET`).
     pub arrivals: [u64; 2],
     /// The access, modification and status change times of `/dev/pts/<index>` (nanoseconds): the
     /// idle time of w and who comes from the access time ([`Tty::touch`]).
     pub atime_ns: i64,
-    pub mtime_ns: i64,
+    mtime_ns: i64,
     pub ctime_ns: i64,
 }
 
 impl Tty {
     /// Creates a PTY pair with neither end open yet.
     pub fn new(index: u32) -> Tty {
+        Self::new_with_console(index, false)
+    }
+
+    /// Creates a host-console PTY pair with its own lock-free output wakeup channel.
+    pub(crate) fn new_console(index: u32) -> Tty {
+        Self::new_with_console(index, true)
+    }
+
+    fn new_with_console(index: u32, console: bool) -> Tty {
         let now = wall_ns();
         let fs = BOOT_PTS;
+        let termios = Termios::default();
         Tty {
             index,
-            termios: Termios::default(),
+            termios,
             // All 0, as for a terminal newly allocated by Linux; the console sets it separately
             // once created (`terminal::open`)
             winsize: Winsize {
@@ -600,11 +1169,7 @@ impl Tty {
             lines: VecDeque::new(),
             raw: VecDeque::new(),
             echoes: Vec::new(),
-            output: VecDeque::new(),
-            taken: 0,
-            background: VecDeque::new(),
-            column: 0,
-            canon_column: 0,
+            output: TtyOutput::new(termios, console),
             lnext: false,
             erasing: false,
             signals: Vec::new(),
@@ -630,6 +1195,74 @@ impl Tty {
             atime_ns: now,
             mtime_ns: now,
             ctime_ns: now,
+        }
+    }
+
+    fn lock_output(&self) -> MutexGuard<'_, TtyOutputState> {
+        self.output.lock_state()
+    }
+
+    pub(crate) fn output(&self) -> &Arc<TtyOutput> {
+        &self.output
+    }
+
+    pub(crate) fn fast_output_weak(&self) -> SyncWeak<TtyOutput> {
+        Arc::downgrade(&self.output)
+    }
+
+    pub(crate) fn is_console(&self) -> bool {
+        self.output.is_console()
+    }
+
+    /// Updates `self.fg` and mirrors it into [`TtyOutput`].
+    pub(crate) fn set_fg(&mut self, fg: Option<Tid>) {
+        self.fg = fg;
+        self.lock_output().fg = fg;
+    }
+
+    /// Updates `self.session` and `self.fg` and mirrors `fg` into [`TtyOutput`].
+    pub(crate) fn set_session_fg(&mut self, session: Option<Tid>, fg: Option<Tid>) {
+        self.session = session;
+        self.set_fg(fg);
+    }
+
+    /// Updates host-console `attached` state and wakes any host reader if the session has ended.
+    pub(crate) fn set_console_attached(&self, attached: bool) {
+        let wake = {
+            let mut st = self.lock_output();
+            st.console_attached = attached;
+            let ended = attached && st.slaves == 0;
+            let newly_ended = ended && !st.console_ended;
+            st.console_ended = ended;
+            if newly_ended {
+                st.force_host_wake(&self.output.host_wake)
+            } else {
+                None
+            }
+        };
+        if let Some(ev) = wake {
+            ev.signal();
+        }
+    }
+
+    /// Marks the terminal hung up and clears `session`/`fg`, mirroring to [`TtyOutput`].
+    pub(crate) fn mark_hung_up(&mut self) -> (Option<Tid>, Option<Tid>) {
+        self.hung_up = true;
+        let session = self.session.take();
+        let fg = self.fg.take();
+        let mut st = self.lock_output();
+        st.hung_up = true;
+        st.fg = None;
+        (session, fg)
+    }
+
+    /// Advances the `vhangup` generation for `master` or slave and mirrors slave `vhangup` to
+    /// [`TtyOutput`].
+    pub(crate) fn bump_vhangup(&mut self, master: bool) {
+        let side = master as usize;
+        self.vhangups[side] = self.vhangups[side].wrapping_add(1);
+        if !master {
+            self.lock_output().slave_vhangup = self.vhangups[0];
         }
     }
 
@@ -914,7 +1547,10 @@ impl Tty {
     fn signal_char(&mut self, sig: Signal, c: u8) {
         self.signals.push(sig);
         if !self.termios.l(NOFLSH) {
-            self.echoes.clear();
+            if !self.echoes.is_empty() {
+                self.echoes.clear();
+                self.lock_output().echoes_pending = false;
+            }
             self.clear_output();
             self.flush_input();
             self.report_flush(true, true);
@@ -1119,70 +1755,76 @@ impl Tty {
     }
 
     /// Writes the waiting echoes to the output unless output is stopped (Linux's
-    /// `process_echoes`).
-    fn commit_echoes(&mut self) {
+    /// `process_echoes`). Returns whether any output bytes were produced.
+    fn commit_echoes(&mut self) -> bool {
         // n_tty's echo buffer holds 4096 bytes and drops the oldest echoes when full
         if self.echoes.len() > ECHO_MAX {
             self.echoes.drain(..self.echoes.len() - ECHO_MAX);
         }
         if self.stopped || self.echoes.is_empty() {
-            return;
+            if !self.echoes.is_empty() {
+                self.lock_output().echoes_pending = true;
+            }
+            return false;
         }
         // __process_echoes: echoes go out only while the output queue has room for each whole;
         // the rest wait for the next commit
-        let mut done = 0;
-        while let Some(&echo) = self.echoes.get(done) {
-            let need = match echo {
-                Echo::Char(0xff) => 1,
-                Echo::Char(c) => self.processed_len(c),
-                Echo::Ctrl(_) => 2,
-                Echo::EraseTab { columns, after_tab } => {
-                    let columns = columns + if after_tab { 0 } else { self.canon_column };
-                    8 - columns % 8
-                }
-                Echo::SetCanonColumn | Echo::MoveBackColumn => 0,
-            };
-            if need > OUTPUT_MAX.saturating_sub(self.output.len()) {
-                break;
-            }
-            done += 1;
-            match echo {
-                Echo::Char(0xff) => {
-                    self.output.push_back(0xff);
-                    self.column += 1;
-                }
-                Echo::Char(c) => self.output_char(c),
-                Echo::Ctrl(c) => {
-                    self.output.extend([b'^', c ^ 0x40]);
-                    self.column += 2;
-                }
-                Echo::EraseTab { columns, after_tab } => {
-                    let columns = columns + if after_tab { 0 } else { self.canon_column };
-                    for _ in 0..8 - columns % 8 {
-                        self.output.push_back(b'\x08');
-                        self.column = self.column.saturating_sub(1);
+        let (oflag, iflag) = (self.termios.oflag, self.termios.iflag);
+        let (produced, wake) = {
+            let mut st = self.output.lock_state();
+            let before = st.buf.len();
+            let mut done = 0;
+            while let Some(&echo) = self.echoes.get(done) {
+                let need = match echo {
+                    Echo::Char(0xff) => 1,
+                    Echo::Char(c) => st.processed_len(oflag, c),
+                    Echo::Ctrl(_) => 2,
+                    Echo::EraseTab { columns, after_tab } => {
+                        let columns = columns + if after_tab { 0 } else { st.canon_column };
+                        8 - columns % 8
                     }
+                    Echo::SetCanonColumn | Echo::MoveBackColumn => 0,
+                };
+                if need > OUTPUT_MAX.saturating_sub(st.buf.len()) {
+                    break;
                 }
-                Echo::SetCanonColumn => self.canon_column = self.column,
-                Echo::MoveBackColumn => self.column = self.column.saturating_sub(1),
+                done += 1;
+                match echo {
+                    Echo::Char(0xff) => {
+                        st.buf.push_back(0xff);
+                        st.column += 1;
+                    }
+                    Echo::Char(c) => st.output_char(oflag, iflag, c),
+                    Echo::Ctrl(c) => {
+                        st.buf.extend([b'^', c ^ 0x40]);
+                        st.column += 2;
+                    }
+                    Echo::EraseTab { columns, after_tab } => {
+                        let columns = columns + if after_tab { 0 } else { st.canon_column };
+                        for _ in 0..8 - columns % 8 {
+                            st.buf.push_back(b'\x08');
+                            st.column = st.column.saturating_sub(1);
+                        }
+                    }
+                    Echo::SetCanonColumn => st.canon_column = st.column,
+                    Echo::MoveBackColumn => st.column = st.column.saturating_sub(1),
+                }
             }
+            self.echoes.drain(..done);
+            st.echoes_pending = !self.echoes.is_empty();
+            let produced = st.buf.len() != before;
+            let wake = if done > 0 {
+                st.arrivals += 1;
+                st.take_host_wake(&self.output.host_wake)
+            } else {
+                None
+            };
+            (produced, wake)
+        };
+        if let Some(ev) = wake {
+            ev.signal();
         }
-        self.echoes.drain(..done);
-        if done > 0 {
-            self.arrivals[1] += 1;
-        }
-    }
-
-    /// How many bytes output processing makes of `c` now ([`Tty::output_char`]).
-    fn processed_len(&self, c: u8) -> usize {
-        let t = self.termios;
-        match c {
-            _ if !t.o(OPOST) => 1,
-            b'\n' if t.o(ONLCR) => 2,
-            b'\r' if t.o(ONOCR) && self.column == 0 => 0,
-            b'\t' if t.oflag & TABDLY == XTABS => 8 - self.column % 8,
-            _ => 1,
-        }
+        produced
     }
 
     // ---- Slave reads ----
@@ -1245,121 +1887,86 @@ impl Tty {
 
     /// How many more bytes the output queue can take: none while output is stopped (Linux's
     /// `pty_write_room`).
+    #[cfg(test)]
     pub fn output_room(&self) -> usize {
         if self.stopped {
             return 0;
         }
-        OUTPUT_MAX.saturating_sub(self.output.len())
+        OUTPUT_MAX.saturating_sub(self.lock_output().buf.len())
+    }
+
+    /// Like [`Tty::output_room`], and atomically marks `guest_waiting` when the output queue is
+    /// full so a host console drain wakes `poll`/`epoll` waiters expecting `POLLOUT`.
+    pub(crate) fn output_room_watch(&self) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        let mut st = self.lock_output();
+        let room = OUTPUT_MAX.saturating_sub(st.buf.len());
+        if room == 0 {
+            st.guest_waiting = true;
+        }
+        room
     }
 
     /// Before a slave write's data: echoes still waiting for room go out first, as
     /// `n_tty_write` starts with `process_echoes`. Whether any output was added.
     pub fn echoes_before_write(&mut self) -> bool {
-        let before = self.output.len();
-        self.commit_echoes();
-        self.output.len() != before
+        if self.echoes.is_empty() || self.stopped {
+            return false;
+        }
+        self.commit_echoes()
     }
 
     /// A slave write: goes through output processing into the output queue while each byte's
     /// expanded output (e.g. `ONLCR` or `XTABS`) fits within [`OUTPUT_MAX`]. Returns how many
     /// input bytes were consumed.
     pub fn write_output(&mut self, data: &[u8]) -> usize {
-        if self.stopped {
-            return 0;
-        }
-        let before = self.output.len();
-        let mut consumed = 0;
-        for &c in data {
-            if self.processed_len(c) > OUTPUT_MAX.saturating_sub(self.output.len()) {
-                break;
-            }
-            self.output_char(c);
-            consumed += 1;
-        }
-        if self.output.len() > before {
-            self.arrivals[1] += 1;
-        }
-        consumed
+        self.write_output_with(data, false)
     }
 
     /// A slave write by a process group that is not the terminal's foreground one: as
     /// [`Tty::write_output`], and remembers which bytes of the output queue it added.
     pub fn write_background(&mut self, data: &[u8]) -> usize {
-        let from = self.taken + self.output.len() as u64;
-        let consumed = self.write_output(data);
-        let to = self.taken + self.output.len() as u64;
-        match self.background.back_mut() {
-            Some(last) if last.end == from => last.end = to,
-            _ if to > from => self.background.push_back(from..to),
-            _ => {}
+        self.write_output_with(data, true)
+    }
+
+    fn write_output_with(&mut self, data: &[u8], background: bool) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        let (oflag, iflag) = (self.termios.oflag, self.termios.iflag);
+        let (consumed, wake) = {
+            let mut st = self.lock_output();
+            let from = st.taken + st.buf.len() as u64;
+            let (consumed, produced) = st.write_output_inner(data, oflag, iflag);
+            if background {
+                let to = st.taken + st.buf.len() as u64;
+                match st.background.back_mut() {
+                    Some(last) if last.end == from => last.end = to,
+                    _ if to > from => st.background.push_back(from..to),
+                    _ => {}
+                }
+            }
+            if consumed < data.len() {
+                st.guest_waiting = true;
+            }
+            let wake = if produced {
+                st.take_host_wake(&self.output.host_wake)
+            } else {
+                None
+            };
+            (consumed, wake)
+        };
+        if let Some(ev) = wake {
+            ev.signal();
         }
         consumed
     }
 
-    /// One byte of output (Linux's `do_output_char`), following the cursor column: with OPOST, NL
-    /// becomes CR NL (ONLCR) and returns the carriage (ONLRET), CR is dropped at column 0 (ONOCR)
-    /// or becomes NL (OCRNL), tabs expand to spaces (XTABS), and other printable characters go
-    /// upper case (OLCUC); a UTF-8 continuation byte (IUTF8) takes no column, a control character
-    /// none. Without OPOST it goes out as it is.
-    fn output_char(&mut self, mut c: u8) {
-        let t = self.termios;
-        if !t.o(OPOST) {
-            self.output.push_back(c);
-            return;
-        }
-        match c {
-            b'\n' => {
-                if t.o(ONLRET) {
-                    self.column = 0;
-                }
-                if t.o(ONLCR) {
-                    self.column = 0;
-                    self.canon_column = 0;
-                    self.output.extend(b"\r\n");
-                    return;
-                }
-                self.canon_column = self.column;
-            }
-            b'\r' => {
-                if t.o(ONOCR) && self.column == 0 {
-                    return;
-                }
-                if t.o(OCRNL) {
-                    c = b'\n';
-                    if t.o(ONLRET) {
-                        self.column = 0;
-                        self.canon_column = 0;
-                    }
-                } else {
-                    self.column = 0;
-                    self.canon_column = 0;
-                }
-            }
-            b'\t' => {
-                let spaces = 8 - self.column % 8;
-                self.column += spaces;
-                if t.oflag & TABDLY == XTABS {
-                    self.output.extend(std::iter::repeat_n(b' ', spaces));
-                    return;
-                }
-            }
-            b'\x08' => self.column = self.column.saturating_sub(1),
-            _ if !is_ctrl(c) => {
-                if t.o(OLCUC) {
-                    c = to_upper(c);
-                }
-                if !self.continuation(c) {
-                    self.column += 1;
-                }
-            }
-            _ => {}
-        }
-        self.output.push_back(c);
-    }
-
     /// Whether `c` is a UTF-8 continuation byte, which IUTF8 treats as part of the character before.
     fn continuation(&self, c: u8) -> bool {
-        self.termios.i(IUTF8) && c & 0xc0 == 0x80
+        TtyOutputState::continuation(self.termios.iflag, c)
     }
 
     // ---- Master reads ----
@@ -1375,40 +1982,31 @@ impl Tty {
 
     /// Whether the master has output to read.
     pub fn has_output(&self) -> bool {
-        !self.output.is_empty()
+        !self.lock_output().buf.is_empty()
     }
 
     /// One master read: takes output.
     pub fn take_output(&mut self, max: usize) -> Vec<u8> {
-        let n = max.min(self.output.len());
-        self.taken += n as u64;
-        while self.background.front().is_some_and(|b| b.end <= self.taken) {
-            self.background.pop_front();
+        let mut st = self.lock_output();
+        let out = st.take_output_vec(max);
+        if !out.is_empty() {
+            st.guest_waiting = false;
         }
-        self.output.drain(..n).collect()
+        out
     }
 
     /// One read by the host console: takes output up to where its writer changes between the
     /// foreground process group (or the line discipline's echo) and another, and says whether
     /// another wrote it, so the app's terminal can tell a background job's output at the shell's
     /// prompt from the shell's own (the android/vtcore map).
+    #[cfg(test)]
     pub fn take_output_run(&mut self, max: usize) -> (Vec<u8>, bool) {
-        let (run, background) = match self.background.front() {
-            Some(b) if b.start <= self.taken => (b.end - self.taken, true),
-            Some(b) => (b.start - self.taken, false),
-            None => (u64::MAX, false),
-        };
-        let max = max.min(usize::try_from(run).unwrap_or(usize::MAX));
-        (self.take_output(max), background)
-    }
-
-    /// After output was dropped from the queue's end: forgets who wrote it.
-    fn clip_background(&mut self) {
-        let end = self.taken + self.output.len() as u64;
-        self.background.retain_mut(|b| {
-            b.end = b.end.min(end);
-            b.start < b.end
-        });
+        let mut st = self.lock_output();
+        let (out, background) = st.take_output_run_vec(max);
+        if !out.is_empty() {
+            st.guest_waiting = false;
+        }
+        (out, background)
     }
 
     // ---- ioctl helpers ----
@@ -1438,6 +2036,11 @@ impl Tty {
         }
         let (old, was) = (self.termios, self.canonical());
         self.termios = t;
+        {
+            let mut st = self.lock_output();
+            st.oflag = t.oflag;
+            st.iflag = t.iflag;
+        }
         if (old.lflag ^ t.lflag) & (ICANON | EXTPROC) != 0 {
             self.lnext = false;
             self.erasing = false;
@@ -1494,15 +2097,17 @@ impl Tty {
     /// TCOFLUSH on the slave (Linux's `pty_flush_buffer`): drops only the output the master side
     /// has not taken yet ([`PASSED_ON`]).
     pub fn flush_output(&mut self) {
-        self.output.truncate(PASSED_ON);
-        self.clip_background();
+        let mut st = self.lock_output();
+        st.buf.truncate(PASSED_ON);
+        st.clip_background();
     }
 
     /// TCIFLUSH on the master, a hangup of the master side and signal characters: all output the
     /// master has not read.
     pub fn clear_output(&mut self) {
-        self.output.clear();
-        self.clip_background();
+        let mut st = self.lock_output();
+        st.buf.clear();
+        st.clip_background();
     }
 
     /// In packet mode, reports a flush on the slave side (Linux's `n_tty_packet_mode_flush` for
@@ -1526,14 +2131,15 @@ impl Tty {
     pub fn start_output(&mut self) {
         if self.tco_stopped {
             self.tco_stopped = false;
-            self.start();
         }
+        self.start();
     }
 
     /// Stops the slave's output (^S, Linux's `__stop_tty`; `pty_stop` reports STOP).
     fn stop(&mut self) {
         if !self.stopped {
             self.stopped = true;
+            self.lock_output().stopped = true;
             self.report(pkt::STOP, pkt::START);
         }
     }
@@ -1544,6 +2150,7 @@ impl Tty {
     fn start(&mut self) {
         if self.stopped && !self.tco_stopped {
             self.stopped = false;
+            self.lock_output().stopped = false;
             self.report(pkt::START, pkt::STOP);
             self.commit_echoes();
         }
@@ -1554,21 +2161,38 @@ impl Tty {
     /// (reported in packet mode); while TCOOFF holds it the character is lost.
     pub fn send_xchar(&mut self, c: u8) {
         // A full output queue drops it (pty_write takes what fits)
-        if self.tco_stopped || self.output.len() >= OUTPUT_MAX {
+        if self.tco_stopped {
             return;
         }
+        let wake = {
+            let mut st = self.lock_output();
+            if st.buf.len() >= OUTPUT_MAX {
+                return;
+            }
+            st.buf.push_back(c);
+            st.arrivals += 1;
+            st.take_host_wake(&self.output.host_wake)
+        };
         if self.stopped {
             self.report(pkt::STOP, pkt::START);
         }
-        self.output.push_back(c);
-        self.arrivals[1] += 1;
+        if let Some(ev) = wake {
+            ev.signal();
+        }
     }
 
     /// TIOCSTI on the master: the byte is added to what the master reads (Linux's `tiocsti` feeds
     /// the master's own line discipline).
     pub fn inject_output(&mut self, c: u8) {
-        self.output.push_back(c);
-        self.arrivals[1] += 1;
+        let wake = {
+            let mut st = self.lock_output();
+            st.buf.push_back(c);
+            st.arrivals += 1;
+            st.take_host_wake(&self.output.host_wake)
+        };
+        if let Some(ev) = wake {
+            ev.signal();
+        }
     }
 
     /// In packet mode, records status `set` and removes `clear`, which makes the master's readers
@@ -1593,7 +2217,28 @@ impl Tty {
 
     /// Bytes taken by the master's line discipline (master FIONREAD excludes packet headers).
     pub fn master_readable_len(&self) -> usize {
-        self.output.len().min(PASSED_ON)
+        self.lock_output().buf.len().min(PASSED_ON)
+    }
+
+    /// Arrival counter for `EPOLLET` (`master`: output + packet status; slave: input).
+    pub fn arrivals_of(&self, master: bool) -> u64 {
+        if master {
+            self.arrivals[1] + self.lock_output().arrivals
+        } else {
+            self.arrivals[0]
+        }
+    }
+
+    /// Effective modification time of `/dev/pts/<index>`, folding in any coalesced 8-second
+    /// timestamp from BKL-free writes.
+    pub fn mtime_ns(&self) -> i64 {
+        fold_fast_mtime(self.mtime_ns, self.lock_output().fast_mtime_sec)
+    }
+
+    /// Explicitly sets `mtime_ns` (e.g. `utimensat`), discarding any earlier fast-write timestamp.
+    pub fn set_mtime_ns(&mut self, ns: i64) {
+        self.mtime_ns = ns;
+        self.lock_output().fast_mtime_sec = None;
     }
 
     /// Whether input is read line by line: canonical mode (ICANON) without EXTPROC, which hands
@@ -1614,6 +2259,10 @@ impl Tty {
     /// the exact moment would leak the rhythm of someone's typing.
     pub fn touch(&mut self, mtime: bool) {
         let sec = wall_ns().div_euclid(NS);
+        if mtime {
+            let fast = self.lock_output().fast_mtime_sec.take();
+            self.mtime_ns = fold_fast_mtime(self.mtime_ns, fast);
+        }
         let t = if mtime {
             &mut self.mtime_ns
         } else {
@@ -1665,6 +2314,15 @@ impl PtyEnd {
                 // After a reopen it can be hung up again (Linux's tty_open clears TTY_HUPPED)
                 t.hupped[0] = false;
             }
+            let (masters, slaves) = (t.masters, t.slaves);
+            {
+                let mut st = t.lock_output();
+                st.masters = masters;
+                st.slaves = slaves;
+                if !master {
+                    st.console_ended = false;
+                }
+            }
             t.vhangups[master as usize]
         };
         PtyEnd {
@@ -1695,7 +2353,7 @@ impl PtyEnd {
 
 impl Drop for PtyEnd {
     fn drop(&mut self) {
-        let closed = {
+        let (closed, wake) = {
             let mut t = self.tty.borrow_mut();
             if self.master {
                 t.masters -= 1;
@@ -1703,8 +2361,29 @@ impl Drop for PtyEnd {
                 t.slaves -= 1;
                 t.slave_closed = t.slaves == 0;
             }
-            self.master && t.masters == 0 && !t.hung_up
+            let (masters, slaves, hung_up) = (t.masters, t.slaves, t.hung_up);
+            let wake = {
+                let mut st = t.lock_output();
+                if self.master {
+                    st.masters = masters;
+                    None
+                } else {
+                    st.slaves = slaves;
+                    let ended = st.console_attached && slaves == 0;
+                    let newly_ended = ended && !st.console_ended;
+                    st.console_ended = ended;
+                    if newly_ended {
+                        st.force_host_wake(&t.output.host_wake)
+                    } else {
+                        None
+                    }
+                }
+            };
+            (self.master && masters == 0 && !hung_up, wake)
         };
+        if let Some(ev) = wake {
+            ev.signal();
+        }
         if closed {
             CLOSED.with_borrow_mut(|c| c.push(Rc::downgrade(&self.tty)));
         }
@@ -1720,6 +2399,12 @@ thread_local! {
     #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy false positive
     static CLOSED: std::cell::RefCell<Vec<Weak<RefCell<Tty>>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether this thread closed any terminal's last master since the last [`take_closed`].
+#[inline]
+pub(crate) fn has_closed() -> bool {
+    CLOSED.with_borrow(|c| !c.is_empty())
 }
 
 /// Takes the terminals whose last master this thread closed and which are not hung up yet
@@ -1740,6 +2425,17 @@ pub(crate) fn wall_ns() -> i64 {
     appine_hal::clock_gettime(0)
         .map(|(s, ns)| s * NS + ns)
         .unwrap_or(0)
+}
+
+/// Folds a coalesced 8-second fast-write second stamp into `mtime_ns`, preserving subseconds.
+fn fold_fast_mtime(mtime_ns: i64, fast_sec: Option<i64>) -> i64 {
+    if let Some(sec) = fast_sec
+        && (sec ^ mtime_ns.div_euclid(NS)) & !7 != 0
+    {
+        sec * NS + mtime_ns.rem_euclid(NS)
+    } else {
+        mtime_ns
+    }
 }
 
 /// A control character (the kernel's `iscntrl`): C0 and DEL. ECHOCTL shows them as `^X`, tab
@@ -2208,6 +2904,44 @@ mod tests {
     }
 
     #[test]
+    fn tcoon_restarts_xoff_stopped_output_and_tcooff_ignores_xon() {
+        let mut t = Tty::new(0);
+        t.packet = true;
+
+        // ^S stops output and defers echoes; TCOON (start_output) restarts it, emits
+        // TIOCPKT_START, and flushes deferred echoes.
+        t.write_input(b"\x13");
+        assert_eq!(t.output_room(), 0);
+        assert!(t.output.state.lock().unwrap().stopped);
+        assert_eq!(t.take_pktstatus(), Some(pkt::STOP));
+        t.write_input(b"hi");
+        assert!(!t.has_output());
+        t.start_output();
+        assert!(t.output_room() > 0);
+        assert!(!t.output.state.lock().unwrap().stopped);
+        assert_eq!(t.take_pktstatus(), Some(pkt::START));
+        assert_eq!(t.take_output(16), b"hi");
+        // Calling TCOON while already running is a no-op.
+        t.start_output();
+        assert_eq!(t.take_pktstatus(), None);
+
+        // TCOOFF + ^Q keeps output stopped and echoes deferred until TCOON.
+        t.stop_output();
+        assert_eq!(t.output_room(), 0);
+        assert!(t.output.state.lock().unwrap().stopped);
+        assert_eq!(t.take_pktstatus(), Some(pkt::STOP));
+        t.write_input(b"z\x11");
+        assert_eq!(t.output_room(), 0);
+        assert!(!t.has_output());
+        assert_eq!(t.take_pktstatus(), None);
+        t.start_output();
+        assert!(t.output_room() > 0);
+        assert!(!t.output.state.lock().unwrap().stopped);
+        assert_eq!(t.take_pktstatus(), Some(pkt::START));
+        assert_eq!(t.take_output(16), b"z");
+    }
+
+    #[test]
     fn utf8_erase_removes_whole_characters() {
         let mut t = Tty::new(0);
         let mut tio = t.termios;
@@ -2280,7 +3014,7 @@ mod tests {
         assert_eq!(t.write_output(b"\n"), 0);
         assert_eq!(t.output.len(), OUTPUT_MAX - 1);
         assert_eq!(t.write_output(b"x"), 1);
-        assert_eq!(t.output.len(), OUTPUT_MAX);
+        assert_eq!(t.output.state.lock().unwrap().buf.len(), OUTPUT_MAX);
 
         // XTABS: each '\t' from column 0 expands to 8 spaces, so at most OUTPUT_MAX / 8 tabs fit.
         t.clear_output();
@@ -2292,9 +3026,78 @@ mod tests {
         let tabs = vec![b'\t'; OUTPUT_MAX];
         let consumed = t.write_output(&tabs);
         assert_eq!(consumed, OUTPUT_MAX / 8);
-        assert_eq!(t.output.len(), OUTPUT_MAX);
+        assert_eq!(t.output.state.lock().unwrap().buf.len(), OUTPUT_MAX);
         t.take_output(7);
         assert_eq!(t.write_output(b"\t"), 0);
-        assert_eq!(t.output.len(), OUTPUT_MAX - 7);
+        assert_eq!(t.output.state.lock().unwrap().buf.len(), OUTPUT_MAX - 7);
+    }
+
+    #[test]
+    fn write_output_bulk_paths_match_byte_by_byte_output_char() {
+        // Reference implementation matching the original byte-by-byte loop.
+        fn write_reference(t: &mut Tty, data: &[u8]) -> usize {
+            if t.stopped {
+                return 0;
+            }
+            let (oflag, iflag) = (t.termios.oflag, t.termios.iflag);
+            let mut st = t.output.state.lock().unwrap();
+            let before = st.buf.len();
+            let consumed = st.write_output_bytewise(data, oflag, iflag);
+            if st.buf.len() > before {
+                st.arrivals += 1;
+            }
+            consumed
+        }
+
+        let payloads: &[&[u8]] = &[
+            b"",
+            b"plain printable ASCII run 0123456789 ~!@#$%^&*()",
+            b"line1\nline2\r\n\tindented\x08back\x1b[31mred\x1b[0m\x7f\x00end\n",
+            "hello 世界 naïve café\n\r\t🦀\n".as_bytes(),
+            b"\r\r\nabc\r\n",
+        ];
+        let oflags = [
+            0,
+            OPOST,
+            OPOST | ONLCR,
+            OPOST | ONLCR | ONLRET,
+            OPOST | ONLCR | OCRNL,
+            OPOST | ONLCR | ONOCR,
+            OPOST | ONLCR | XTABS,
+            OPOST | ONLCR | OLCUC,
+            OPOST | OCRNL | ONOCR | ONLRET | XTABS,
+            OPOST | ONLCR | OCRNL | ONOCR | ONLRET | XTABS | OLCUC,
+        ];
+        let iflags = [0, IUTF8];
+
+        for &oflag in &oflags {
+            for &iflag in &iflags {
+                for &prefill in &[0usize, OUTPUT_MAX - 10, OUTPUT_MAX - 1, OUTPUT_MAX] {
+                    for &init_col in &[0usize, 5] {
+                        for &payload in payloads {
+                            let mut fast = Tty::new(0);
+                            let mut slow = Tty::new(0);
+                            for t in [&mut fast, &mut slow] {
+                                t.termios.oflag = oflag;
+                                t.termios.iflag = iflag;
+                                let mut st = t.output.state.lock().unwrap();
+                                st.buf.extend(std::iter::repeat_n(b'A', prefill));
+                                st.column = init_col;
+                                st.canon_column = 3;
+                            }
+                            let c_fast = fast.write_output(payload);
+                            let c_slow = write_reference(&mut slow, payload);
+                            let fs = fast.output.state.lock().unwrap();
+                            let ss = slow.output.state.lock().unwrap();
+                            assert_eq!(
+                                (c_fast, fs.column, fs.canon_column, fs.arrivals, &fs.buf),
+                                (c_slow, ss.column, ss.canon_column, ss.arrivals, &ss.buf),
+                                "oflag={oflag:#o} iflag={iflag:#o} prefill={prefill} col={init_col}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

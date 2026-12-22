@@ -1,7 +1,7 @@
 package io.github.mthli.appine
 
 import android.content.Context
-import android.graphics.Color
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.text.TextUtils
 import android.util.TypedValue
@@ -20,6 +20,8 @@ import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.children
 import androidx.core.view.isVisible
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.progressindicator.LinearProgressIndicator
 
 /**
  * Builds the terminal screen after the activity applies its theme. Owns the view hierarchy,
@@ -33,14 +35,20 @@ internal class TerminalLayout(
     tabs: TabListView.Target,
     find: SearchBarView.Target,
     extraKeys: ExtraKeysView.Target,
-    enableNotifications: () -> Unit,
-    dismissNotificationPrompt: () -> Unit,
-    requestBatteryExemption: () -> Unit,
-    dismissBatteryPrompt: () -> Unit,
+    prompts: List<Prompt>,
 ) {
+    /** One dismissible permission banner stacked above the terminal. */
+    class Prompt(
+        @param:StringRes val message: Int,
+        @param:StringRes val dismissLabel: Int,
+        val isNeeded: () -> Boolean,
+        val onEnable: () -> Unit,
+        val onDismiss: () -> Unit,
+    )
+
     val screen = VtView(context, host).apply {
         setFontSize(fontSize)
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
     }
     private val status = TextView(context).apply {
         setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge)
@@ -48,6 +56,34 @@ internal class TerminalLayout(
         setPadding(context.dp(24), context.dp(24), context.dp(24), context.dp(24))
         gravity = Gravity.CENTER
         setText(R.string.starting)
+    }
+    private val statusProgress = LinearProgressIndicator(context).apply {
+        max = 100
+        isVisible = false
+    }
+    private val statusCancel = MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+        setText(R.string.backup_cancel)
+        setTextColor(context.themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+        strokeColor = ColorStateList.valueOf(context.themeColor(com.google.android.material.R.attr.colorOutlineVariant))
+        isVisible = false
+    }
+    private val statusBox = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(context.dp(24), 0, context.dp(24), 0)
+        addView(status, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(
+            statusProgress,
+            LinearLayout.LayoutParams(context.dp(220), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(16)
+            },
+        )
+        addView(
+            statusCancel,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(24)
+            },
+        )
     }
     /** The current tab's progress (OSC 9;4), along the top of the terminal. */
     val progressLine = ProgressLine(context)
@@ -58,27 +94,14 @@ internal class TerminalLayout(
     val searchBar = SearchBarView(context, find).apply { isVisible = false }
     val keys = ExtraKeysView(context, extraKeys)
 
-    val notificationPrompt = permissionPrompt(
-        context, R.string.notification_prompt, R.string.notification_prompt_dismiss,
-        enableNotifications, dismissNotificationPrompt,
-    )
-    val batteryPrompt = permissionPrompt(
-        context, R.string.battery_prompt, R.string.battery_prompt_dismiss,
-        requestBatteryExemption, dismissBatteryPrompt,
-    )
+    private val promptViews = prompts.map { it to permissionPrompt(context, it) }
 
-    private fun permissionPrompt(
-        context: Context,
-        @StringRes message: Int,
-        @StringRes dismissLabel: Int,
-        enable: () -> Unit,
-        dismiss: () -> Unit,
-    ) = LinearLayout(context).apply {
+    private fun permissionPrompt(context: Context, prompt: Prompt) = LinearLayout(context).apply {
         val rowHeight = context.dp(48)
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowHeight)
         isVisible = false
         orientation = LinearLayout.HORIZONTAL
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
         fun button(action: () -> Unit) = Button(context).apply {
             setTextColor(context.themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
@@ -98,13 +121,13 @@ internal class TerminalLayout(
                 action()
             }
         }
-        addView(button(enable).apply {
-            setText(message)
+        addView(button(prompt.onEnable).apply {
+            setText(prompt.message)
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             setPadding(context.dp(16), 0, context.dp(16), 0)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        addView(context.terminalIconButton(R.drawable.ic_close, dismissLabel) { dismiss() },
+        addView(context.terminalIconButton(R.drawable.ic_close, prompt.dismissLabel) { prompt.onDismiss() },
             LinearLayout.LayoutParams(rowHeight, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
@@ -174,17 +197,16 @@ internal class TerminalLayout(
             addView(searchBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         body = FrameLayout(context).apply {
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(context.terminalBackground())
             addView(screen)
-            addView(status)
+            addView(statusBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(progressLine, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.line(), Gravity.TOP))
         }
         content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             // Let the keys follow the IME beyond this column's bottom edge.
             clipChildren = false
-            addView(notificationPrompt)
-            addView(batteryPrompt)
+            for ((_, view) in promptViews) addView(view)
             addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(keys)
         }
@@ -196,20 +218,24 @@ internal class TerminalLayout(
         }
         root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(context.terminalBackground())
             // The extra keys are drawn in the IME's room while they follow it up (keysFollowIme)
             clipToPadding = false
             addView(bars, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(overlay, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
-        // Leave room for the system bars, the display cutout and the IME. In landscape the
-        // cutout can be at a side, over the terminal's first or last columns.
+        // Leave room for the system bars, the display cutout and the IME, plus the bottom
+        // mandatory gesture zone so the extra keys stay above the home/recents swipe strip.
+        // Only the bottom edge uses mandatorySystemGestures() so top gesture padding does not
+        // push the tab bar away from the status bar. In landscape the cutout can be at a side,
+        // over the terminal's first or last columns.
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val room = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
-                    WindowInsetsCompat.Type.ime(),
+                        WindowInsetsCompat.Type.ime(),
             )
-            v.setPadding(room.left, room.top, room.right, room.bottom)
+            val bottomGesture = insets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures()).bottom
+            v.setPadding(room.left, room.top, room.right, maxOf(room.bottom, bottomGesture))
             WindowInsetsCompat.CONSUMED
         }
         ViewCompat.setWindowInsetsAnimationCallback(root, keysFollowIme)
@@ -223,13 +249,17 @@ internal class TerminalLayout(
         tabBar.setTerminalBackgroundColor(color)
         searchBar.setTerminalBackgroundColor(color)
         keys.setTerminalBackgroundColor(color)
-        for (prompt in arrayOf(notificationPrompt, batteryPrompt)) {
+        for ((_, prompt) in promptViews) {
             prompt.setBackgroundColor(color)
             for (child in prompt.children) when (child) {
                 is Button -> child.setTextColor(child.terminalControlColor(selected = false, backgroundColor = color))
                 is ImageView -> child.imageTintList = child.terminalControlTint(color)
             }
         }
+    }
+
+    fun updatePrompts() {
+        for ((prompt, view) in promptViews) view.isVisible = prompt.isNeeded()
     }
 
     fun updateTabListControls() {
@@ -242,14 +272,39 @@ internal class TerminalLayout(
         tabBar.setListOpen(open)
     }
 
-    fun showStatus(text: String) {
+    fun showStatus(
+        text: String,
+        progressPercent: Int? = null,
+        onCancel: (() -> Unit)? = null,
+    ) {
         screen.visibility = View.INVISIBLE
-        status.visibility = View.VISIBLE
+        statusBox.visibility = View.VISIBLE
         status.text = text
+        if (progressPercent != null) {
+            statusProgress.isVisible = true
+            if (progressPercent in 0..100) {
+                statusProgress.isIndeterminate = false
+                statusProgress.setProgressCompat(progressPercent, false)
+            } else {
+                statusProgress.isIndeterminate = true
+            }
+        } else {
+            statusProgress.isVisible = false
+        }
+        if (onCancel != null) {
+            statusCancel.isVisible = true
+            statusCancel.setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onCancel()
+            }
+        } else {
+            statusCancel.isVisible = false
+            statusCancel.setOnClickListener(null)
+        }
     }
 
     fun showTerminal() {
-        status.visibility = View.GONE
+        statusBox.visibility = View.GONE
         screen.visibility = View.VISIBLE
     }
 }

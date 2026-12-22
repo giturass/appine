@@ -1,14 +1,12 @@
 //! Extended attributes (the kernel/xattr map): setxattr, getxattr, listxattr, removexattr, and the
 //! variants that act on the symlink itself (`l`) and on an fd (`f`).
 //!
-//! Extended attributes live in the inode store's database (the kernel/store map). Nodes of
-//! synthetic filesystems (/proc, /dev/pts) have no extended attributes, and files not in a
-//! filesystem, such as pipes and sockets, do not support them. Permissions are checked as in
-//! Linux's `xattr_permission` and commoncap's hooks ([`permission`]); program file capabilities,
-//! `security.capability`, are format-checked on write and converted on read by
-//! [`FileCaps::xattr_for_reader`]. Of `system.*` only the POSIX ACL attributes exist, as on ext4
-//! and tmpfs ([`change_acl`]): checked, kept with kernel IDs and shown in the reader's user
-//! namespace. Store-backed inodes use them for access checks and creation.
+//! Store-backed inodes keep extended attributes in the inode store. Overlay reads the visible
+//! inode and writes to the upper layer. FUSE forwards requests to its daemon.
+//! [`permission`] checks namespace access. Store-backed files validate nonempty
+//! `security.capability` values on write and convert them on read with [`FileCaps::xattr_for_reader`].
+//! They support two `system.*` attributes, the access and default POSIX ACLs. Stored ACLs use
+//! kernel IDs for access checks and inheritance. Reads translate IDs into the reader's namespace.
 
 use super::fs::{AT_FDCWD, attrib_at, attrib_fd, lookup_at};
 use super::{SysResult, inotify, read_path};
@@ -24,8 +22,8 @@ use crate::vfs::acl::{
 };
 use crate::vfs::store::{Ino, Stat, inode_flags, mode};
 
-const XATTR_CREATE: u32 = 1;
-const XATTR_REPLACE: u32 = 2;
+pub(super) const XATTR_CREATE: u32 = 1;
+pub(super) const XATTR_REPLACE: u32 = 2;
 /// Maximum name length.
 const XATTR_NAME_MAX: usize = 255;
 /// Maximum value length.
@@ -64,25 +62,30 @@ pub(super) fn setxattr(
     if name.starts_with(b"system.") {
         return change_acl(cx, target, node, &name, Some(&v));
     }
-    let ino = writable_ino(cx, node, &name)?;
     let vfs = cx.vfs()?;
-    let store = vfs.store();
-    let st = store.attrs(ino)?;
-    permission(cx, &st, &name, true)?;
-    // Program file capabilities: only v2 and v3 are accepted, CAP_SETFCAP is needed over the file
-    // (in the writer's namespace, with its owner and group mapped there), and the value is stored
-    // with the root of the writer's namespace (cap_convert_nscap). Linux skips empty values.
-    if name == XATTR_NAME_CAPS && size > 0 {
-        if !FileCaps::valid_xattr(&v) {
-            return Err(Errno::EINVAL);
-        }
-        let cred = cx.cred();
-        if !cred.capable_wrt(&st, cap::SETFCAP) {
-            return Err(Errno::EPERM);
-        }
-        v = FileCaps::xattr_to_store(&v, &cred)?;
+    if vfs.readonly(&node) {
+        return Err(Errno::EROFS);
     }
-    store.set_xattr(
+    let real = readable_ino(cx, &node, &name)?;
+    let st = vfs.store().attrs(real)?;
+    if st.flags & inode_flags::PROTECTED != 0 {
+        return Err(Errno::EPERM);
+    }
+    // Program file capabilities: non-empty values validate the header before CAP_SETFCAP
+    // (cap_convert_nscap -> EINVAL before EPERM), while empty values skip header conversion
+    // but still require CAP_SETFCAP over the inode in permission() before any overlay copy-up.
+    if name == XATTR_NAME_CAPS && !v.is_empty() && !FileCaps::valid_xattr(&v) {
+        return Err(Errno::EINVAL);
+    }
+    permission(cx, &st, &name, true)?;
+    if name == XATTR_NAME_CAPS && !v.is_empty() {
+        v = FileCaps::xattr_to_store(&v, &cx.cred())?;
+    }
+    let ino = match node {
+        Node::Overlay(_, o) => super::fs::copy_up(cx, &vfs, o, crate::vfs::overlay::CopyUp::All)?,
+        _ => real,
+    };
+    vfs.store().set_xattr(
         ino,
         &name,
         &v,
@@ -124,7 +127,7 @@ pub(super) fn getxattr(
             Errno::EOPNOTSUPP
         });
     }
-    let ino = readable_ino(cx, node, &name)?;
+    let ino = readable_ino(cx, &node, &name)?;
     let vfs = cx.vfs()?;
     let st = vfs.store().attrs(ino)?;
     // Only the ACL attributes exist under system.*, and symlinks have none (posix_acl_xattr_get)
@@ -204,27 +207,14 @@ pub(super) fn removexattr(cx: &mut Cx<'_>, target: Target, name: u64) -> SysResu
     let store = vfs.store();
     let st = store.attrs(ino)?;
     permission(cx, &st, &name, true)?;
-    // Removing program file capabilities needs CAP_SETFCAP over the file (cap_inode_removexattr)
-    if name == XATTR_NAME_CAPS && !cx.cred().capable_wrt(&st, cap::SETFCAP) {
-        return Err(Errno::EPERM);
-    }
     store.remove_xattr(ino, &name)?;
     attrib(cx, target, ino);
     Ok(0)
 }
 
-/// setxattr (`value` Some) or removexattr of a `system.*` attribute on a store or overlay node, as
-/// 6.1's `posix_acl_xattr_set` and `set_posix_acl` do on ext4 and tmpfs. A read-only mount gives
-/// EROFS, then immutable and append-only inodes give EPERM. For the remaining checks:
-/// names other than the two ACL attributes EOPNOTSUPP; a malformed ACL or one naming an ID
-/// unmapped in the caller's namespace EINVAL (`posix_acl_from_xattr`, an empty one counting as a
-/// removal); a symlink EOPNOTSUPP; a default ACL on anything but a directory EACCES (its removal
-/// succeeds); not being the owner or capable over it (`CAP_FOWNER`) EPERM; an invalid ACL
-/// EINVAL (`posix_acl_valid`). An access ACL that only restates the mode changes the mode, as a
-/// chmod would, and is not stored (`posix_acl_update_mode`); any other is stored with kernel IDs
-/// and its mask supplies the group mode bits. Removing an absent ACL succeeds on a store inode
-/// and gives ENODATA on a lower-only overlay inode. `XATTR_CREATE` and `XATTR_REPLACE` are ignored, as Linux's ACL handlers
-/// ignore them.
+/// Sets or removes a POSIX ACL on a store or overlay inode. Linux 6.12 treats an empty
+/// ACL as removal and ignores `XATTR_CREATE` and `XATTR_REPLACE` for ACLs. Access ACL
+/// permissions and the corresponding mode bits change in the same store transaction.
 fn change_acl(
     cx: &mut Cx<'_>,
     target: Target,
@@ -251,10 +241,7 @@ fn change_acl(
         return Err(Errno::EOPNOTSUPP);
     }
     let cred = cx.cred();
-    let acl = match value {
-        Some(v) => acl_from_user(v, &cred)?,
-        None => None,
-    };
+    let acl = acl_from_user(value.unwrap_or_default(), &cred)?;
     let shown = shown.ok_or(Errno::EOPNOTSUPP)?;
     if shown.kind() == mode::S_IFLNK {
         return Err(Errno::EOPNOTSUPP);
@@ -272,8 +259,19 @@ fn change_acl(
     if let Some(e) = &acl {
         acl_valid(e)?;
     }
-    // Removing a missing ACL from a lower-only file must leave it in the lower layer.
+    let tmpfs = super::fs::backing_tmpfs_dev(&vfs, &node).is_some();
+    // shmem updates the access mode even on removal. Overlay clears SGID before
+    // checking for a missing lower ACL. Direct ext4 removals preserve the mode.
+    let update_mode =
+        name == ACL_ACCESS && (acl.is_some() || tmpfs || matches!(node, Node::Overlay(..)));
+    let clear_sgid = |st: &Stat| {
+        update_mode
+            && st.mode & mode::S_ISGID != 0
+            && !cred.in_group(st.gid)
+            && !cred.capable_wrt(st, cap::FSETID)
+    };
     if acl.is_none()
+        && !clear_sgid(&shown)
         && let Node::Overlay(_, o) = node
         && vfs.overlay().node(o).upper.is_none()
     {
@@ -283,26 +281,29 @@ fn change_acl(
     let store = vfs.store();
     store.transaction(|s| {
         let mut keep = acl.as_deref();
-        if name == ACL_ACCESS {
+        let mut mode_changed = false;
+        if update_mode {
             let st = s.attrs(ino)?;
             let mut perm = st.mode;
             if let Some(entries) = keep {
                 perm = (perm & !0o777) | acl::mode_bits(entries);
                 keep = keep.filter(|e| acl::extended(e));
             }
-            if !cred.in_group(st.gid) && !cred.capable_wrt(&st, cap::FSETID) {
+            if clear_sgid(&st) {
                 perm &= !mode::S_ISGID;
             }
             if perm != st.mode {
                 s.set_mode(ino, perm)?;
+                mode_changed = true;
             }
         }
         if let Some(entries) = keep {
             s.set_xattr(ino, name, &acl_encode(entries), false, false)
         } else {
             match s.remove_xattr(ino, name) {
-                Ok(()) | Err(Errno::ENODATA) => Ok(()),
-                Err(e) => Err(e),
+                Err(Errno::ENODATA) if tmpfs && !mode_changed => s.touch_ctime(ino),
+                Err(Errno::ENODATA) => Ok(()),
+                result => result,
             }
         }
     })?;
@@ -315,11 +316,18 @@ fn is_acl(name: &[u8]) -> bool {
     name == ACL_ACCESS || name == ACL_DEFAULT
 }
 
-/// An ACL as the caller wrote it, its named users and groups taken from the caller's user
-/// namespace to kernel IDs (posix_acl_fix_xattr_from_user; an unmapped one EINVAL); None for an
-/// ACL without entries, which removes it.
+/// A zero-length value and a version-2 header with no entries both request removal.
+fn acl_value_entries(value: &[u8]) -> Result<Vec<AclEntry>, Errno> {
+    if value.is_empty() {
+        Ok(Vec::new())
+    } else {
+        acl_entries(value)
+    }
+}
+
+/// Maps named users and groups into kernel IDs. An unmapped ID gives EINVAL.
 fn acl_from_user(v: &[u8], cred: &Cred) -> Result<Option<Vec<AclEntry>>, Errno> {
-    let mut entries = acl_entries(v)?;
+    let mut entries = acl_value_entries(v)?;
     for e in &mut entries {
         e.2 = match e.0 {
             ACL_USER => cred.uid_in(e.2).ok_or(Errno::EINVAL)?,
@@ -346,6 +354,13 @@ fn fuse_change(
         return Err(Errno::EROFS);
     }
     super::fuse::xattr_permission(&vfs, &cx.cred(), id, name, true)?;
+    let value = match value {
+        Some((bytes, _)) if is_acl(name) => {
+            // An empty ACL uses FUSE_REMOVEXATTR. FUSE_SETXATTR for an ACL carries zero flags.
+            (!acl_value_entries(bytes)?.is_empty()).then_some((bytes, 0))
+        }
+        other => other,
+    };
     super::fuse::set_xattr(cx, &vfs, id, name, value)?;
     attrib(cx, target, crate::vfs::fuse::key(id));
     Ok(0)
@@ -396,18 +411,12 @@ fn writable_ino(cx: &Cx<'_>, node: Node, name: &[u8]) -> Result<Ino, Errno> {
     if vfs.readonly(&node) {
         return Err(Errno::EROFS);
     }
+    let real = readable_ino(cx, &node, name)?;
     if let Node::Overlay(_, o) = node {
-        let real = {
-            let ovl = vfs.overlay();
-            if ovl.is_private_xattr(o, name) {
-                return Err(Errno::EOPNOTSUPP);
-            }
-            ovl.node(o).real()
-        };
         permission(cx, &vfs.store().attrs(real)?, name, true)?;
         return super::fs::copy_up(cx, &vfs, o, crate::vfs::overlay::CopyUp::All);
     }
-    node.ino().ok_or(Errno::EOPNOTSUPP)
+    Ok(real)
 }
 
 /// Whether synthetic node `node` belongs to a filesystem with xattr handlers in Linux 6.1:
@@ -424,8 +433,8 @@ fn pseudo_has_xattr(node: &crate::pseudo::PseudoNode) -> bool {
 /// The inode whose attribute `name` is read: a store node's own, or the one behind an overlay
 /// node, whose overlay keeps the attributes with its private prefix to itself (EOPNOTSUPP, as
 /// 6.1's `ovl_own_xattr_get`).
-fn readable_ino(cx: &Cx<'_>, node: Node, name: &[u8]) -> Result<Ino, Errno> {
-    match node {
+fn readable_ino(cx: &Cx<'_>, node: &Node, name: &[u8]) -> Result<Ino, Errno> {
+    match *node {
         Node::Overlay(_, o) => {
             let vfs = cx.vfs()?;
             let ovl = vfs.overlay();
@@ -434,7 +443,7 @@ fn readable_ino(cx: &Cx<'_>, node: Node, name: &[u8]) -> Result<Ino, Errno> {
             }
             Ok(ovl.node(o).real())
         }
-        node => node.ino().ok_or(Errno::EOPNOTSUPP),
+        _ => node.ino().ok_or(Errno::EOPNOTSUPP),
     }
 }
 
@@ -445,8 +454,8 @@ fn readable_ino(cx: &Cx<'_>, node: Node, name: &[u8]) -> Result<Ino, Errno> {
 /// - `user.*` only on regular files and directories (otherwise writes are EPERM and reads
 ///   ENODATA); on a sticky directory only the owner may write; reads and writes need read and
 ///   write permission, respectively, on the file itself;
-/// - `security.*` writes need `CAP_SYS_ADMIN` (the caller checks `CAP_SETFCAP` for
-///   `security.capability`), reads are unrestricted;
+/// - `security.capability` writes and removals need `CAP_SETFCAP` over the inode (`capable_wrt`),
+///   other `security.*` writes need `CAP_SYS_ADMIN`, and reads are unrestricted;
 /// - `system.*` (the ACLs) needs the owner or `CAP_FOWNER` to write ([`change_acl`] checks it
 ///   first), reads are unrestricted.
 fn permission(cx: &Cx<'_>, st: &Stat, name: &[u8], write: bool) -> Result<(), Errno> {
@@ -472,11 +481,14 @@ fn permission(cx: &Cx<'_>, st: &Stat, name: &[u8], write: bool) -> Result<(), Er
         }
         return cred.permission(st, if write { MAY_WRITE } else { MAY_READ });
     }
-    if write
-        && name.starts_with(b"security.")
-        && name != XATTR_NAME_CAPS
-        && !cred.capable(cap::SYS_ADMIN)
-    {
+    if write && name == XATTR_NAME_CAPS {
+        return if cred.capable_wrt(st, cap::SETFCAP) {
+            Ok(())
+        } else {
+            Err(Errno::EPERM)
+        };
+    }
+    if write && name.starts_with(b"security.") && !cred.capable(cap::SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
     if write && name.starts_with(b"system.") && !cred.owns(st) {
@@ -513,13 +525,98 @@ fn reply(cx: &Cx<'_>, buf: u64, size: usize, data: &[u8]) -> SysResult {
 
 #[cfg(test)]
 mod tests {
-    use super::pseudo_has_xattr;
+    use super::{Target, getxattr, pseudo_has_xattr, removexattr, setxattr};
+    use crate::cred::{UserNs, XATTR_NAME_CAPS, cap};
+    use crate::errno::Errno;
+    use crate::kernel::Cx;
     use crate::pseudo::{NsKind, PseudoNode};
+    use crate::syscall::{
+        SysResult,
+        fs::tests::{with_guest, write_cstr},
+    };
+    use crate::uaccess::UserSlice;
+    use crate::vfs::{
+        Node, ROOT_MOUNT, Vfs, overlay,
+        store::{Ino, ROOT, inode_flags},
+    };
+
+    fn cap_v2() -> Vec<u8> {
+        let mut v = Vec::with_capacity(20);
+        for word in [0x0200_0001u32, 1 << cap::NET_RAW, 0, 0, 0] {
+            v.extend_from_slice(&word.to_le_bytes());
+        }
+        v
+    }
+
+    fn mount_overlay(vfs: &Vfs) -> (Ino, Ino) {
+        let store = vfs.store();
+        let lower = store.mkdir(ROOT, b"lower", 0o755, 0, 0).unwrap();
+        let upper = store.mkdir(ROOT, b"upper", 0o755, 0, 0).unwrap();
+        let merged = store.mkdir(ROOT, b"merged", 0o755, 0, 0).unwrap();
+        vfs.new_overlay(
+            (
+                Node::Store(ROOT_MOUNT, merged),
+                Some((Node::ROOT, b"merged".to_vec())),
+            ),
+            0,
+            b"overlay".to_vec(),
+            ((Some(upper), vec![lower]), (0, 0), Vec::new()),
+            overlay::Options::default(),
+        );
+        (lower, upper)
+    }
+
+    fn call_setxattr(
+        cx: &mut Cx<'_>,
+        addr: u64,
+        path: &[u8],
+        name: &[u8],
+        value: &[u8],
+    ) -> SysResult {
+        write_cstr(cx, addr, path);
+        write_cstr(cx, addr + 128, name);
+        if !value.is_empty() {
+            cx.mm()
+                .write(UserSlice::new(addr + 256, value.len()), value)
+                .unwrap();
+        }
+        setxattr(
+            cx,
+            Target::Path(addr, true),
+            addr + 128,
+            addr + 256,
+            value.len(),
+            0,
+        )
+    }
+
+    fn call_removexattr(cx: &mut Cx<'_>, addr: u64, path: &[u8], name: &[u8]) -> SysResult {
+        write_cstr(cx, addr, path);
+        write_cstr(cx, addr + 128, name);
+        removexattr(cx, Target::Path(addr, true), addr + 128)
+    }
+
+    fn call_getxattr(
+        cx: &mut Cx<'_>,
+        addr: u64,
+        path: &[u8],
+        name: &[u8],
+    ) -> Result<Vec<u8>, Errno> {
+        write_cstr(cx, addr, path);
+        write_cstr(cx, addr + 128, name);
+        let len = getxattr(cx, Target::Path(addr, true), addr + 128, addr + 256, 64)? as usize;
+        let mut out = vec![0u8; len];
+        cx.mm()
+            .read(UserSlice::new(addr + 256, len), &mut out)
+            .unwrap();
+        Ok(out)
+    }
 
     #[test]
     fn only_kernfs_nodes_have_xattr_handlers() {
         for node in [
-            PseudoNode::SysDevBlock(0),
+            PseudoNode::SysDevBlock(7, 0),
+            PseudoNode::SysDevBlock(8, 1),
             PseudoNode::SysBlock(0, b""),
             PseudoNode::SysBrif(1, 2),
             PseudoNode::Cgroup(1, b"", 1),
@@ -534,5 +631,145 @@ mod tests {
         ] {
             assert!(!pseudo_has_xattr(&node), "{node:?}");
         }
+    }
+
+    #[test]
+    fn unprivileged_security_capability_writes_and_removals_need_setfcap() {
+        with_guest(1000, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let (lower, upper) = mount_overlay(&vfs);
+            let store = vfs.store();
+            let tmp = store.lookup(ROOT, b"tmp").unwrap().unwrap();
+            let (store_ino, _) = store.create_file(tmp, b"file", 0o755, 1000, 1000).unwrap();
+            let (lower_ino, _) = store.create_file(lower, b"bin", 0o755, 1000, 1000).unwrap();
+            let caps = cap_v2();
+            store
+                .set_xattr(store_ino, XATTR_NAME_CAPS, &caps, false, false)
+                .unwrap();
+            store
+                .set_xattr(lower_ino, XATTR_NAME_CAPS, &caps, false, false)
+                .unwrap();
+
+            for path in [b"/tmp/file".as_slice(), b"/merged/bin".as_slice()] {
+                // Zero-length and valid writes as well as removals require CAP_SETFCAP.
+                assert_eq!(
+                    call_setxattr(cx, addr, path, XATTR_NAME_CAPS, b""),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(
+                    call_setxattr(cx, addr, path, XATTR_NAME_CAPS, &caps),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(
+                    call_removexattr(cx, addr, path, XATTR_NAME_CAPS),
+                    Err(Errno::EPERM)
+                );
+                // Invalid non-empty headers fail EINVAL before CAP_SETFCAP (cap_convert_nscap).
+                assert_eq!(
+                    call_setxattr(cx, addr, path, XATTR_NAME_CAPS, b"bad"),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(
+                    call_getxattr(cx, addr, path, XATTR_NAME_CAPS),
+                    Ok(caps.clone())
+                );
+            }
+            // None of the rejected operations may trigger overlay copy-up or corrupt stored caps.
+            assert_eq!(store.lookup(upper, b"bin").unwrap(), None);
+            assert_eq!(store.get_xattr(store_ino, XATTR_NAME_CAPS).unwrap(), caps);
+            assert_eq!(store.get_xattr(lower_ino, XATTR_NAME_CAPS).unwrap(), caps);
+        });
+    }
+
+    #[test]
+    fn privileged_security_capability_empty_and_invalid_values() {
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let (lower, upper) = mount_overlay(&vfs);
+            let store = vfs.store();
+            let tmp = store.lookup(ROOT, b"tmp").unwrap().unwrap();
+            let (store_ino, _) = store.create_file(tmp, b"file", 0o755, 0, 0).unwrap();
+            let (lower_ino, _) = store.create_file(lower, b"bin", 0o755, 0, 0).unwrap();
+            let caps = cap_v2();
+            store
+                .set_xattr(store_ino, XATTR_NAME_CAPS, &caps, false, false)
+                .unwrap();
+            store
+                .set_xattr(lower_ino, XATTR_NAME_CAPS, &caps, false, false)
+                .unwrap();
+
+            // Immutable/append-only inodes reject writes with EPERM before cap header validation
+            // and before overlay copy-up.
+            for (ino, path) in [
+                (store_ino, b"/tmp/file".as_slice()),
+                (lower_ino, b"/merged/bin"),
+            ] {
+                store.set_flags(ino, inode_flags::IMMUTABLE).unwrap();
+                assert_eq!(
+                    call_setxattr(cx, addr, path, XATTR_NAME_CAPS, b"bad"),
+                    Err(Errno::EPERM)
+                );
+                store.set_flags(ino, 0).unwrap();
+            }
+            assert_eq!(store.lookup(upper, b"bin").unwrap(), None);
+
+            // Invalid non-empty values return EINVAL without triggering overlay copy-up.
+            let v1 = [0x0100_0000u32, 1 << cap::NET_RAW, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            for path in [b"/tmp/file".as_slice(), b"/merged/bin".as_slice()] {
+                assert_eq!(
+                    call_setxattr(cx, addr, path, XATTR_NAME_CAPS, b"bad"),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(
+                    call_setxattr(cx, addr, path, XATTR_NAME_CAPS, &v1),
+                    Err(Errno::EINVAL)
+                );
+            }
+            assert_eq!(store.lookup(upper, b"bin").unwrap(), None);
+
+            // CAP_SETFCAP in a child userns where the inode's uid/gid are unmapped still gets EPERM.
+            let saved = cx.cred();
+            let mut ns_cred = saved.clone();
+            let child = UserNs::child(&saved.user_ns, 1000, true);
+            ns_cred.enter_user_ns(child);
+            cx.set_cred(ns_cred);
+            assert_eq!(
+                call_setxattr(cx, addr, b"/tmp/file", XATTR_NAME_CAPS, b""),
+                Err(Errno::EPERM)
+            );
+            assert_eq!(
+                call_setxattr(cx, addr, b"/merged/bin", XATTR_NAME_CAPS, b""),
+                Err(Errno::EPERM)
+            );
+            assert_eq!(store.lookup(upper, b"bin").unwrap(), None);
+            cx.set_cred(saved);
+
+            // With CAP_SETFCAP over the inode, Linux 6.12 skips cap_convert_nscap for size == 0
+            // and stores an empty xattr, which subsequently reads back as EINVAL.
+            assert_eq!(
+                call_setxattr(cx, addr, b"/tmp/file", XATTR_NAME_CAPS, b""),
+                Ok(0)
+            );
+            assert_eq!(store.get_xattr(store_ino, XATTR_NAME_CAPS).unwrap(), b"");
+            assert_eq!(
+                call_getxattr(cx, addr, b"/tmp/file", XATTR_NAME_CAPS),
+                Err(Errno::EINVAL)
+            );
+
+            assert_eq!(
+                call_setxattr(cx, addr, b"/merged/bin", XATTR_NAME_CAPS, b""),
+                Ok(0)
+            );
+            let copied = store.lookup(upper, b"bin").unwrap().unwrap();
+            assert_eq!(store.get_xattr(copied, XATTR_NAME_CAPS).unwrap(), b"");
+            assert_eq!(store.get_xattr(lower_ino, XATTR_NAME_CAPS).unwrap(), caps);
+            assert_eq!(
+                call_getxattr(cx, addr, b"/merged/bin", XATTR_NAME_CAPS),
+                Err(Errno::EINVAL)
+            );
+        });
     }
 }

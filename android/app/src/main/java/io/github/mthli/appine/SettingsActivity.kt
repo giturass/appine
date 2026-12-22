@@ -37,6 +37,10 @@ import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import android.provider.Settings as SystemSettings
 
@@ -76,6 +80,10 @@ internal class SettingsActivity : AppCompatActivity(), Privacy.Listener, Privacy
     override fun onLogExportAuthorized(authorization: Privacy.ExportAuthorization) {
         (supportFragmentManager.findFragmentById(R.id.content) as? SettingsFragment)?.exportLogs(authorization)
     }
+
+    override fun onBackupExportAuthorized(authorization: Privacy.ExportAuthorization) {
+        (supportFragmentManager.findFragmentById(R.id.content) as? SettingsFragment)?.onBackupExportAuthorized(authorization)
+    }
 }
 
 /**
@@ -89,8 +97,35 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private var service: TerminalService? = null
     private var insetsApplied = false
     private lateinit var distro: Preference
+    private lateinit var packageSource: Preference
+    private var sourceRequest = 0
+    private var sourceBusy = false
+    private var sourceLabel: Int? = null
     private lateinit var reset: Preference
+    private lateinit var exportBackup: Preference
+    private lateinit var importBackup: Preference
     private lateinit var account: ListPreference
+    private val backupPending by lazy { ViewModelProvider(this)[PendingBackupExport::class.java] }
+    private val createBackupDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { uri ->
+        if (!backupPending.consumeExportAuthorization()) return@registerForActivityResult
+        Privacy.deferNextUnlock(requireActivity())
+        if (uri == null) {
+            render()
+            return@registerForActivityResult
+        }
+        backupPending.pendingExportUri = uri
+        dispatchPendingBackup()
+    }
+    private val openBackupDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (!backupPending.consumeImportArm()) return@registerForActivityResult
+        Privacy.deferNextUnlock(requireActivity())
+        if (uri == null) {
+            render()
+            return@registerForActivityResult
+        }
+        backupPending.pendingImportUri = uri
+        dispatchPendingBackup()
+    }
 
     /**
      * The regular users in `/etc/passwd` ([Rootfs.regularAccounts]), read in the background each
@@ -101,6 +136,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private lateinit var tier: Preference
     private lateinit var gpu: SwitchPreferenceCompat
+    private lateinit var gui: SwitchPreferenceCompat
     private lateinit var export: Preference
     private var exporting = false
     private var exportGeneration = 0
@@ -116,20 +152,23 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             saveLogs(archive, uri)
         }
     }
-    private lateinit var batteryUsage: Preference
     private lateinit var notifications: Preference
     private lateinit var sharedStorage: Preference
-    private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+    private lateinit var batteryUsage: Preference
+    private lateinit var localNetwork: Preference
+    private val requestPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         updatePermissionActions()
     }
     private lateinit var runPolicy: ListPreference
     private lateinit var fileAccess: SwitchPreferenceCompat
     private lateinit var privacy: SwitchPreferenceCompat
     private lateinit var fillWide: SwitchPreferenceCompat
+    private lateinit var terminalTheme: ListPreference
     private lateinit var cursorStyle: ListPreference
     private lateinit var cursorBlink: SwitchPreferenceCompat
     private lateinit var volumeKeys: SwitchPreferenceCompat
     private lateinit var tabList: SwitchPreferenceCompat
+    private lateinit var englishKeyboard: SwitchPreferenceCompat
     private lateinit var licenses: Preference
 
     private val connection = object : ServiceConnection {
@@ -137,9 +176,11 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             val s = (binder as TerminalService.LocalBinder).service
             service = s
             s.addListener(this@SettingsFragment)
+            if (dispatchPendingBackup()) return
             render()
             onNotice()
             loadAccounts()
+            updateSources()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
@@ -151,6 +192,9 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
         distro = action(R.string.settings_distro) { onDistro() }
+        packageSource = action(R.string.settings_package_source) { updateSources(openPicker = true) }
+        exportBackup = action(R.string.settings_export_backup) { onExportBackup() }
+        importBackup = action(R.string.settings_import_backup) { onImportBackup() }
         reset = action(R.string.settings_reset) { onReset() }
         account = choice(R.string.settings_login) { s, value ->
             s.setLogin(value)
@@ -172,6 +216,16 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
                 false
             }
         }
+        gui = SwitchPreferenceCompat(requireContext()).configure(R.string.settings_gui).apply {
+            widgetLayoutResource = R.layout.preference_switch
+            setOnPreferenceChangeListener { _, value ->
+                val s = service ?: return@setOnPreferenceChangeListener false
+                if (s.machine == 0L || s.switching != null) return@setOnPreferenceChangeListener false
+                confirmGui(value as Boolean)
+                // Only the service's restart changes the saved value and switch state.
+                false
+            }
+        }
         export = action(R.string.settings_export_logs) {
             chooseLogExport()
         }.apply {
@@ -180,12 +234,15 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         }
         NotificationPermission.initialize(requireContext())
         notifications = action(R.string.settings_notifications) {
-            NotificationPermission.enable(requireActivity(), requestNotifications)
+            NotificationPermission.enable(requireActivity(), requestPermission)
         }.apply { setSummary(R.string.settings_notifications_summary) }
         batteryUsage = action(R.string.settings_battery_usage) {
             BatteryOptimization.openAppSettings(requireActivity())
         }.apply { setSummary(R.string.battery_prompt) }
         sharedStorage = action(R.string.settings_shared_storage) { openSharedStorageSettings() }
+        localNetwork = action(R.string.settings_local_network) {
+            LocalNetworkPermission.enable(requireActivity(), requestPermission)
+        }.apply { setSummary(R.string.settings_local_network_summary) }
         updatePermissionActions()
         runPolicy = choice(R.string.settings_run_policy) { s, value ->
             s.setRunPolicy(RunPolicy.entries.first { it.value == value })
@@ -209,6 +266,10 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             }
         }
         fillWide = toggle(R.string.settings_fill_wide, TerminalService::setFillWide)
+        terminalTheme = choice(R.string.settings_theme) { s, value -> s.setTerminalTheme(value) }.apply {
+            entries = THEME_LABELS.map { getString(it) }.toTypedArray()
+            entryValues = THEME_VALUES
+        }
         cursorStyle = choice(R.string.settings_cursor_style) { s, value -> s.setCursorStyle(value.toInt()) }.apply {
             entries = CURSOR_LABELS.map { getString(it) }.toTypedArray()
             entryValues = CURSOR_STYLES.map { it.toString() }.toTypedArray()
@@ -216,6 +277,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         cursorBlink = toggle(R.string.settings_cursor_blink, TerminalService::setCursorBlink)
         volumeKeys = toggle(R.string.settings_volume_keys, TerminalService::setVolumeKeysSwitchTabs)
         tabList = toggle(R.string.settings_show_tab_list, TerminalService::setShowTabList)
+        englishKeyboard = toggle(R.string.settings_english_keyboard, TerminalService::setEnglishKeyboard)
         // The license page includes the full text, copyright and warranty disclaimer.
         licenses = action(R.string.settings_licenses) {
             startActivity(Intent(requireContext(), LicensesActivity::class.java))
@@ -228,10 +290,10 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             summary = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
         }
 
-        group(R.string.settings_group_system, distro, account, reset)
-        group(R.string.settings_group_android, notifications, batteryUsage, runPolicy, privacy, sharedStorage, fileAccess)
-        group(R.string.settings_group_terminal, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys)
-        group(R.string.settings_group_debug, tier, gpu, export)
+        group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
+        group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, sharedStorage, fileAccess)
+        group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
+        group(R.string.settings_group_debug, tier, gui, gpu, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
         render()
     }
@@ -281,6 +343,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private fun updatePermissionActions() {
         notifications.isVisible = !NotificationPermission.enabled(requireContext())
         batteryUsage.isVisible = !BatteryOptimization.isExempt(requireContext())
+        localNetwork.isVisible = !LocalNetworkPermission.granted(requireContext())
         sharedStorage.setSummary(if (Environment.isExternalStorageManager()) R.string.shared_storage_on else R.string.shared_storage_off)
     }
 
@@ -314,6 +377,9 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         requireContext().unbindService(connection)
         service = null
         accountLoad++
+        sourceRequest++
+        sourceLabel = null
+        sourceBusy = false
         render()
         super.onStop()
     }
@@ -408,20 +474,22 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         isSingleLineTitle = false
         layoutResource = R.layout.settings_item
         val iconRes = when (title) {
-            R.string.settings_distro -> R.drawable.ic_settings_system
+            R.string.settings_distro, R.string.settings_package_source -> R.drawable.ic_settings_system
             R.string.settings_login -> R.drawable.ic_settings_account
             R.string.settings_reset -> R.drawable.ic_settings_reset
             R.string.settings_notifications -> R.drawable.ic_settings_notifications
             R.string.settings_battery_usage -> R.drawable.ic_settings_battery
+            R.string.settings_local_network -> R.drawable.ic_settings_link
             R.string.settings_run_policy -> R.drawable.ic_settings_run
             R.string.settings_privacy, R.string.settings_privacy_policy -> R.drawable.ic_lock
             R.string.settings_shared_storage, R.string.settings_file_access -> R.drawable.ic_settings_storage
-            R.string.settings_fill_wide -> R.drawable.ic_notification
+            R.string.settings_theme, R.string.settings_fill_wide, R.string.settings_english_keyboard -> R.drawable.ic_notification
             R.string.settings_cursor_style, R.string.settings_cursor_blink -> R.drawable.ic_settings_cursor
             R.string.settings_show_tab_list -> R.drawable.ic_settings_tabs
             R.string.settings_volume_keys -> R.drawable.ic_settings_volume
-            R.string.settings_tier, R.string.settings_gpu -> R.drawable.ic_settings_debug
-            R.string.settings_export_logs -> R.drawable.ic_settings_export
+            R.string.settings_tier, R.string.settings_gui, R.string.settings_gpu -> R.drawable.ic_settings_debug
+            R.string.settings_export_logs, R.string.settings_export_backup -> R.drawable.ic_settings_export
+            R.string.settings_import_backup -> R.drawable.ic_settings_storage
             R.string.settings_licenses -> R.drawable.ic_settings_license
             R.string.settings_telegram, R.string.settings_project, R.string.settings_version -> R.drawable.ic_settings_link
             else -> 0
@@ -521,18 +589,23 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     override fun onMachineReady(error: String?) {
         render()
         loadAccounts()
+        updateSources()
     }
 
     override fun onSettingsChanged() = render()
 
-    /** The download for a distro switch failed. */
+    /** A backup result (toast) or a failed distro switch (dialog). */
     override fun onNotice() {
         if (Privacy.locked(requireContext())) return
-        val text = service?.takeNotice() ?: return
-        MaterialAlertDialogBuilder(requireContext())
-            .setMessage(text)
-            .setPositiveButton(android.R.string.ok, null)
-            .showPrivate()
+        val notice = service?.takeNotice() ?: return
+        if (notice.toast) {
+            Toast.makeText(requireContext(), notice.text, Toast.LENGTH_LONG).show()
+        } else {
+            MaterialAlertDialogBuilder(requireContext())
+                .setMessage(notice.text)
+                .setPositiveButton(android.R.string.ok, null)
+                .showPrivate()
+        }
     }
 
     override fun onRestarting() = requireActivity().finish()
@@ -544,8 +617,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private fun render() {
         val s = service
         if (s == null) {
-            for (row in listOf(distro, reset, account, tier, gpu, runPolicy, fileAccess, privacy,
-                fillWide, cursorStyle, cursorBlink, volumeKeys, tabList)) row.isEnabled = false
+            for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, gui, runPolicy, fileAccess, privacy,
+                terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
             return
         }
         val running = s.machine != 0L
@@ -560,12 +633,20 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             },
             sw != null || s.canSwitch,
         )
+        val sourceSummary = when (val label = sourceLabel) {
+            null -> if (sourceBusy || !idle) "" else getString(R.string.mirror_read_failed)
+            else -> getString(label)
+        }
+        packageSource.set(sourceSummary, idle && !sourceBusy)
         // Reset is possible even when the start failed: it is the only way to recover a broken
         // store
+        exportBackup.set(getString(R.string.export_backup_summary), s.canExport && !backupPending.exportBusy)
+        importBackup.set(getString(R.string.import_backup_summary), s.canImport && !backupPending.importBusy)
         reset.set(getString(R.string.reset_summary), s.canSwitch)
         tier.set(getString(if (s.tier == 0) R.string.tier_0_summary else R.string.tier_1_summary), idle)
         val gpuSummary = if (running && s.gpu && !s.gpuAvailable) R.string.gpu_unavailable else R.string.gpu_summary
         gpu.set(getString(gpuSummary), idle, s.gpu)
+        gui.set(getString(R.string.gui_summary), idle, s.gui)
         account.entries = (listOf(getString(R.string.login_auto_choice), ConsolePty.LOGIN_ROOT) + accounts.map { it.name }).toTypedArray()
         account.entryValues = (listOf(ConsolePty.LOGIN_AUTO, ConsolePty.LOGIN_ROOT) + accounts.map { it.name }).toTypedArray()
         account.value = s.login
@@ -578,6 +659,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         privacy.set(getString(R.string.privacy_summary), true, privacyEnabled)
         fileAccess.set(getString(if (privacyEnabled) R.string.privacy_file_access else R.string.file_access_summary), !privacyEnabled, s.fileAccess)
         fillWide.set(getString(if (s.fillWide) R.string.fill_wide_on else R.string.fill_wide_off), true, s.fillWide)
+        terminalTheme.value = s.terminalTheme
+        terminalTheme.set(getString(THEME_LABELS[THEME_VALUES.indexOf(s.terminalTheme).coerceAtLeast(0)]), true)
         cursorStyle.value = s.cursorStyle.toString()
         cursorStyle.set(getString(CURSOR_LABELS[CURSOR_STYLES.indexOf(s.cursorStyle).coerceAtLeast(0)]), true)
         cursorBlink.set(getString(if (s.cursorBlink) R.string.cursor_blink_on else R.string.cursor_blink_off), true, s.cursorBlink)
@@ -587,6 +670,11 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             s.volumeKeysSwitchTabs,
         )
         tabList.set(getString(if (s.showTabList) R.string.tab_list_on else R.string.tab_list_off), true, s.showTabList)
+        englishKeyboard.set(
+            getString(if (s.englishKeyboard) R.string.english_keyboard_on else R.string.english_keyboard_off),
+            true,
+            s.englishKeyboard,
+        )
         allowStateRestoration()
     }
 
@@ -651,6 +739,73 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             .showPrivate()
     }
 
+    /** Serialize reads and selections across recreated pages, and ignore callbacks from old bindings. */
+    private fun updateSources(openPicker: Boolean = false, apply: (() -> Boolean)? = null) {
+        val s = service ?: return
+        val machine = s.machine
+        if (machine == 0L || s.switching != null) return
+        val context = requireContext().applicationContext
+        val installed = Rootfs.installed(context) ?: return
+        val activity = requireActivity()
+        val request = ++sourceRequest
+        sourceBusy = true
+        render()
+        sourceWorker.execute {
+            val notice = try {
+                if (apply?.invoke() == false) R.string.mirror_changed else null
+            } catch (_: IOException) {
+                R.string.mirror_write_failed
+            }
+            val current = try {
+                Rootfs.packageSources(machine, installed)
+            } catch (_: IOException) {
+                null
+            }
+            activity.runOnUiThread {
+                if (request != sourceRequest || service !== s || s.machine != machine) return@runOnUiThread
+                sourceBusy = false
+                sourceLabel = current?.let { it.mirror?.label ?: R.string.mirror_custom }
+                render()
+                if (!isResumed || !packageSource.isEnabled || Privacy.locked(context)) return@runOnUiThread
+                if (notice != null) Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
+                if (openPicker && current != null) chooseMirror(installed, machine, current)
+            }
+        }
+    }
+
+    private fun chooseMirror(distro: Rootfs.Distro, machine: Long, current: Rootfs.PackageSources) {
+        fun applySelection(selected: Rootfs.Mirror) {
+            if (service?.machine != machine || !packageSource.isEnabled || Privacy.locked(requireContext())) return
+            updateSources { Rootfs.applyMirror(machine, distro, selected, current) }
+        }
+
+        val mirrors = Rootfs.Mirror.entries
+        val labels = mirrors.map { getString(it.label) }.toTypedArray()
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.settings_package_source)
+            .setSingleChoiceItems(labels, current.mirror?.ordinal ?: -1) { dialog, i ->
+                dialog.dismiss()
+                val selected = mirrors[i]
+                if (selected == current.mirror) return@setSingleChoiceItems
+                if (current.mirror == null) {
+                    confirmMirror(distro, selected) { applySelection(selected) }
+                } else {
+                    applySelection(selected)
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    private fun confirmMirror(distro: Rootfs.Distro, mirror: Rootfs.Mirror, apply: () -> Unit) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.mirror_replace)
+            .setMessage(getString(R.string.mirror_replace_message, distro.sourcesPath, getString(mirror.label)))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ -> apply() }
+            .showPrivate()
+    }
+
     private fun onDistro() {
         val s = service ?: return
         s.switching?.let { sw ->
@@ -672,6 +827,77 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
+    }
+
+    private fun onExportBackup() {
+        val s = service ?: return
+        if (!s.canExport || Privacy.locked(requireContext())) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.export_backup_title)
+            .setMessage(R.string.export_backup_message)
+            .setPositiveButton(R.string.export_backup_confirm) { _, _ ->
+                Privacy.requestBackupExport(requireActivity())
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    internal fun onBackupExportAuthorized(authorization: Privacy.ExportAuthorization) {
+        if (!isResumed || !Privacy.canExport(requireContext(), authorization, Privacy.Purpose.EXPORT_BACKUP)) return
+        if (service?.canExport != true) return
+        val distroSlug = Rootfs.installed(requireContext())?.name?.lowercase(Locale.US) ?: "alpine"
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        val filename = "appine-$distroSlug-$stamp.tar.gz"
+        backupPending.armExport()
+        render()
+        try {
+            createBackupDocument.launch(filename)
+        } catch (_: ActivityNotFoundException) {
+            backupPending.consumeExportAuthorization()
+            render()
+            Toast.makeText(requireContext(), R.string.backup_picker_missing, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun onImportBackup() {
+        val s = service ?: return
+        if (!s.canImport || Privacy.locked(requireContext())) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.import_backup_title)
+            .setMessage(R.string.import_backup_message)
+            .setPositiveButton(R.string.import_backup_confirm) { _, _ ->
+                launchImportPicker()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    private fun launchImportPicker() {
+        if (service?.canImport != true || Privacy.locked(requireContext())) return
+        backupPending.armImport()
+        render()
+        try {
+            openBackupDocument.launch(BACKUP_IMPORT_MIME_TYPES)
+        } catch (_: ActivityNotFoundException) {
+            backupPending.consumeImportArm()
+            render()
+            Toast.makeText(requireContext(), R.string.backup_picker_missing, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun dispatchPendingBackup(): Boolean {
+        val s = service ?: return false
+        fun start(uri: Uri, action: (Uri) -> Boolean): Boolean {
+            if (action(uri)) {
+                requireActivity().finish()
+                return true
+            }
+            render()
+            return false
+        }
+        backupPending.takePendingExportUri()?.let { return start(it, s::startExport) }
+        backupPending.takePendingImportUri()?.let { return start(it, s::startImport) }
+        return false
     }
 
     /** When the very first import failed (no store), resets to Alpine, as on the first run. */
@@ -728,6 +954,15 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             .showPrivate()
     }
 
+    private fun confirmGui(enabled: Boolean) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.restart_title)
+            .setMessage(if (enabled) R.string.gui_enable_message else R.string.gui_disable_message)
+            .setPositiveButton(R.string.restart) { _, _ -> service?.setGui(enabled) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
     private fun onVersion() {
         val intent = Intent(Intent.ACTION_VIEW, PLAY_STORE_URL.toUri())
         try {
@@ -742,6 +977,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     }
 
     companion object {
+        private val sourceWorker = Executors.newSingleThreadExecutor { Thread(it, "appine-package-source") }
         private const val TELEGRAM_URL = "https://t.me/appinesh"
         private const val PROJECT_URL = "https://github.com/mthli/appine"
         private const val PRIVACY_POLICY_URL = "https://appine.sh/privacy"
@@ -751,6 +987,56 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         /** The cursor shapes offered, in order, and their names. */
         private val CURSOR_STYLES = intArrayOf(VtNative.CURSOR_BLOCK, VtNative.CURSOR_BAR, VtNative.CURSOR_UNDERLINE)
         private val CURSOR_LABELS = intArrayOf(R.string.cursor_block, R.string.cursor_bar, R.string.cursor_underline)
+
+        /** The terminal themes offered, in order, and their names. */
+        private val THEME_VALUES = arrayOf(Settings.THEME_SYSTEM, Settings.THEME_DARK, Settings.THEME_LIGHT)
+        private val THEME_LABELS = intArrayOf(R.string.theme_system, R.string.theme_dark, R.string.theme_light)
+
+        /** Broadened MIME types so Android file managers do not grey out `.tar.gz` archives. */
+        private val BACKUP_IMPORT_MIME_TYPES = arrayOf(
+            "application/gzip",
+            "application/x-gzip",
+            "application/x-compressed-tar",
+            "application/octet-stream",
+        )
+    }
+}
+
+/** Retains single-use backup picker tokens across configuration recreation, never process death. */
+internal class PendingBackupExport : ViewModel() {
+    var exportAuthorized = false
+        private set
+    var pendingExportUri: Uri? = null
+    var importArmed = false
+        private set
+    var pendingImportUri: Uri? = null
+
+    val exportBusy: Boolean get() = exportAuthorized || pendingExportUri != null
+    val importBusy: Boolean get() = importArmed || pendingImportUri != null
+
+    fun armExport() {
+        exportAuthorized = true
+        pendingExportUri = null
+    }
+
+    fun consumeExportAuthorization(): Boolean = exportAuthorized.also { exportAuthorized = false }
+
+    fun takePendingExportUri(): Uri? = pendingExportUri.also { pendingExportUri = null }
+
+    fun armImport() {
+        importArmed = true
+        pendingImportUri = null
+    }
+
+    fun consumeImportArm(): Boolean = importArmed.also { importArmed = false }
+
+    fun takePendingImportUri(): Uri? = pendingImportUri.also { pendingImportUri = null }
+
+    override fun onCleared() {
+        exportAuthorized = false
+        pendingExportUri = null
+        importArmed = false
+        pendingImportUri = null
     }
 }
 

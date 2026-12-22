@@ -1,5 +1,5 @@
 # docker-run-options: --privileged
-# Loop devices (Linux 6.1's drivers/block/loop.c and the block-device ioctls): loop-control,
+# Loop devices (Linux 6.12's drivers/block/loop.c and the block-device ioctls): loop-control,
 # binding with LOOP_SET_FD and LOOP_CONFIGURE, reads and writes through the device within its
 # size, lseek, offset and size limit, capacity, block size, read-only bindings, exclusive opens,
 # autoclear on the last close, loops over loops, and the errors of each. The native side is a
@@ -7,8 +7,7 @@
 # numbers and makes its own node for each device it gets from loop-control (a new device has no
 # node in the container's /dev). Left out because they depend on the host kernel's version or
 # backing filesystem: direct I/O, discard, BLKBSZGET, BLKPBSZGET, BLKSECTGET, BLKROTATIONAL and
-# the default read-ahead, and what a single opener sees after LOOP_CLR_FD (6.1 unbinds at once,
-# later kernels at the close).
+# the default read-ahead. With one opener LOOP_CLR_FD starts rundown until the final close.
 cd /tmp
 rm -rf loopt
 mkdir loopt
@@ -81,6 +80,14 @@ static void rc(const char *what, long r)
         printf("%s: %s\n", what, strerror(errno));
     else
         printf("%s: %ld\n", what, r);
+}
+
+static void expect_error(const char *what, long result, int expected)
+{
+    int ok = result == -1 && errno == expected;
+    rc(what, result);
+    if (!ok)
+        exit(1);
 }
 
 static int ctl;
@@ -168,18 +175,25 @@ static void sysfs(int index, const char *files)
 static void unbound(const char *what, const char *node)
 {
     struct loop_info64 info;
-    int r = 0;
     for (int i = 0; i < 50; i++) {
         int fd = open(node, O_RDONLY);
-        r = ioctl(fd, LOOP_GET_STATUS64, &info);
-        int e = errno;
-        close(fd);
-        errno = e;
-        if (r < 0)
-            break;
+        if (fd >= 0) {
+            int result = ioctl(fd, LOOP_GET_STATUS64, &info);
+            int error = errno;
+            close(fd);
+            if (result < 0) {
+                errno = error;
+                expect_error(what, result, ENXIO);
+                return;
+            }
+        } else if (errno != ENXIO) {
+            perror(what);
+            exit(1);
+        }
         usleep(20000);
     }
-    rc(what, r);
+    fprintf(stderr, "%s: device did not unbind\n", what);
+    exit(1);
 }
 
 static void fill(const char *path, size_t size)
@@ -294,8 +308,8 @@ int main(void)
     rc("set capacity", ioctl(a, LOOP_SET_CAPACITY, 0));
     sizes("after capacity", a);
     rc("block size 1000", ioctl(a, LOOP_SET_BLOCK_SIZE, 1000));
-    /* 8192 is left out: above the page size it is EINVAL in 6.1 and 6.8, while CI's newer kernel
-     * takes it (tests/guest/linux61.c checks 6.1's answer) */
+    /* 8192 is left out: above the page size it is EINVAL in 6.12, while CI's newer kernel
+     * takes it (tests/guest/linux612.c checks 6.12's answer) */
     rc("block size 1024", ioctl(a, LOOP_SET_BLOCK_SIZE, 1024));
     sizes("block size", a);
     sysfs(a_index, "queue/logical_block_size queue/minimum_io_size");
@@ -360,6 +374,28 @@ int main(void)
     unbound("after last close", "/tmp/loopt/a");
     sysfs(a_index, "size loop/offset");
 
+    /* The host's device manager may briefly open the device after binding.
+       With our fd held, retry clear until that opener leaves and rundown begins. */
+    b = get_dev("/tmp/loopt/b", O_RDWR, NULL);
+    rc("bind for rundown", ioctl(b, LOOP_SET_FD, back));
+    unsigned long long before = 0, during = 0;
+    ioctl(b, BLKGETSIZE64, &before);
+    for (int i = 0; i < 50; i++) {
+        if (ioctl(b, LOOP_CLR_FD, 0) < 0 || ioctl(b, LOOP_GET_STATUS64, &info) < 0)
+            break;
+        usleep(20000);
+    }
+    expect_error("rundown status", ioctl(b, LOOP_GET_STATUS64, &info), ENXIO);
+    expect_error("rundown clr", ioctl(b, LOOP_CLR_FD, 0), ENXIO);
+    expect_error("rundown bind", ioctl(b, LOOP_SET_FD, back), EBUSY);
+    expect_error("rundown pread", pread(b, buf, 1, 0), EIO);
+    expect_error("rundown open", open("/tmp/loopt/b", O_RDONLY), ENXIO);
+    rc("rundown capacity", ioctl(b, BLKGETSIZE64, &during));
+    if (during != before || before == 0) return 1;
+    puts("rundown size retained");
+    close(b);
+    unbound("rundown released", "/tmp/loopt/b");
+
     /* Read-only bindings and LOOP_CONFIGURE */
     int ro = open("/tmp/loopt/a", O_RDONLY);
     rc("set fd read-only", ioctl(ro, LOOP_SET_FD, back));
@@ -410,5 +446,5 @@ int main(void)
     return 0;
 }
 C
-gcc -O1 -o loopt/loop loopt/loop.c && ./loopt/loop
+gcc -O1 -o loopt/loop loopt/loop.c && ./loopt/loop || exit 1
 rm -rf loopt

@@ -17,33 +17,77 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cell::RefCell;
+use crate::errno::Errno;
 use crate::fd::{FdTable, FileKind, FileRef, OpenFile};
 use crate::kernel::{Kernel, request_wake_object, wake};
-use crate::net::{AF_UNIX, SOCK_DGRAM, Socket};
+use crate::net::{AF_UNIX, SOCK_DGRAM, SOCK_STREAM, Socket};
 use crate::vfs::store::Ino;
 
 pub const SOCK_SEQPACKET: i32 = 5;
 
-/// The most bytes buffered per direction, the same as Linux's default `SO_SNDBUF` (208 KiB).
+/// Default `SO_SNDBUF` (208 KiB, Linux's `net.core.wmem_default`).
 pub const CAPACITY: usize = 212_992;
 
-/// Maximum payload of a single datagram or seqpacket message (Linux's `sk_sndbuf - 32`).
-pub(crate) const DGRAM_MAX_LEN: usize = CAPACITY - 32;
+/// Linux 64-bit `sizeof(struct sk_buff)` + `sizeof(struct skb_shared_info)` overhead constants
+/// matching arm64 Linux 6.1/6.8 slab and page allocations.
+const SKB_HEAD_OVERHEAD: usize = 256;
+const SKB_SHINFO_OVERHEAD: usize = 320;
+const SKB_PAGE_SIZE: usize = 4096;
+/// Maximum linear head fitting in one 4 KiB page (`SKB_MAX_HEAD(0)` = 3776 B).
+const SKB_MAX_HEAD: usize = SKB_PAGE_SIZE - SKB_SHINFO_OVERHEAD;
+/// Maximum linear kmalloc payload for datagram/seqpacket skbs (`16 KiB - sizeof(skb_shared_info)`).
+const SKB_MAX_LINEAR_DGRAM: usize = 16_384 - SKB_SHINFO_OVERHEAD;
+/// Maximum payload per `SOCK_STREAM` chunk (`SKB_MAX_HEAD(0) + 8 * PAGE_SIZE` = 36,544 B,
+/// matching arm64 Linux's `unix_stream_sendmsg` paged chunking).
+const STREAM_MAX_CHUNK: usize = SKB_MAX_HEAD + 8 * SKB_PAGE_SIZE;
 
-/// Approximate Linux 64-bit `skb->truesize` for a queued AF_UNIX packet: every queued packet
-/// (including zero-length datagrams/seqpackets) charges at least 768 bytes, matching Linux's
-/// `sk_wmem_alloc` / `SIOCOUTQ` and preventing unbounded zero-byte floods.
+/// Linear skb truesize for arm64 kmalloc slab buckets (`kmalloc-512`..`kmalloc-16k`):
+/// `sizeof(sk_buff)` (256 B) + power-of-two slab holding `head_len + sizeof(skb_shared_info)` (320 B).
+fn linear_truesize(head_len: usize) -> usize {
+    let alloc = head_len
+        .saturating_add(SKB_SHINFO_OVERHEAD)
+        .next_power_of_two();
+    SKB_HEAD_OVERHEAD + alloc
+}
+
+/// Linux 64-bit `skb->truesize` for a queued `SOCK_DGRAM` / `SOCK_SEQPACKET` packet (and zero-byte
+/// packets): linear kmalloc buckets up to 16 KiB (`SKB_MAX_LINEAR_DGRAM`), then a 4 KiB linear
+/// head (4352 B) plus 4 KiB paged fragments.
 pub(crate) fn packet_truesize(len: usize) -> usize {
-    if len <= 128 {
-        768
-    } else if len <= 4096 {
-        256 + (len + 320).next_power_of_two()
+    if len <= SKB_MAX_LINEAR_DGRAM {
+        linear_truesize(len)
     } else {
-        len.next_multiple_of(4096).saturating_add(768)
+        linear_truesize(SKB_MAX_HEAD)
+            .saturating_add((len - SKB_MAX_HEAD).next_multiple_of(SKB_PAGE_SIZE))
     }
+}
+
+/// Linux 64-bit `skb->truesize` for one `SOCK_STREAM` chunk allocated by `unix_stream_sendmsg`:
+/// payloads up to `SKB_MAX_HEAD` (3776 B) use a linear kmalloc bucket; larger chunks spill
+/// `PAGE_ALIGN(len - SKB_MAX_HEAD)` into 4 KiB paged fragments and keep any remainder in a linear
+/// head (0 B head for `3777..=4096`).
+pub(crate) fn stream_truesize(len: usize) -> usize {
+    let paged = len
+        .saturating_sub(SKB_MAX_HEAD)
+        .next_multiple_of(SKB_PAGE_SIZE);
+    let head_len = len.saturating_sub(paged);
+    linear_truesize(head_len).saturating_add(paged)
+}
+
+/// Maximum payload per `SOCK_STREAM` chunk for a sender with send buffer `sndbuf`
+/// (Linux's `min((sk_sndbuf >> 1) - 64, STREAM_MAX_CHUNK)`).
+pub(crate) fn stream_chunk_limit(sndbuf: usize) -> usize {
+    (sndbuf >> 1).saturating_sub(64).clamp(1, STREAM_MAX_CHUNK)
+}
+
+/// Maximum single datagram or seqpacket payload for a sender with send buffer `sndbuf`
+/// (Linux's `sk_sndbuf - 32`).
+pub(crate) fn dgram_max_len(sndbuf: usize) -> usize {
+    sndbuf.saturating_sub(32)
 }
 
 /// Shared cell holding a socket's bound `sockaddr_un` bytes (empty while unbound) so packets and
@@ -51,26 +95,85 @@ pub(crate) fn packet_truesize(len: usize) -> usize {
 /// the sending `UnixSocket`.
 pub(crate) type AddrRef = Rc<RefCell<Vec<u8>>>;
 
-/// Shared sender state carried by queued packets: live bound address cell and `SIOCOUTQ`
-/// `truesize` counter, so packets resolve the sender's address at receive time and uncharge
-/// `SIOCOUTQ` on drop without retaining the sending `UnixSocket`.
+/// Shared sender state carried by queued packets: live bound address cell, `sk_wmem_alloc`
+/// (`outq`) / `sk_sndbuf` (`sndbuf`) accounting, and write-space arrival counter (`taken`).
+/// Packets resolve the sender's address at receive time and uncharge `outq` (waking blocked
+/// senders and `POLLOUT` waiters) on drop without retaining the sending `UnixSocket`.
 pub(crate) struct SenderState {
     pub addr: AddrRef,
+    pub stream: bool,
     pub outq: std::cell::Cell<usize>,
+    pub sndbuf: std::cell::Cell<usize>,
+    pub taken: std::cell::Cell<u64>,
 }
 
 impl SenderState {
-    fn new(addr: AddrRef) -> Rc<Self> {
+    fn new(addr: AddrRef, stream: bool) -> Rc<Self> {
         Rc::new(Self {
             addr,
+            stream,
             outq: std::cell::Cell::new(0),
+            sndbuf: std::cell::Cell::new(CAPACITY),
+            taken: std::cell::Cell::new(0),
         })
     }
 
-    /// Charges one packet and gives it a sender reference to release on dequeue or drop.
-    pub(crate) fn charge(self: &Rc<Self>, truesize: usize) -> Rc<Self> {
-        self.outq.set(self.outq.get() + truesize);
+    pub(crate) fn wake_object(&self) -> wake::Object {
+        wake::of_value(self)
+    }
+
+    pub(crate) fn sndbuf(&self) -> usize {
+        self.sndbuf.get()
+    }
+
+    /// Updates `SO_SNDBUF` and wakes any blocked senders or `POLLOUT` waiters when capacity grows.
+    pub(crate) fn set_sndbuf(&self, sndbuf: usize) {
+        let old = self.sndbuf.replace(sndbuf);
+        if sndbuf > old {
+            self.notify_write_space();
+        }
+    }
+
+    /// Computes `skb->truesize` for a packet of `len` payload bytes sent by this socket.
+    pub(crate) fn truesize(&self, len: usize) -> usize {
+        if self.stream {
+            stream_truesize(len)
+        } else {
+            packet_truesize(len)
+        }
+    }
+
+    /// Whether the sender has room to allocate another packet (Linux's `sk_wmem_alloc < sk_sndbuf`).
+    pub(crate) fn has_room(&self) -> bool {
+        self.outq.get() < self.sndbuf.get()
+    }
+
+    /// Linux's `unix_writable(sk)`: `(sk_wmem_alloc << 2) <= sk_sndbuf`, where `sk_wmem_alloc`
+    /// starts at 1 (so `(outq + 1) * 4 <= sndbuf`).
+    pub(crate) fn writable(&self) -> bool {
+        self.outq.get().saturating_add(1).saturating_mul(4) <= self.sndbuf.get()
+    }
+
+    /// Charges one packet of `len` payload bytes and returns a sender reference to release on
+    /// dequeue or drop.
+    pub(crate) fn charge(self: &Rc<Self>, len: usize) -> Rc<Self> {
+        self.outq
+            .set(self.outq.get().saturating_add(self.truesize(len)));
         self.clone()
+    }
+
+    /// Uncharges a consumed or dropped packet of `len` payload bytes and wakes waiting senders.
+    fn uncharge(&self, len: usize) {
+        self.outq
+            .set(self.outq.get().saturating_sub(self.truesize(len)));
+        self.notify_write_space();
+    }
+
+    fn notify_write_space(&self) {
+        if self.writable() {
+            self.taken.set(self.taken.get().wrapping_add(1));
+        }
+        request_wake_object(self.wake_object());
     }
 }
 
@@ -89,33 +192,85 @@ const POLLRDNORM: i16 = 0x040;
 const POLLWRNORM: i16 = 0x100;
 const POLLRDHUP: i16 = 0x2000;
 
-/// `struct ucred`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Ucred {
-    pub pid: i32,
+/// Process identity captured at listen, connect, socketpair or message enqueue.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerPid {
+    pub tgid: crate::kernel::Tid,
+    group: Weak<RefCell<crate::process::ThreadGroup>>,
+}
+
+impl PartialEq for PeerPid {
+    fn eq(&self, other: &Self) -> bool {
+        self.tgid == other.tgid && self.group.ptr_eq(&other.group)
+    }
+}
+
+impl Eq for PeerPid {}
+
+impl PeerPid {
+    /// A zombie still has a pidfd target until its parent reaps it.
+    pub fn file(&self, k: &Kernel) -> Result<FileRef, Errno> {
+        let pid = crate::fd::Pidfd::process(self.tgid, self.group.clone(), None);
+        pid.group(k).ok_or(Errno::EINVAL)?;
+        Ok(OpenFile::new(
+            FileKind::Pidfd(pid),
+            crate::fd::oflags::O_RDWR,
+        ))
+    }
+}
+
+/// Credentials in kernel IDs. The pid identity survives queueing and numeric PID reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ucred {
+    pub pid: PeerPid,
     pub uid: u32,
     pub gid: u32,
 }
 
 impl Ucred {
-    /// No SCM credentials were recorded. Invalid kernel IDs translate to the receiver's overflow IDs.
+    /// No SCM credentials were recorded.
     pub(crate) const UNSTAMPED: Self = Self {
-        pid: 0,
+        pid: PeerPid {
+            tgid: 0,
+            group: Weak::new(),
+        },
         uid: u32::MAX,
         gid: u32::MAX,
     };
 
-    /// The process with pid `pid` (global) and user ID and group ID `uid` and `gid` (kernel IDs:
-    /// the effective ones for `SO_PEERCRED`, the real or declared ones for `SCM_CREDENTIALS`).
-    pub fn of(pid: i32, uid: u32, gid: u32) -> Ucred {
-        Ucred { pid, uid, gid }
+    pub fn new(
+        tgid: i32,
+        group: &Rc<RefCell<crate::process::ThreadGroup>>,
+        uid: u32,
+        gid: u32,
+    ) -> Self {
+        Self {
+            pid: PeerPid {
+                tgid,
+                group: Rc::downgrade(group),
+            },
+            uid,
+            gid,
+        }
     }
 
-    pub fn encode(&self) -> [u8; 12] {
+    #[cfg(test)]
+    pub fn of(tgid: i32, uid: u32, gid: u32) -> Self {
+        Self {
+            pid: PeerPid {
+                tgid,
+                group: Weak::new(),
+            },
+            uid,
+            gid,
+        }
+    }
+
+    pub fn encode(&self, ns: &crate::pidns::PidNs, cred: &crate::cred::Cred) -> [u8; 12] {
         let mut b = [0u8; 12];
-        b[..4].copy_from_slice(&self.pid.to_le_bytes());
-        b[4..8].copy_from_slice(&self.uid.to_le_bytes());
-        b[8..].copy_from_slice(&self.gid.to_le_bytes());
+        b[..4].copy_from_slice(&ns.vnr(self.pid.tgid).unwrap_or(0).to_le_bytes());
+        b[4..8].copy_from_slice(&cred.uid_out(self.uid).to_le_bytes());
+        b[8..].copy_from_slice(&cred.gid_out(self.gid).to_le_bytes());
         b
     }
 }
@@ -133,11 +288,23 @@ pub(crate) enum Link {
         /// The process that called listen; it is the `SO_PEERCRED` connecting sides see.
         cred: Ucred,
     },
+    /// Host-backed listening endpoint (e.g. `/run/appine/wayland-0`).
+    HostListening {
+        backend: Arc<dyn crate::display::DisplayBackend>,
+        cred: Ucred,
+    },
     /// The two directions of a stream connection.
     Stream {
         rx: ChannelRef,
         tx: ChannelRef,
         peer_addr: AddrRef,
+    },
+    /// Stream connection bridged to a host [`crate::display::DisplayConnection`].
+    HostStream {
+        conn: Arc<dyn crate::display::DisplayConnection>,
+        peer_addr: AddrRef,
+        shut_rd: bool,
+        shut_wr: bool,
     },
     /// A datagram socket connected to the peer's receive queue.
     Dgram {
@@ -169,10 +336,11 @@ pub(crate) struct UnixSocket {
     /// The new network namespace it was created in, if any (abstract addresses are kept apart by
     /// it, and interface ioctls look at its lo).
     pub net: Option<Rc<crate::nsproxy::NetNs>>,
-    /// The generic `SOL_SOCKET` options it only records (buffer sizes among them: the capacity
-    /// stays [`CAPACITY`]).
+    /// The generic `SOL_SOCKET` options (`SO_SNDBUF` and `SO_RCVLOWAT` are enforced; `SO_RCVBUF`
+    /// and the remaining options are recorded only, matching Linux AF_UNIX).
     pub opts: crate::net::SockOpts,
-    /// Shared sender state carried by outgoing packets (bound address cell + `SIOCOUTQ` counter).
+    /// Shared sender state carried by outgoing packets (bound address cell, `SIOCOUTQ` /
+    /// `sk_wmem_alloc` counter, `SO_SNDBUF` cap, and write-space wake object).
     pub outq: Rc<SenderState>,
     /// Creator's filesystem UID (`sock_i_uid`).
     pub uid: u32,
@@ -186,12 +354,10 @@ impl UnixSocket {
     pub fn new(ty: i32) -> UnixSocket {
         let rx = ChannelRef::default();
         if ty == SOCK_DGRAM {
-            let mut r = rx.borrow_mut();
-            r.max_qlen = Some(MAX_DGRAM_QLEN);
-            r.packet_budget = true;
+            rx.borrow_mut().max_qlen = Some(MAX_DGRAM_QLEN);
         }
         let addr = Rc::new(RefCell::new(Vec::new()));
-        let outq = SenderState::new(addr.clone());
+        let outq = SenderState::new(addr.clone(), ty == SOCK_STREAM);
         UnixSocket {
             ty,
             addr,
@@ -305,8 +471,8 @@ impl UnixSocket {
                 peer_addr: a_addr,
             });
         } else {
-            let ab = Channel::connected(ty, false);
-            let ba = Channel::connected(ty, false);
+            let ab = Channel::connected(Pass::default());
+            let ba = Channel::connected(Pass::default());
             a.link = Link::Stream {
                 rx: ba.clone(),
                 tx: ab.clone(),
@@ -318,7 +484,7 @@ impl UnixSocket {
                 peer_addr: a_addr,
             };
         }
-        a.peer_cred = Some(cred);
+        a.peer_cred = Some(cred.clone());
         b.peer_cred = Some(cred);
         (a, b)
     }
@@ -331,9 +497,12 @@ impl UnixSocket {
         server_cred: Ucred,
         cred: Ucred,
     ) -> UnixSocket {
-        let down = Channel::connected(self.ty, self.rx.borrow().passcred);
+        let down = Channel::connected(self.rx.borrow().pass);
         // Linux records credentials for an unaccepted peer. accept installs the listener's setting.
-        let up = Channel::connected(self.ty, true);
+        let up = Channel::connected(Pass {
+            cred: true,
+            pidfd: false,
+        });
         let mut server = UnixSocket::new(self.ty);
         // As in Linux's unix_stream_connect, the new end is created in the connecting side's
         // network namespace
@@ -355,14 +524,54 @@ impl UnixSocket {
         server
     }
 
+    /// A host-backed listening `SOCK_STREAM` endpoint (e.g. `/run/appine/wayland-0`).
+    pub fn host_listener(
+        backend: Arc<dyn crate::display::DisplayBackend>,
+        path: &[u8],
+        cred: Ucred,
+    ) -> UnixSocket {
+        let mut s = UnixSocket::new(SOCK_STREAM);
+        let mut bound = unnamed();
+        bound.extend_from_slice(path);
+        bound.push(0);
+        *s.addr.borrow_mut() = bound;
+        s.link = Link::HostListening { backend, cred };
+        s
+    }
+
+    /// Connects a client stream socket to a host [`crate::display::DisplayConnection`].
+    pub fn connect_host_stream(
+        &mut self,
+        server_addr: &AddrRef,
+        server_cred: Ucred,
+        conn: Arc<dyn crate::display::DisplayConnection>,
+    ) {
+        self.link = Link::HostStream {
+            conn,
+            peer_addr: server_addr.clone(),
+            shut_rd: false,
+            shut_wr: false,
+        };
+        self.peer_cred = Some(server_cred);
+    }
+
+    /// Returns the host display connection when this socket is a [`Link::HostStream`].
+    pub fn host_stream(&self) -> Option<&Arc<dyn crate::display::DisplayConnection>> {
+        match &self.link {
+            Link::HostStream { conn, .. } => Some(conn),
+            _ => None,
+        }
+    }
+
     /// FIONREAD: for streams and seqpacket connections the buffered bytes, for datagrams the length
     /// of the next datagram; None on a listener.
     pub fn unread(&self) -> Option<usize> {
         // unix_inq_len: none on a listener (EINVAL), every byte queued on a stream or
         // seqpacket connection, the next datagram's length
         match &self.link {
-            Link::Listening { .. } => None,
+            Link::Listening { .. } | Link::HostListening { .. } => None,
             Link::Stream { rx, .. } => Some(rx.borrow().bytes),
+            Link::HostStream { conn, .. } => Some(conn.unread()),
             _ => Some(self.rx.borrow().packets.front().map_or(0, |p| p.data.len())),
         }
     }
@@ -385,55 +594,45 @@ impl UnixSocket {
                     POLLIN | POLLRDNORM
                 }
             }
+            Link::HostListening { .. } => 0,
             Link::Stream { rx, tx, .. } => {
-                let (r, t) = (rx.borrow(), tx.borrow());
-                let mut ev = 0;
-                if !r.packets.is_empty() {
-                    ev |= POLLIN | POLLRDNORM;
+                let t = tx.borrow();
+                let mut ev = rx.borrow().readiness(t.eof || t.closed);
+                // Linux's unix_poll: writable when sender's sk_wmem_alloc is within sk_sndbuf/4.
+                // On peer close, the peer discards its receive queue so outq drops to 0.
+                if self.outq.writable() {
+                    ev |= POLLOUT | POLLWRNORM;
                 }
-                // The peer closed with data it had not read (unix_poll's sk_err)
-                if r.reset {
-                    ev |= POLLERR;
-                }
-                if r.eof {
+                ev
+            }
+            Link::HostStream {
+                conn,
+                shut_rd,
+                shut_wr,
+                ..
+            } => {
+                let mut ev = conn.readiness();
+                if *shut_rd {
                     ev |= POLLIN | POLLRDNORM | POLLRDHUP;
-                    if t.eof || t.closed {
+                    if *shut_wr {
                         ev |= POLLHUP;
                     }
-                }
-                // Report writable also when the peer has closed, so the writer can get EPIPE
-                if t.writable() || t.closed {
-                    ev |= POLLOUT | POLLWRNORM;
                 }
                 ev
             }
             Link::None if self.ty != SOCK_DGRAM => POLLOUT | POLLWRNORM | POLLHUP,
             Link::None | Link::Dgram { .. } => {
-                let r = self.rx.borrow();
-                let mut ev = 0;
-                if !r.packets.is_empty() {
-                    ev |= POLLIN | POLLRDNORM;
-                }
-                if r.reset {
-                    ev |= POLLERR;
-                }
-                if r.eof {
-                    ev |= POLLIN | POLLRDNORM | POLLRDHUP;
-                    // Both directions shut down (unix_dgram_poll's SHUTDOWN_MASK)
-                    if self.shut_wr {
-                        ev |= POLLHUP;
-                    }
-                }
-                // unix_dgram_poll: also not writable while a peer that is not connected back to
-                // this socket holds more datagrams than its limit
-                let peer_full = match &self.link {
-                    Link::Dgram { tx, .. } => tx.upgrade().is_some_and(|c| {
-                        let c = c.borrow();
-                        !c.writable() || c.holds_back(&Rc::downgrade(&self.rx))
-                    }),
-                    _ => false,
-                };
-                if !peer_full {
+                let mut ev = self.rx.borrow().readiness(self.shut_wr);
+                // unix_dgram_poll: check sender's unix_writable(sk), and when connected to a peer
+                // not connected back to this socket, also unix_recvq_full(other).
+                let writable = self.outq.writable()
+                    && match &self.link {
+                        Link::Dgram { tx, .. } => tx
+                            .upgrade()
+                            .is_none_or(|c| !c.borrow().holds_back(&Rc::downgrade(&self.rx))),
+                        _ => true,
+                    };
+                if writable {
                     ev |= POLLOUT | POLLWRNORM;
                 }
                 ev
@@ -443,10 +642,12 @@ impl UnixSocket {
 
     /// The wake objects poll and epoll register when waiting on it: its own receive queue
     /// (messages of a datagram socket; while listening, an incoming connection and accept taking
-    /// one also request a wake of it), both directions of a stream connection, and for a connected
-    /// datagram socket the peer's receive queue (whether it has room).
+    /// one also request a wake of it), its own sender state (write-space drains and `SO_SNDBUF`
+    /// increases), both directions of a stream connection, and for a connected datagram socket the
+    /// peer's receive queue (`max_dgram_qlen`).
     pub fn wake_objects(&self, out: &mut Vec<wake::Object>) {
         out.push(wake::of(&self.rx));
+        out.push(self.outq.wake_object());
         match &self.link {
             Link::Stream { rx, tx, .. } => {
                 out.push(wake::of(rx));
@@ -457,28 +658,33 @@ impl UnixSocket {
                     out.push(wake::of(&c));
                 }
             }
-            Link::None | Link::Listening { .. } => {}
+            Link::None
+            | Link::Listening { .. }
+            | Link::HostListening { .. }
+            | Link::HostStream { .. } => {}
         }
     }
 
     /// How many events have arrived in each of the read and write directions (`syscall::poll`'s
     /// data generations).
     pub fn arrivals(&self) -> [u64; 2] {
+        let out = self.outq.taken.get();
         match &self.link {
-            Link::Listening { .. } => [self.connections, 0],
-            Link::Stream { rx, tx, .. } => [rx.borrow().arrivals, tx.borrow().taken],
+            Link::Listening { .. } | Link::HostListening { .. } => [self.connections, 0],
+            Link::Stream { rx, .. } => [rx.borrow().arrivals, out],
+            Link::HostStream { conn, .. } => conn.wake_gen(),
             Link::Dgram { tx, .. } => [
                 self.rx.borrow().arrivals,
-                tx.upgrade().map_or(0, |c| c.borrow().taken),
+                out.wrapping_add(tx.upgrade().map_or(0, |c| c.borrow().taken)),
             ],
-            Link::None => [self.rx.borrow().arrivals, 0],
+            Link::None => [self.rx.borrow().arrivals, out],
         }
     }
 
     /// shutdown(2): `how` is SHUT_RD(0), SHUT_WR(1) or SHUT_RDWR(2).
     pub fn shutdown(&mut self, how: i32) {
         let (rd, wr) = (how != 1, how != 0);
-        match &self.link {
+        match &mut self.link {
             Link::Stream { rx, tx, .. } => {
                 if rd {
                     let mut r = rx.borrow_mut();
@@ -488,6 +694,16 @@ impl UnixSocket {
                 if wr {
                     tx.borrow_mut().eof = true;
                 }
+            }
+            Link::HostStream {
+                conn,
+                shut_rd,
+                shut_wr,
+                ..
+            } => {
+                *shut_rd |= rd;
+                *shut_wr |= wr;
+                conn.shutdown_dir(rd, wr);
             }
             _ => {
                 if rd {
@@ -521,10 +737,10 @@ impl UnixSocket {
     /// The peer's address, None when not connected.
     pub fn peer_name(&self) -> Option<Vec<u8>> {
         match &self.link {
-            Link::Stream { peer_addr, .. } | Link::Dgram { peer_addr, .. } => {
-                Some(socket_name(peer_addr))
-            }
-            Link::None | Link::Listening { .. } => None,
+            Link::Stream { peer_addr, .. }
+            | Link::HostStream { peer_addr, .. }
+            | Link::Dgram { peer_addr, .. } => Some(socket_name(peer_addr)),
+            Link::None | Link::Listening { .. } | Link::HostListening { .. } => None,
         }
     }
 }
@@ -537,6 +753,9 @@ impl Drop for UnixSocket {
     /// report `ECONNRESET` (Linux's `unix_release_sock`).
     fn drop(&mut self) {
         self.wake();
+        if let Link::HostStream { conn, .. } = &self.link {
+            conn.close();
+        }
         let had_pending =
             matches!(&self.link, Link::Listening { pending, .. } if !pending.is_empty());
         let stale = match &self.link {
@@ -660,26 +879,22 @@ impl Packet {
         self.data.len() - self.off
     }
 
-    fn truesize(&self) -> usize {
-        packet_truesize(self.data.len())
-    }
-
     fn sender_addr(&self) -> Vec<u8> {
         self.outq
             .as_ref()
             .map_or_else(|| self.from.clone(), |s| s.addr.borrow().clone())
     }
 
-    fn uncharge(&mut self, n: usize) {
+    fn uncharge(&mut self) {
         if let Some(s) = self.outq.take() {
-            s.outq.set(s.outq.get().saturating_sub(n));
+            s.uncharge(self.data.len());
         }
     }
 }
 
 impl Drop for Packet {
     fn drop(&mut self) {
-        self.uncharge(self.truesize());
+        self.uncharge();
     }
 }
 
@@ -693,19 +908,27 @@ pub(crate) struct Received {
     pub from: Vec<u8>,
 }
 
+/// Ancillary data requested by the receiving socket. Either option enables sender stamping.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pass {
+    pub cred: bool,
+    pub pidfd: bool,
+}
+
+impl Pass {
+    pub fn wants_stamp(self) -> bool {
+        self.cred || self.pidfd
+    }
+}
+
 /// The messages buffered in one direction.
 #[derive(Default)]
 pub(crate) struct Channel {
-    /// The receiving socket's SO_PASSCRED flag, also set while a connection is awaiting accept.
-    pub passcred: bool,
+    /// An embryo requests a stamp until accept installs the listener's options.
+    pub pass: Pass,
     pub packets: VecDeque<Packet>,
     /// Payload bytes not yet read (`FIONREAD`).
     pub bytes: usize,
-    /// Total `truesize` of packets currently queued (`sk_wmem_alloc` equivalent for packet room).
-    pub truesize: usize,
-    /// True for datagram and seqpacket channels (whose queue capacity and writability budget by
-    /// `truesize` rather than stream payload `bytes`).
-    pub packet_budget: bool,
     /// No new data will come (the sender closed or did `SHUT_WR`, or the receiver did `SHUT_RD`):
     /// EOF once everything is read.
     pub eof: bool,
@@ -714,8 +937,8 @@ pub(crate) struct Channel {
     /// The number of messages put in: as on Linux, every arrival triggers the receiver's `EPOLLET`
     /// once more.
     pub arrivals: u64,
-    /// The number of times it was still writable after the receiver took data: Linux wakes the
-    /// sender on every read (`unix_write_space`), and the sender's `EPOLLET` triggers once more.
+    /// Datagram receive-queue drain counter for `EPOLLET` `POLLOUT` on peers held back by
+    /// `max_qlen` (`SenderState::taken` tracks per-sender `sk_wmem_alloc` drains).
     pub taken: u64,
     /// A datagram socket's receive queue: the messages it holds before senders wait (Linux's
     /// `sk_max_ack_backlog`, from `net.unix.max_dgram_qlen` when the socket was created), except
@@ -739,23 +962,11 @@ pub(crate) type ChannelRef = Rc<RefCell<Channel>>;
 
 impl Channel {
     /// One direction of a stream or seqpacket connection.
-    fn connected(ty: i32, passcred: bool) -> ChannelRef {
+    fn connected(pass: Pass) -> ChannelRef {
         Rc::new(RefCell::new(Self {
-            packet_budget: ty == SOCK_SEQPACKET,
-            passcred,
+            pass,
             ..Self::default()
         }))
-    }
-
-    /// The payload bytes that still fit for a stream write.
-    pub fn space(&self) -> usize {
-        CAPACITY.saturating_sub(self.bytes)
-    }
-
-    /// Whether another datagram, seqpacket, or zero-byte SCM_RIGHTS packet fits (Linux's
-    /// `sk_wmem_alloc < sk_sndbuf` check).
-    pub fn has_packet_room(&self) -> bool {
-        self.truesize < CAPACITY
     }
 
     /// Reports the pending `ECONNRESET` once (Linux's `sock_error`).
@@ -763,18 +974,57 @@ impl Channel {
         std::mem::take(&mut self.reset)
     }
 
+    /// Receive-side poll flags shared by stream and datagram sockets (`unix_poll` /
+    /// `unix_dgram_poll`), adding `POLLHUP` when both directions are shut down.
+    fn readiness(&self, wr_shut: bool) -> i16 {
+        let mut ev = 0;
+        if !self.packets.is_empty() {
+            ev |= POLLIN | POLLRDNORM;
+        }
+        // Pending peer reset (`sk_err`)
+        if self.reset {
+            ev |= POLLERR;
+        }
+        if self.eof {
+            ev |= POLLIN | POLLRDNORM | POLLRDHUP;
+            if wr_shut {
+                ev |= POLLHUP;
+            }
+        }
+        ev
+    }
+
     pub fn push(&mut self, p: Packet) {
         self.bytes += p.remaining();
-        self.truesize += p.truesize();
         self.packets.push_back(p);
         self.arrivals += 1;
         request_wake_object(wake::of_value(self));
     }
 
     /// Stream read: takes up to `max` bytes in order. As on Linux, it stops after a message
-    /// carrying open files is read. With SO_PASSCRED, a change of credentials also ends the read.
-    pub fn read_stream(&mut self, max: usize, peek: bool, passcred: bool) -> Received {
+    /// carrying open files is read. A sender stamp change ends the read when credentials or
+    /// pidfds are requested.
+    pub fn read_stream(&mut self, max: usize, peek: bool, check_stamp: bool) -> Received {
         let mut data = Vec::new();
+        let (mut r, _) = self
+            .read_stream_to(max, peek, check_stamp, |bytes| {
+                data.extend_from_slice(bytes);
+                Ok(bytes.len())
+            })
+            .expect("buffered stream copy is infallible");
+        r.data = data;
+        r
+    }
+
+    /// Copies directly from each packet. The synchronous writer returns a copied prefix or an
+    /// error before progress. A short copy ends the receive even below its low-water mark.
+    pub fn read_stream_to(
+        &mut self,
+        max: usize,
+        peek: bool,
+        check_stamp: bool,
+        mut write: impl FnMut(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<(Received, bool), Errno> {
         let mut fds = Vec::new();
         let mut cred = None;
         let from = self
@@ -782,48 +1032,68 @@ impl Channel {
             .front()
             .map(Packet::sender_addr)
             .unwrap_or_default();
+        let mut len = 0;
+        let mut room = max;
         let mut i = 0;
         let mut popped = false;
+        let mut short = false;
         while let Some(p) = self.packets.get_mut(i) {
-            if passcred && cred.is_some_and(|c| c != p.cred) {
+            if check_stamp && cred.as_ref().is_some_and(|c| c != &p.cred) {
                 break;
             }
-            // Even a zero-length receive takes the first packet's files and leaves its data.
-            let room = max - data.len();
-            cred = Some(p.cred);
             let n = room.min(p.remaining());
-            data.extend_from_slice(&p.data[p.off..p.off + n]);
-            let had_fds = !p.fds.is_empty();
+            let copied = if short {
+                // A short peek still observes the ancillary data of the previewed message.
+                0
+            } else {
+                match write(&p.data[p.off..p.off + n]) {
+                    Ok(copied) => copied,
+                    Err(e) if len == 0 => return Err(e),
+                    Err(_) => 0,
+                }
+            };
+            short |= copied < n;
+            if !peek && copied == 0 && short {
+                break;
+            }
+            cred = Some(p.cred.clone());
+            len += copied;
+            room -= n;
+            // The first packet carrying rights ends the read, even on a zero-length receive.
+            if !p.fds.is_empty() {
+                fds = if peek {
+                    p.fds.clone()
+                } else {
+                    std::mem::take(&mut p.fds)
+                };
+            }
             if peek {
-                fds.extend(p.fds.iter().cloned());
                 i += 1;
             } else {
-                p.off += n;
-                self.bytes -= n;
-                fds.append(&mut p.fds);
+                p.off += copied;
+                self.bytes -= copied;
                 if p.remaining() == 0 {
-                    let pkt = self.packets.pop_front().unwrap();
-                    self.truesize -= pkt.truesize();
+                    self.packets.pop_front();
                     popped = true;
                 }
             }
-            if had_fds || data.len() >= max {
+            if !fds.is_empty() || room == 0 || (short && !peek) {
                 break;
             }
         }
-        if !peek && (!data.is_empty() || popped) {
-            if self.writable() {
-                self.taken += 1;
-            }
+        if !peek && (len != 0 || popped) {
             request_wake_object(wake::of_value(self));
         }
-        Received {
-            len: data.len(),
-            data,
-            fds,
-            cred: cred.unwrap_or(Ucred::UNSTAMPED),
-            from,
-        }
+        Ok((
+            Received {
+                len,
+                data: Vec::new(),
+                fds,
+                cred: cred.unwrap_or(Ucred::UNSTAMPED),
+                from,
+            },
+            short,
+        ))
     }
 
     /// Takes one whole message (datagram, `SOCK_SEQPACKET`), dropping what exceeds `max`.
@@ -835,24 +1105,25 @@ impl Channel {
                 p.data[..n].to_vec(),
                 p.data.len(),
                 p.fds.clone(),
-                p.cred,
+                p.cred.clone(),
                 p.sender_addr(),
             )
         } else {
             let mut p = self.packets.pop_front()?;
             let len = p.data.len();
-            let ts = p.truesize();
             let from = p.sender_addr();
             self.bytes -= len;
-            self.truesize -= ts;
-            // Taking the payload changes truesize. Release the original charge before the move.
-            p.uncharge(ts);
-            let mut data = std::mem::take(&mut p.data);
-            data.truncate(max);
+            // Release the charge before moving `p.data` out (taking it zeroes `p.data.len()`).
+            p.uncharge();
+            let mut data = Vec::new();
+            if max != 0 {
+                data = std::mem::take(&mut p.data);
+                data.truncate(max);
+            }
             let fds = std::mem::take(&mut p.fds);
-            let cred = p.cred;
-            if self.writable() {
-                self.taken += 1;
+            let cred = p.cred.clone();
+            if self.max_qlen.is_some() {
+                self.taken = self.taken.wrapping_add(1);
             }
             request_wake_object(wake::of_value(self));
             (data, len, fds, cred, from)
@@ -864,17 +1135,6 @@ impl Channel {
             cred,
             from,
         })
-    }
-
-    /// Writable when datagram/seqpacket queued truesize is at most half of capacity (Linux's
-    /// `unix_writable`), or for streams when buffered payload is at most a quarter of capacity
-    /// (also guarding zero-byte SCM_RIGHTS floods).
-    pub fn writable(&self) -> bool {
-        if self.packet_budget {
-            self.truesize * 2 <= CAPACITY
-        } else {
-            self.bytes * 4 <= CAPACITY && (self.bytes > 0 || self.truesize * 2 <= CAPACITY)
-        }
     }
 
     /// Whether a datagram from the socket receiving into `sender` is allowed by `unix_may_send`:
@@ -897,9 +1157,8 @@ impl Channel {
         let stale = std::mem::take(&mut self.packets);
         if !stale.is_empty() {
             self.bytes = 0;
-            self.truesize = 0;
-            if self.writable() {
-                self.taken += 1;
+            if self.max_qlen.is_some() {
+                self.taken = self.taken.wrapping_add(1);
             }
             request_wake_object(wake::of_value(self));
         }
@@ -912,7 +1171,6 @@ impl Channel {
     fn discard(&mut self) -> VecDeque<Packet> {
         self.closed = true;
         self.bytes = 0;
-        self.truesize = 0;
         std::mem::take(&mut self.packets)
     }
 }
@@ -938,6 +1196,10 @@ impl SendingRights {
 
     pub fn into_packet(self: Rc<Self>, k: &mut Kernel, channel: &ChannelRef) -> Vec<FileRef> {
         note_inflight(k, channel);
+        self.into_files()
+    }
+
+    pub fn into_files(self: Rc<Self>) -> Vec<FileRef> {
         let mut pending = Rc::into_inner(self).expect("sendmsg owns its pending SCM_RIGHTS");
         std::mem::take(&mut pending.files)
     }
@@ -952,12 +1214,12 @@ impl Drop for SendingRights {
     }
 }
 
-/// SCM_RIGHTS numbers have been reserved and encoded in the control message. They remain
+/// SCM_RIGHTS and SCM_PIDFD numbers have been reserved and encoded in the control message. They remain
 /// unavailable to other threads until recvmsg finishes writing its result. The kernel tracks
 /// this delivery weakly so in-flight file enumerations still see its files during a page fill.
 pub(crate) struct PendingRights {
     table: Weak<RefCell<FdTable>>,
-    files: Vec<(i32, FileRef)>,
+    files: Vec<(i32, FileRef, bool)>,
 }
 
 impl PendingRights {
@@ -968,8 +1230,8 @@ impl PendingRights {
         }
     }
 
-    pub fn push(&mut self, fd: i32, file: FileRef) {
-        self.files.push((fd, file));
+    pub fn push(&mut self, fd: i32, file: FileRef, always_cloexec: bool) {
+        self.files.push((fd, file, always_cloexec));
     }
 
     pub fn track(self, k: &mut Kernel) -> Option<Rc<Self>> {
@@ -986,8 +1248,8 @@ impl PendingRights {
     pub fn install(self: Rc<Self>, table: &mut FdTable, cloexec: bool) {
         // Enumerators hold a strong reference only while snapshotting under the BKL.
         let mut pending = Rc::into_inner(self).expect("recvmsg owns its pending SCM_RIGHTS");
-        for (fd, file) in pending.files.drain(..) {
-            table.fill(fd, file, cloexec);
+        for (fd, file, always_cloexec) in pending.files.drain(..) {
+            table.fill(fd, file, cloexec || always_cloexec);
         }
     }
 }
@@ -997,11 +1259,11 @@ impl Drop for PendingRights {
         if !self.files.is_empty() {
             if let Some(table) = self.table.upgrade() {
                 let mut table = table.borrow_mut();
-                for (fd, _) in &self.files {
+                for (fd, _, _) in &self.files {
                     table.unreserve(*fd);
                 }
             }
-            if self.files.iter().any(|(_, file)| is_unix_file(file)) {
+            if self.files.iter().any(|(_, file, _)| is_unix_file(file)) {
                 defer_collect();
             }
         }
@@ -1040,7 +1302,12 @@ fn collect_inflight<T>(
         out.extend(sending.files.iter().filter_map(&mut select));
     }
     for delivery in k.unix_receiving.iter().filter_map(Weak::upgrade) {
-        out.extend(delivery.files.iter().filter_map(|(_, file)| select(file)));
+        out.extend(
+            delivery
+                .files
+                .iter()
+                .filter_map(|(_, file, _)| select(file)),
+        );
     }
     for channel in k.unix_inflight.iter().filter_map(Weak::upgrade) {
         for packet in &channel.try_borrow().ok()?.packets {
@@ -1070,8 +1337,8 @@ pub(crate) fn proc_listing(sockets: &[(crate::syscall::SocketRef, u32)]) -> Stri
         }
         // __SO_ACCEPTCON; SS_UNCONNECTED, SS_CONNECTED
         let (flags, state) = match &u.link {
-            Link::Listening { .. } => (0x10000, 1),
-            Link::Stream { .. } => (0, 3),
+            Link::Listening { .. } | Link::HostListening { .. } => (0x10000, 1),
+            Link::Stream { .. } | Link::HostStream { .. } => (0, 3),
             Link::Dgram { .. } | Link::None => (
                 0,
                 if u.ty == SOCK_DGRAM && u.rx.borrow().established {
@@ -1114,21 +1381,14 @@ fn line(s: &mut String, flags: u32, ty: i32, state: u32, ino: u64, addr: &[u8]) 
 
 // ---- Garbage collection ----
 
-thread_local! {
-    /// An AF_UNIX socket or packet carrying open files was dropped on a path without `&mut Kernel`
-    /// (`UnixSocket::drop`, AIO poll completion, etc.); collect cycles at the next sweep.
-    #[allow(clippy::missing_const_for_thread_local)]
-    static DEFERRED_COLLECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Schedules an AF_UNIX cycle collection on the current thread's next sweep (`collect_deferred`).
 pub(crate) fn defer_collect() {
-    DEFERRED_COLLECT.set(true);
+    crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::UNIX_DEFERRED);
 }
 
 /// Takes and clears the deferred cycle-collection flag.
 pub(crate) fn take_deferred() -> bool {
-    DEFERRED_COLLECT.replace(false)
+    crate::syscall::tl_sweep::take(crate::syscall::tl_sweep::UNIX_DEFERRED)
 }
 
 /// Runs [`collect`] if a drop path scheduled one and any in-flight channels remain.
@@ -1250,7 +1510,6 @@ fn collect_once(k: &mut Kernel) -> bool {
             for c in inboxes(u) {
                 let mut c = c.borrow_mut();
                 c.bytes = 0;
-                c.truesize = 0;
                 garbage.extend(std::mem::take(&mut c.packets));
             }
         }
@@ -1305,6 +1564,16 @@ mod tests {
             from: Vec::new(),
             outq: None,
         }
+    }
+
+    fn charged_packet(sender: &UnixSocket, data: &[u8]) -> Packet {
+        let mut p = packet(data, 1);
+        p.outq = Some(sender.outq.charge(data.len()));
+        p
+    }
+
+    fn push_charged(sender: &UnixSocket, dst: &ChannelRef, data: &[u8]) {
+        dst.borrow_mut().push(charged_packet(sender, data));
     }
 
     /// The open files of a pair of connected stream sockets, and the channel from `a` to `b`.
@@ -1398,8 +1667,61 @@ mod tests {
         assert_eq!((r.data.as_slice(), r.fds.len()), (&b"def"[..], 0));
         // SO_PASSCRED leaves the second sender for the next read
         let r = c.read_stream(100, false, true);
-        assert_eq!((r.data.as_slice(), r.cred.pid), (&b"gh"[..], 2));
+        assert_eq!((r.data.as_slice(), r.cred.pid.tgid), (&b"gh"[..], 2));
         assert_eq!(c.bytes, 0);
+    }
+
+    #[test]
+    fn stream_scatter_uses_queued_slices_and_commits_only_copied_rights() {
+        let sender = UnixSocket::new(SOCK_STREAM);
+        let mut c = Channel::default();
+        let small = charged_packet(&sender, &[1; 64]);
+        let first = small.data.as_ptr();
+        c.push(small);
+        let mut large = charged_packet(&sender, &[2; 8192]);
+        let second = large.data.as_ptr();
+        large
+            .fds
+            .push(OpenFile::new(FileKind::Host(-1), oflags::O_RDONLY));
+        c.push(large);
+
+        // A fault at the boundary must leave the second packet's rights and charge intact.
+        let (r, short) = c
+            .read_stream_to(8256, false, true, |bytes| {
+                if bytes.as_ptr() == first {
+                    assert_eq!(bytes, &[1; 64]);
+                    return Ok(64);
+                }
+                assert_eq!(bytes.as_ptr(), second);
+                Err(Errno::EFAULT)
+            })
+            .unwrap();
+        assert!(short && r.fds.is_empty());
+        assert_eq!((r.len, r.data.capacity(), c.bytes), (64, 0, 8192));
+        let charge = sender.outq.truesize(8192);
+        assert_eq!(sender.outq(), charge);
+
+        for peek in [true, false] {
+            let (r, short) = c
+                .read_stream_to(0, peek, true, |bytes| {
+                    assert!(bytes.is_empty());
+                    Ok(0)
+                })
+                .unwrap();
+            assert!(!short);
+            assert_eq!((r.len, r.fds.len(), c.bytes), (0, 1, 8192));
+            assert_eq!(c.packets[0].fds.len(), usize::from(peek));
+            assert_eq!(sender.outq(), charge);
+        }
+        let (r, short) = c
+            .read_stream_to(8192, false, false, |bytes| {
+                assert_eq!(bytes.as_ptr(), second);
+                assert_eq!(bytes.len(), 8192);
+                Ok(bytes.len())
+            })
+            .unwrap();
+        assert!(!short);
+        assert_eq!((r.len, r.data.capacity(), sender.outq()), (8192, 0, 0));
     }
 
     #[test]
@@ -1521,10 +1843,9 @@ mod tests {
             })
             .is_empty()
         );
-        let mut p = packet(b"hello", 1);
+        let mut p = charged_packet(&a, b"hello");
         let f = OpenFile::new(FileKind::Host(1), oflags::O_RDONLY);
         p.fds.push(f.clone());
-        p.outq = Some(a.outq.charge(p.truesize()));
         b.rx.borrow_mut().push(p);
         assert_eq!(a.outq(), packet_truesize(5));
 
@@ -1546,7 +1867,6 @@ mod tests {
         });
         assert_eq!(dropped.len(), 1);
         assert_eq!(b.rx.borrow().bytes, 0);
-        assert_eq!(b.rx.borrow().truesize, 0);
         assert_eq!(a.outq(), 0);
         assert!(a.rx.borrow().established);
         assert!(b.rx.borrow().established && c.rx.borrow().established);
@@ -1568,7 +1888,6 @@ mod tests {
         s.rx.borrow_mut().push(packet(b"self", 1));
         assert!(s.set_dgram_link(Link::None).is_empty());
         assert_eq!(s.rx.borrow().bytes, 0);
-        assert_eq!(s.rx.borrow().truesize, 0);
         assert!(!s.rx.borrow().reset && !s.rx.borrow().established);
     }
 
@@ -1578,11 +1897,9 @@ mod tests {
         let Link::Stream { tx, .. } = &a.link else {
             unreachable!()
         };
-        let mut p = packet(b"abcdef", 1);
-        let ts = p.truesize();
+        let ts = a.outq.truesize(6);
         assert_eq!(ts, 768);
-        p.outq = Some(a.outq.charge(ts));
-        tx.borrow_mut().push(p);
+        push_charged(&a, tx, b"abcdef");
         assert_eq!(a.outq(), ts);
         // Peek and partial stream reads retain packet truesize until the packet is fully consumed
         // or dropped (matching Linux's sk_wmem_alloc), while FIONREAD reports exact payload bytes.
@@ -1602,10 +1919,8 @@ mod tests {
         // Zero-byte datagrams charge truesize and cap a mutual socketpair at 278 packets.
         let (da, db) = UnixSocket::pair(SOCK_DGRAM, Ucred::of(1, 0, 0));
         let mut queued = 0;
-        while db.rx.borrow().has_packet_room() {
-            let mut zp = packet(b"", 1);
-            zp.outq = Some(da.outq.charge(zp.truesize()));
-            db.rx.borrow_mut().push(zp);
+        while da.outq.has_room() {
+            push_charged(&da, &db.rx, b"");
             queued += 1;
         }
         assert_eq!(queued, 278);
@@ -1629,25 +1944,24 @@ mod tests {
         };
         let dummy = OpenFile::new(FileKind::Host(1), oflags::O_RDONLY);
         let mut queued = 0;
-        while tx.borrow().has_packet_room() {
-            let mut p = packet(b"", 1);
+        while sa.outq.has_room() {
+            let mut p = charged_packet(&sa, b"");
             p.fds.push(dummy.clone());
-            p.outq = Some(sa.outq.charge(p.truesize()));
             tx.borrow_mut().push(p);
             queued += 1;
         }
         assert_eq!(queued, 278);
-        assert!(!tx.borrow().has_packet_room());
+        assert!(!sa.outq.has_room());
         assert_eq!(sa.readiness() & POLLOUT, 0);
-        assert_eq!(tx.borrow().taken, 0);
+        assert_eq!(sa.outq.taken.get(), 0);
 
-        // Draining one zero-byte packet restores has_packet_room() even before writable() flips.
+        // Draining one zero-byte packet restores has_room() even before writable() flips.
         let first = rx.borrow_mut().read_stream(16, false, false);
         assert!(first.data.is_empty() && first.fds.len() == 1);
-        assert!(tx.borrow().has_packet_room());
+        assert!(sa.outq.has_room());
         assert_eq!(sa.outq(), 277 * 768);
 
-        // Draining past the half-capacity threshold restores POLLOUT and advances `taken`.
+        // Draining past the quarter-capacity threshold restores POLLOUT and advances `taken`.
         let mut drained = 1;
         while sa.readiness() & POLLOUT == 0 {
             let r = rx.borrow_mut().read_stream(16, false, false);
@@ -1655,16 +1969,14 @@ mod tests {
             drained += 1;
         }
         assert!(drained > 1 && drained < queued);
-        assert!(tx.borrow().writable());
-        assert!(tx.borrow().taken > 0);
+        assert!(sa.outq.writable());
+        assert!(sa.arrivals()[1] > 0);
     }
 
     #[test]
     fn sender_addr_updates_at_receive_and_peer_query_time() {
         let (a, b) = UnixSocket::pair(SOCK_DGRAM, Ucred::of(1, 0, 0));
-        let mut p = packet(b"hi", 1);
-        p.outq = Some(a.outq.charge(p.truesize()));
-        b.rx.borrow_mut().push(p);
+        push_charged(&a, &b.rx, b"hi");
         assert_eq!(b.peer_name(), Some(unnamed()));
 
         // Binding after send updates both getpeername and the queued packet's receive-time addr.
@@ -1736,5 +2048,99 @@ mod tests {
         assert!(!after_accept.contains("00000000 0001 02     0"));
         assert!(after_accept.contains("00000000 0001 03"));
         assert!(after_accept.contains("/tmp/cross-ns.sock"));
+    }
+
+    #[test]
+    fn truesize_and_chunk_limits_match_linux_arm64() {
+        // Datagram/seqpacket slab buckets up to 16 KiB, then 4352 B head + 4 KiB paged frags.
+        for (len, want) in [
+            (0, 768),
+            (1, 768),
+            (192, 768),
+            (193, 1280),
+            (704, 1280),
+            (705, 2304),
+            (1728, 2304),
+            (1729, 4352),
+            (3776, 4352),
+            (3777, 8448),
+            (7872, 8448),
+            (7873, 16640),
+            (16064, 16640),
+            (16384, 20736),
+            (32768, 37120),
+            (65536, 69888),
+            (131072, 135424),
+            (200000, 200960),
+        ] {
+            assert_eq!(packet_truesize(len), want, "packet_truesize({len})");
+        }
+
+        // Stream chunks spill above SKB_MAX_HEAD (3776) into 4 KiB pages.
+        for (len, want) in [
+            (0, 768),
+            (1, 768),
+            (192, 768),
+            (704, 1280),
+            (1728, 2304),
+            (3776, 4352),
+            (3777, 4864),
+            (4032, 4864),
+            (4096, 4864),
+            (4097, 4864),
+            (4288, 4864),
+            (4289, 5376),
+            (7872, 8448),
+            (7873, 8960),
+            (8192, 8960),
+            (13680, 14592),
+            (16320, 17152),
+            (32704, 33536),
+            (36544, 37120),
+        ] {
+            assert_eq!(stream_truesize(len), want, "stream_truesize({len})");
+        }
+
+        assert_eq!(stream_chunk_limit(4608), 2240);
+        assert_eq!(stream_chunk_limit(8192), 4032);
+        assert_eq!(stream_chunk_limit(32768), 16320);
+        assert_eq!(stream_chunk_limit(65536), 32704);
+        assert_eq!(stream_chunk_limit(212992), 36544);
+        assert_eq!(dgram_max_len(4608), 4576);
+        assert_eq!(dgram_max_len(212992), 212960);
+    }
+
+    #[test]
+    fn sndbuf_writable_boundary_and_unconnected_dgram_pollout() {
+        // Exact Linux unix_writable boundary: (outq + 1) * 4 <= sndbuf.
+        let (a, b) = UnixSocket::pair(SOCK_STREAM, Ucred::of(1, 0, 0));
+        let Link::Stream { tx, .. } = &a.link else {
+            unreachable!()
+        };
+        a.outq.set_sndbuf(6144);
+        push_charged(&a, tx, b"a");
+        assert_ne!(a.readiness() & POLLOUT, 0);
+
+        push_charged(&a, tx, b"b");
+        assert_eq!(a.outq(), 1536);
+        assert_eq!(a.readiness() & POLLOUT, 0);
+
+        // Raising sndbuf by 4 bytes flips POLLOUT on and bumps write arrival counter.
+        let before = a.arrivals()[1];
+        a.outq.set_sndbuf(6148);
+        assert_ne!(a.readiness() & POLLOUT, 0);
+        assert!(a.arrivals()[1] > before);
+        drop(b);
+
+        // Unconnected datagram socket clears POLLOUT when its own outq exceeds sndbuf / 4.
+        let cli = UnixSocket::new(SOCK_DGRAM);
+        let srv = UnixSocket::new(SOCK_DGRAM);
+        cli.outq.set_sndbuf(4608);
+        assert_ne!(cli.readiness() & POLLOUT, 0);
+        push_charged(&cli, &srv.rx, &[0u8; 1024]);
+        assert_eq!(cli.outq(), 2304);
+        assert_eq!(cli.readiness() & POLLOUT, 0);
+        srv.rx.borrow_mut().read_packet(1024, false).unwrap();
+        assert_ne!(cli.readiness() & POLLOUT, 0);
     }
 }

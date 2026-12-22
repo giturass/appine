@@ -2,7 +2,7 @@
 
 use std::ptr::NonNull;
 
-use appine_engine::{Mmu, PAGE_SIZE, prot};
+use appine_engine::{MapError, Mmu, PAGE_SIZE, VA_BITS, prot};
 
 #[repr(C, align(4096))]
 struct Page([u8; 4096]);
@@ -10,6 +10,33 @@ struct Page([u8; 4096]);
 const RW: u32 = prot::READ | prot::WRITE;
 /// The range one leaf table covers.
 const LEAF: u64 = PAGE_SIZE << 9;
+
+#[test]
+fn page_watch_expires_on_replacement_even_if_the_host_address_is_reused() {
+    let mut mem = pages(2);
+    let mut mmu = Mmu::new();
+    let src = LEAF;
+    let dst = src + PAGE_SIZE;
+    let backing = host(&mut mem, 0);
+    unsafe { mmu.map(src, backing, 2 * PAGE_SIZE, RW).unwrap() };
+    let original = mmu.watch_readable_page(src).unwrap();
+    let destination = mmu.watch_readable_page(dst).unwrap();
+    mmu.protect(src, PAGE_SIZE, 0).unwrap();
+    assert!(mmu.watch_readable_page(src).is_none());
+    mmu.protect(src, PAGE_SIZE, RW).unwrap();
+    unsafe { mmu.fill_shared(src, backing, PAGE_SIZE, RW).unwrap() };
+    assert!(original.is_current());
+
+    unsafe { mmu.map_shared(src, backing, PAGE_SIZE, RW).unwrap() };
+    let replacement = mmu.watch_readable_page(src).unwrap();
+    assert!(!original.is_current());
+    assert!(destination.is_current());
+    assert!(mmu.move_entries(src, src, PAGE_SIZE).is_err());
+    assert!(replacement.is_current());
+    mmu.move_entries(src, dst, PAGE_SIZE).unwrap();
+    assert!(!replacement.is_current());
+    assert!(!destination.is_current());
+}
 
 #[test]
 fn fill_only_adds_missing_entries() {
@@ -257,6 +284,128 @@ fn superpages_map_protect_unmap_demote_and_move() {
 }
 
 #[test]
+fn prepare_unmap_demotes_only_partial_boundaries_and_preserves_watches() {
+    let p = PAGE_SIZE;
+    for (span, lo, hi, tables) in [
+        (LEAF, 0, LEAF, 0),
+        (LEAF, 0, p, 1),
+        (LEAF, LEAF - p, LEAF, 1),
+        (LEAF, p, 3 * p, 1),
+        (3 * LEAF, p, 3 * LEAF - p, 2),
+        (2 * LEAF, 0, LEAF + p, 1),
+    ] {
+        let mut mem = pages((span / p) as usize);
+        let mut mmu = Mmu::new();
+        let base = LEAF;
+        unsafe { mmu.map(base, host(&mut mem, 0), span, RW).unwrap() };
+        let before = mmu.table_bytes();
+        let watches: Vec<_> = (0..mem.len())
+            .map(|i| mmu.watch_readable_page(base + i as u64 * p).unwrap())
+            .collect();
+        mmu.prepare_unmap(base + lo, hi - lo).unwrap();
+        assert_eq!(mmu.table_bytes(), before + tables * p);
+        for (i, watch) in watches.iter().enumerate() {
+            let va = base + i as u64 * p;
+            assert!(watch.is_current());
+            assert_eq!(mmu.translate(va, RW), Some(host(&mut mem, i)));
+            assert!(mmu.translate(va, prot::EXEC).is_none());
+        }
+        mmu.unmap(base + lo, hi - lo).unwrap();
+        assert_eq!(mmu.table_bytes(), before + tables * p);
+        for (i, watch) in watches.iter().enumerate() {
+            let offset = i as u64 * p;
+            let va = base + offset;
+            let kept = !(lo..hi).contains(&offset);
+            assert_eq!(watch.is_current(), kept);
+            assert_eq!(mmu.next_present(va, va + p) == va, kept);
+            assert_eq!(mmu.translate(va, RW), kept.then(|| host(&mut mem, i)));
+        }
+    }
+}
+
+#[test]
+fn prepare_unmap_validates_the_whole_range_before_demotion() {
+    let mut mem = pages(512);
+    let mut mmu = Mmu::new();
+    unsafe { mmu.map(0, host(&mut mem, 0), LEAF, RW).unwrap() };
+    let watch = mmu.watch_readable_page(PAGE_SIZE).unwrap();
+    let before = mmu.table_bytes();
+    let limit = 1 << VA_BITS;
+    for (addr, len) in [
+        (1, PAGE_SIZE),
+        (0, LEAF - 1),
+        (PAGE_SIZE, limit),
+        (limit + PAGE_SIZE, 0),
+        (PAGE_SIZE, u64::MAX - PAGE_SIZE + 1),
+    ] {
+        assert_eq!(mmu.prepare_unmap(addr, len), Err(MapError::InvalidArgument));
+        assert_eq!(mmu.unmap(addr, len), Err(MapError::InvalidArgument));
+        assert_eq!(mmu.unmap_noalloc(addr, len), Err(MapError::InvalidArgument));
+    }
+    mmu.prepare_unmap(PAGE_SIZE, 0).unwrap();
+    mmu.prepare_unmap(limit, 0).unwrap();
+    assert_eq!(mmu.unmap_noalloc(PAGE_SIZE, 0), Ok(PAGE_SIZE..PAGE_SIZE));
+    assert_eq!(mmu.unmap_noalloc(limit, 0), Ok(limit..limit));
+    assert_eq!(mmu.table_bytes(), before);
+    assert!(watch.is_current());
+    assert_eq!(mmu.translate(PAGE_SIZE, RW), Some(host(&mut mem, 1)));
+}
+
+#[test]
+fn unmap_noalloc_widens_only_partial_superpages_without_allocating() {
+    let p = PAGE_SIZE;
+    let mut mem = pages(3 * 512);
+    let mut mmu = Mmu::new();
+    let base = LEAF;
+    unsafe { mmu.map(base, host(&mut mem, 0), 3 * LEAF, RW).unwrap() };
+
+    // Demote only the first superpage into an L3 table; superpages 1 and 2 remain L2 superpages.
+    mmu.prepare_unmap(base, p).unwrap();
+    let before = mmu.table_bytes();
+
+    let kept_l3 = mmu.watch_readable_page(base).unwrap();
+    let dropped_l3 = mmu.watch_readable_page(base + LEAF - p).unwrap();
+    let mid_super = mmu.watch_readable_page(base + LEAF).unwrap();
+    let tail_super_dropped = mmu.watch_readable_page(base + 2 * LEAF).unwrap();
+    let tail_super_widened = mmu.watch_readable_page(base + 3 * LEAF - p).unwrap();
+
+    // Unmap [base + LEAF - p, base + 2 * LEAF + p):
+    // - first boundary is an L3 table -> must NOT widen below base + LEAF - p
+    // - middle slot is a full L2 superpage -> cleared whole
+    // - last boundary is a partial L2 superpage -> cleared whole, widening end to base + 3 * LEAF
+    let actual = mmu.unmap_noalloc(base + LEAF - p, LEAF + 2 * p).unwrap();
+    assert_eq!(actual, (base + LEAF - p)..(base + 3 * LEAF));
+    assert_eq!(mmu.table_bytes(), before);
+
+    assert!(kept_l3.is_current());
+    assert_eq!(mmu.translate(base, RW), Some(host(&mut mem, 0)));
+    assert_eq!(
+        mmu.translate(base + LEAF - 2 * p, RW),
+        Some(host(&mut mem, 510))
+    );
+    assert!(!dropped_l3.is_current());
+    assert!(!mid_super.is_current());
+    assert!(!tail_super_dropped.is_current());
+    assert!(!tail_super_widened.is_current());
+    assert_eq!(
+        mmu.next_present(base + LEAF - p, base + 3 * LEAF),
+        base + 3 * LEAF
+    );
+
+    // An interior slice of a superpage widens both boundaries without allocating.
+    unsafe { mmu.map(base + LEAF, host(&mut mem, 0), LEAF, RW).unwrap() };
+    assert_eq!(
+        mmu.unmap_noalloc(base + LEAF + p, p),
+        Ok((base + LEAF)..(base + 2 * LEAF))
+    );
+    assert_eq!(mmu.table_bytes(), before);
+    assert_eq!(
+        mmu.next_present(base + LEAF, base + 2 * LEAF),
+        base + 2 * LEAF
+    );
+}
+
+#[test]
 fn table_bytes_tracks_allocated_tables_and_superpages() {
     let mut mem = pages(512 + 2);
     let mut mmu = Mmu::new();
@@ -296,6 +445,62 @@ fn table_bytes_tracks_allocated_tables_and_superpages() {
     assert_eq!(mmu.table_bytes(), 5 * table_size);
     mmu.unmap(small_va, PAGE_SIZE).unwrap();
     assert_eq!(mmu.table_bytes(), 6 * table_size);
+}
+
+#[test]
+fn move_entries_caches_destination_span_across_superpage_boundaries() {
+    let mut mem = pages(16);
+    let mut mmu = Mmu::new();
+    // Source straddles a 2 MiB leaf boundary with a hole and a PROT_NONE page; destination
+    // starts inside another 2 MiB leaf span and crosses into the next 2 MiB leaf span.
+    let from = LEAF - 3 * PAGE_SIZE;
+    let to = 3 * LEAF - 2 * PAGE_SIZE;
+    unsafe {
+        mmu.map(from, host(&mut mem, 0), 2 * PAGE_SIZE, RW).unwrap();
+        // Page +2 is left unmapped; page +3 is PROT_NONE; pages +4..+8 are RW.
+        mmu.map(from + 3 * PAGE_SIZE, host(&mut mem, 3), PAGE_SIZE, 0)
+            .unwrap();
+        mmu.map(from + 4 * PAGE_SIZE, host(&mut mem, 4), 4 * PAGE_SIZE, RW)
+            .unwrap();
+    }
+    mmu.move_entries(from, to, 8 * PAGE_SIZE).unwrap();
+    assert_eq!(
+        mmu.next_present(from, from + 8 * PAGE_SIZE),
+        from + 8 * PAGE_SIZE
+    );
+    assert_eq!(mmu.translate(to, RW), Some(host(&mut mem, 0)));
+    assert_eq!(mmu.translate(to + PAGE_SIZE, RW), Some(host(&mut mem, 1)));
+    assert_eq!(
+        mmu.next_present(to + 2 * PAGE_SIZE, to + 4 * PAGE_SIZE),
+        to + 3 * PAGE_SIZE
+    );
+    assert!(mmu.translate(to + 3 * PAGE_SIZE, 0).is_none());
+    for i in 4..8 {
+        assert_eq!(
+            mmu.translate(to + i as u64 * PAGE_SIZE, RW),
+            Some(host(&mut mem, i))
+        );
+    }
+
+    // Move within the same 2 MiB leaf span into a disjoint higher slice (reuses same L3 table).
+    let same_leaf_from = 5 * LEAF + PAGE_SIZE;
+    let same_leaf_to = 5 * LEAF + 10 * PAGE_SIZE;
+    unsafe {
+        mmu.map(same_leaf_from, host(&mut mem, 8), 4 * PAGE_SIZE, prot::READ)
+            .unwrap();
+    }
+    mmu.move_entries(same_leaf_from, same_leaf_to, 4 * PAGE_SIZE)
+        .unwrap();
+    assert_eq!(
+        mmu.next_present(same_leaf_from, same_leaf_from + 4 * PAGE_SIZE),
+        same_leaf_from + 4 * PAGE_SIZE
+    );
+    for i in 0..4 {
+        assert_eq!(
+            mmu.translate(same_leaf_to + i as u64 * PAGE_SIZE, prot::READ),
+            Some(host(&mut mem, 8 + i))
+        );
+    }
 }
 
 fn pages(n: usize) -> Box<[Page]> {

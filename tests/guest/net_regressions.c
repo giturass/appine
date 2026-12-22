@@ -2316,7 +2316,7 @@ static void test_rawicmp_rebind_and_rcvbuf(void)
     ok("rawicmp_rebind_and_rcvbuf");
 }
 
-/* ---- 17. kernel/netns: Linux 6.1 route attribute lengths ---- */
+/* ---- 17. kernel/netns: Linux 6.12 route attribute lengths ---- */
 
 static void route_msg(struct nlbuf *b, uint16_t type, uint32_t seq, const struct rtmsg *route)
 {

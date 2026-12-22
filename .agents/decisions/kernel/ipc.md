@@ -2,16 +2,16 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/ipc"`
 >
-> Last distilled: 2026-11-24 (HEAD = 231480cb)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 
 ## Active
 
 ### D1: SysV IPC and POSIX message queues are one kernel/ipc module
-- **What**: kernel/ipc owns the per-namespace object model, the 12 SysV syscalls and the six `mq_*` syscalls with `MessageQueue`, while the IPC namespace lifecycle stays in kernel/process, shm host memory and VMAs in kernel/mm, mqueue node views and sysctls in kernel/procfs, and mqueue mounts and file-syscall dispatch in kernel/vfs.
+- **What**: kernel/ipc owns the per-namespace object model, the 12 SysV syscalls and the six `mq_*` syscalls with `MessageQueue` (independently source-verified in `.agents/maps/kernel/ipc.md`, confirming `SHM_LOCK`/`SHM_UNLOCK` permit owner/creator `euid` alongside `CAP_IPC_LOCK`), while the IPC namespace lifecycle stays in kernel/process, shm host memory and VMAs in kernel/mm, mqueue node views and sysctls in kernel/procfs, and mqueue mounts and file-syscall dispatch in kernel/vfs.
 - **Why**: About 2300 lines in `ipc.rs`, `syscall/ipc.rs` and `syscall/mqueue.rs` had no module, so no map described them and their bugs had nowhere to be recorded.
-- **Tradeoffs**: Message-queue behaviour is spread over four maps (readiness in kernel/poll too), and the map's Linux comparisons come from recalled upstream source.
+- **Tradeoffs**: Message-queue behaviour is spread over four maps (readiness in kernel/poll too), and the `2026-12-12` full refresh grew `kernel/ipc.md` slightly to 21,711 B while replacing the original `2026-11-06` baseline and removing a stale mqueue realtime clock-jump gotcha.
 - **Watch out**: `RLIMIT_MSGQUEUE` remains unenforced in the map's bug list (earlier open items for sibling `SEM_UNDO`, `/proc/sysvipc` pid translation, `semmns`/`shmall` and bare-tgid `mq_notify` registrations are now resolved by D9 and D11).
-- **Source**: 4140c75 (bug list since updated by 5d23297, b43ff37, 5d7b936, 2aca260, b51818cf and 15347732)
+- **Source**: 4140c75 (bug list since updated by 5d23297, b43ff37, 5d7b936, 2aca260, b51818cf and 15347732), 5980ca1d
 
 ### D2: mremap duplicates of shm segments count as attachments
 - **What**: A copy made by mremap with an old length of 0 tags its shm segment with its own start, so nattch counts it and shmdt at its address detaches it (kernel/mm D21).
@@ -93,6 +93,30 @@
 - **Tradeoffs**: Cookies are dropped with `ENOBUFS` when the target netlink socket's receive buffer is full, matching Linux `netlink_attachskb`.
 - **Watch out**: None known.
 - **Source**: a1fd0beb
+
+### D13: Message queues charge capacity until namespace and queue references end
+
+- **What**: Keep mode-based metadata, charge arm64 queue capacity through user-namespace ancestors, install fds under the caller's limit and uncharge at destruction.
+- **Why**: An unlinked queue or retained namespace can still consume resources.
+- **Tradeoffs**: Collection can follow the last reference indirectly.
+- **Watch out**: Destroying an IPC namespace must release outstanding charges.
+- **Source**: 68b70897, f495f2cc, 576501d3, 124c9c21
+
+### D14: Queue receive retains the selected message during copy retries
+
+- **What**: Pin the chosen SysV or POSIX message while servicing a retryable user-buffer fault.
+- **Why**: Retrying selection can consume a different message.
+- **Tradeoffs**: A pending copy keeps the original message alive.
+- **Watch out**: Completion must commit the receive exactly once.
+- **Source**: 30e5002e
+
+### D15: POSIX mqueue sysctl setters enforce Linux 6.12 hard bounds
+
+- **What**: `Limits::set` replaces unchecked `Limits::slot` to enforce `1..=65536` for `msg_max`/`msg_default`, `128..=16777216` for `msgsize_max`/`msgsize_default`, and signed `i32` read/write (compared as `u32` on queue creation) for `queues_max`, returning `EINVAL` while preserving prior values on out-of-range writes.
+- **Why**: Unbounded mqueue sysctl setters previously let `msg_max` and `msgsize_max` exceed Linux 6.12 hard ceilings (`HARD_MSGMAX`, `HARD_MSGSIZEMAX`), creating inconsistent privileged versus unprivileged `mq_open` checks.
+- **Tradeoffs**: Rejects previously accepted out-of-range writes with `EINVAL` to match upstream Linux 6.12 `ipc/mq_sysctl.c`.
+- **Watch out**: Remaining unverified upstream sysctl bounds (`aio-max-nr`, `lease-break-time`) stay tracked in `.agents/maps/kernel/sysctl.md`.
+- **Source**: 380ff224
 
 ## Superseded
 

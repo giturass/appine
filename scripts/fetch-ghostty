@@ -3,7 +3,7 @@
 # built from (android/build and android/vtcore maps), with the release's dependency tarball:
 # the Zig packages its build uses, unpacked in Zig's package layout, which the cargo build
 # (hosts/android/build.rs) passes to `zig build --system` so that it runs offline. The version and
-# both sha256s are fixed here and changed together on upgrades; libghostty-vt 1.0.0 needs Zig
+# both sha256s are fixed here and changed together on upgrades; libghostty-vt 1.1.0 needs Zig
 # 0.17.x. Usage: scripts/fetch-ghostty [output directory], target/ghostty by default; the source
 # ends up in <output directory>/libghostty-vt-<version> and the packages beside it in
 # libghostty-vt-<version>-deps.
@@ -13,9 +13,9 @@
 # PACKAGING-LIBGHOSTTY.md) once before pinning their sha256s.
 set -eu
 
-version=1.0.0
-src_sha256=4a6ef758be721923e1969e7b81b443dcc92d8dd3fb5a39600c03a8817a753676
-deps_sha256=4d5ea5e448e4c7ea8fb55ccbaa8668f2a97d44f438cee831e2b7ecd162d85c29
+version=1.1.0
+src_sha256=e6bc7f1299b57c74c61fbf8d8a05cc102974d0a848731dae568bb7a362eee570
+deps_sha256=a4165a3ad16193a0740eb77d1b1379d43cfd90f42d42a89bf74ce21794eb5ac8
 name=libghostty-vt-$version
 base=https://release.files.ghostty.org/libghostty-vt/$version
 

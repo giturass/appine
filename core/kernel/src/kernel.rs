@@ -26,12 +26,12 @@
 //! only by FUTEX_WAKE, signals and the ending of the thread group.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 
 use appine_engine::DbtStats;
@@ -44,7 +44,7 @@ use crate::futex::Futexes;
 use crate::mm::Mm;
 use crate::process::{CpuTime, ExitStatus, ThreadGroup, Tier};
 use crate::task::{Task, TaskState};
-use crate::tty::Tty;
+use crate::tty::{Tty, TtyOutput};
 use crate::uaccess::UserSlice;
 use crate::vfs::store::Ino;
 use crate::vfs::{Node, Vfs};
@@ -145,10 +145,66 @@ thread_local! {
 
 // ---- Global state ----
 
+/// Objects a [`Waiter`] listens for on [`wake::FILE`]: any object, up to two objects stored inline
+/// without heap allocation or sorting, or a sorted heap slice for 3+ objects.
+enum Wanted {
+    Any,
+    Inline([wake::Object; 2], u8),
+    Many(Box<[wake::Object]>),
+}
+
+impl Wanted {
+    fn from_slice(objects: Option<&[wake::Object]>) -> Self {
+        match objects {
+            None => Self::Any,
+            Some([]) => Self::Inline([0, 0], 0),
+            Some(&[a]) => Self::Inline([a, 0], 1),
+            Some(&[a, b]) => Self::Inline([a, b], 2),
+            Some(slice) => {
+                let mut boxed = Box::<[wake::Object]>::from(slice);
+                boxed.sort_unstable();
+                Self::Many(boxed)
+            }
+        }
+    }
+
+    fn as_slice(&self) -> Option<&[wake::Object]> {
+        match self {
+            Self::Any => None,
+            Self::Inline(arr, n) => Some(&arr[..usize::from(*n)]),
+            Self::Many(boxed) => Some(boxed),
+        }
+    }
+
+    fn contains(&self, obj: wake::Object) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Inline(_, 0) => false,
+            Self::Inline([a, _], 1) => *a == obj,
+            Self::Inline([a, b], _) => *a == obj || *b == obj,
+            Self::Many(boxed) => boxed.binary_search(&obj).is_ok(),
+        }
+    }
+
+    fn contains_any(&self, objects: &[wake::Object]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Inline(_, 0) => false,
+            Self::Inline([a, _], 1) => objects.contains(a),
+            Self::Inline([a, b], _) => objects.iter().any(|o| *o == *a || *o == *b),
+            Self::Many(boxed) => objects.iter().any(|o| boxed.binary_search(o).is_ok()),
+        }
+    }
+
+    fn affects_pipe_watch_mask(&self) -> bool {
+        !matches!(self, Self::Inline(_, 0))
+    }
+}
+
 /// A waiting thread: its event, the channels it is interested in ([`wake`]) and the objects it
-/// waits on (sorted; with None, a change on any object wakes it). One epoll may watch thousands
-/// of files, and the list is searched every time an object changes, hence binary search.
-type Waiter = (Arc<Event>, u32, Option<Box<[wake::Object]>>);
+/// waits on ([`Wanted`]). One poll may watch thousands of files, so 3+ objects stay sorted for
+/// binary search while 0–2 objects stay inline without heap allocation.
+type Waiter = (Arc<Event>, u32, Wanted);
 /// Pid 1 of a pid namespace waiting for the processes in the namespace to be reaped: the
 /// namespace, the process, and the process groups that may become orphaned.
 type HeldReaper = (Rc<crate::pidns::PidNs>, Rc<RefCell<ThreadGroup>>, Vec<Tid>);
@@ -172,6 +228,13 @@ pub(crate) struct Kernel {
     pub watched: BTreeMap<Tid, Option<ExitStatus>>,
     /// Root filesystem; without it the guest sees no filesystem at all.
     pub gpu: Option<Arc<dyn crate::gpu::Renderer>>,
+    /// Virtual ALSA audio card when the host supplied an audio backend.
+    pub audio: Option<Arc<crate::audio::AudioCard>>,
+    /// Host Wayland display backend when enabled.
+    pub display: Option<Arc<dyn crate::display::DisplayBackend>>,
+    /// Pinned listening AF_UNIX socket for `/run/appine/wayland-0` so [`crate::unix::Names`]'s
+    /// weak entry stays live until kernel teardown.
+    pub display_listener: Option<crate::syscall::SocketRef>,
     pub vfs: Option<Rc<crate::vfs::Vfs>>,
     /// The Machine is shutting down: the timer thread exits.
     pub shutting_down: bool,
@@ -281,6 +344,8 @@ pub(crate) struct Kernel {
     pub stubs: RefCell<crate::stub::Stubs>,
     /// Groups in which address spaces of the same program share Tier 1 translations
     /// ([`crate::mm::CodeGroup`]).
+    pub dbt_cache: Option<Arc<crate::dbt_cache::DbtDiskCache>>,
+    pub dbt_quiescent: crate::dbt_cache::QuiescentTracker,
     pub code_groups: crate::mm::CodeGroups,
     /// Load average ([`crate::loadavg`]).
     pub load: crate::loadavg::LoadAvg,
@@ -297,6 +362,10 @@ pub(crate) struct Kernel {
     pub ex_gates: Vec<crate::syscall::ExGate>,
     /// Object-to-epoll subscriptions for event-driven epoll readiness tracking (`syscall::poll`).
     pub epoll_watches: Rc<RefCell<crate::syscall::EpollWatches>>,
+    /// Cached Bloom filter of `waiters` and `epoll_watches` objects for [`Kernel::pipe_watch_mask`].
+    pipe_watch_cache: Cell<u64>,
+    /// Shared with [`Kernel::epoll_watches`]; set whenever `waiters` or watched epoll objects change.
+    pipe_watch_dirty: Rc<Cell<bool>>,
     /// Open files with `O_ASYNC` set (the fasync of `syscall::poll`).
     pub fasync: Vec<crate::syscall::Fasync>,
     /// AIO contexts with a pending poll that signals an eventfd, completed by the timer thread
@@ -344,6 +413,8 @@ pub(crate) struct Kernel {
     /// The written values of the sysctls procfs only records (`crate::pseudo::RECORDED`, by path);
     /// a missing one still has its default.
     pub sysctls: BTreeMap<&'static [u8], i64>,
+    /// Backs `/proc/sys/dev/tty/legacy_tiocsti`.
+    pub legacy_tiocsti: bool,
     /// `/proc/sys/kernel/modprobe` (only recorded: there are no modules).
     pub modprobe: Vec<u8>,
     /// `/proc/sys/kernel/tainted`: the taint flags written by privileged processes (Appine itself
@@ -355,8 +426,22 @@ pub(crate) struct Kernel {
     /// All inotify watches. Open files must report `IN_CLOSE_*` when destroyed, so it is shared
     /// through Rc.
     pub inotify: Rc<RefCell<crate::syscall::Registry>>,
+    /// Per-instance eventfd ID allocator (`eventfd-id` in `/proc/<pid>/fdinfo`). Shared through
+    /// `Rc` so dropping an `EventFd` returns its ID.
+    pub eventfd_ids: Rc<RefCell<crate::fd::EventFdIds>>,
     /// Read-only file mappings shared by all address spaces ([`crate::mm::FileMaps`]).
     pub file_maps: crate::mm::FileMaps,
+    /// Shared with [`Shared::fast`]: incremented by [`Kernel::fast_changed`] and
+    /// [`Shared::fast_changed`] whenever state recorded for no-BKL syscalls may be stale.
+    fast: Arc<AtomicU64>,
+    /// Shared with [`Shared::consoles_out`]: lock-free lookup of host-console output channels.
+    consoles_out: Arc<RwLock<BTreeMap<u32, Arc<TtyOutput>>>>,
+    /// Shared with [`Shared::console_meta_epoch`]: bumped whenever `ConsoleRead` metadata
+    /// (foreground pgrp, session, termios lflag, foreground task comm/args/mm) may have changed.
+    console_meta_epoch: Arc<AtomicU64>,
+    /// Shared with [`Shared::shutting_down`]: mirrors `self.shutting_down` for lock-free host
+    /// console readers.
+    shutting_down_flag: Arc<AtomicBool>,
 }
 
 // SAFETY: Kernel and the Rc/RefCell in it are accessed only while holding the BKL (the
@@ -368,6 +453,7 @@ impl Kernel {
         // Record the host's CPUs before any guest thread changes the host affinity
         appine_hal::host_cpus();
         let init_ns = crate::nsproxy::NsProxy::init();
+        let pipe_watch_dirty = Rc::new(Cell::new(false));
         Kernel {
             tasks: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -376,6 +462,9 @@ impl Kernel {
             tier,
             watched: BTreeMap::new(),
             gpu: None,
+            audio: None,
+            display: None,
+            display_listener: None,
             vfs: None,
             shutting_down: false,
             dbt_stats: None,
@@ -433,6 +522,8 @@ impl Kernel {
             threads_max: crate::process::default_threads_max(),
             pid_max: PID_MAX,
             oom: Default::default(),
+            dbt_cache: None,
+            dbt_quiescent: crate::dbt_cache::QuiescentTracker::new(),
             code_groups: Default::default(),
             load: crate::loadavg::LoadAvg::new(Instant::now()),
             trace_exits: Vec::new(),
@@ -440,7 +531,11 @@ impl Kernel {
             waiters: Vec::new(),
             edge_waiters: Vec::new(),
             ex_gates: Vec::new(),
-            epoll_watches: Rc::default(),
+            epoll_watches: Rc::new(RefCell::new(crate::syscall::EpollWatches::new(
+                pipe_watch_dirty.clone(),
+            ))),
+            pipe_watch_cache: Cell::new(0),
+            pipe_watch_dirty,
             fasync: Vec::new(),
             aio_polls: Vec::new(),
             icmp_taps: Vec::new(),
@@ -460,11 +555,77 @@ impl Kernel {
             aio_max_nr: 65536,
             ucounts: Default::default(),
             sysctls: BTreeMap::new(),
+            legacy_tiocsti: false,
             modprobe: b"/sbin/modprobe".to_vec(),
             tainted: 0,
             unhandled_rs: Default::default(),
             inotify: Rc::default(),
+            eventfd_ids: Rc::default(),
             file_maps: Default::default(),
+            fast: Arc::new(AtomicU64::new(0)),
+            consoles_out: Arc::new(RwLock::new(BTreeMap::new())),
+            console_meta_epoch: Arc::new(AtomicU64::new(1)),
+            shutting_down_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Marks state recorded for no-BKL syscalls (`syscall::fast`) as stale. Called while holding
+    /// the BKL from paths that hold only `&Kernel` (such as `/proc/<pid>/uid_map` and `gid_map`
+    /// writes).
+    pub fn fast_changed(&self) {
+        self.fast.fetch_add(1, Ordering::Release);
+    }
+
+    /// Invalidates cached host-console `ConsoleRead` metadata (`password_input`, `fg_pgrp`,
+    /// `fg_key`). Called under the BKL whenever termios, foreground group, process group/session,
+    /// comm, args/mm, or group membership changes.
+    pub(crate) fn console_meta_changed(&self) {
+        self.console_meta_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn register_console_output(&self, id: u32, out: Arc<TtyOutput>) {
+        self.consoles_out
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, out);
+    }
+
+    pub(crate) fn unregister_console_output(&self, id: u32) -> Option<Arc<TtyOutput>> {
+        self.consoles_out
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
+    }
+
+    /// Marks shutdown for lock-free host console readers and wakes every console reader parked on
+    /// its per-console event.
+    pub(crate) fn close_all_consoles(&self) {
+        self.shutting_down_flag.store(true, Ordering::Release);
+        let outputs: Vec<Arc<TtyOutput>> = {
+            let mut map = self
+                .consoles_out
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        for out in outputs {
+            out.mark_console_closed();
+        }
+    }
+
+    /// Wakes every lock-free host console reader parked on its per-console event so test hooks
+    /// (`Trap::HostCall`) re-check without closing any console.
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    pub(crate) fn wake_all_consoles(&self) {
+        let outputs: Vec<Arc<TtyOutput>> = self
+            .consoles_out
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for out in outputs {
+            out.wake_host();
         }
     }
 
@@ -621,6 +782,12 @@ impl Kernel {
         &mut self.ipcs.get_mut(&id).expect("IPC namespace in use").1
     }
 
+    /// Whether any [`crate::nsproxy::IpcNs`] of this kernel dropped since the last [`collect_ipc`].
+    #[inline]
+    pub fn ipc_dead(&self) -> bool {
+        self.ipc_dead.get()
+    }
+
     /// Drops the objects of IPC namespaces with no remaining references (Linux's `free_ipc_ns`;
     /// for shared memory segments still mapped, the mappings keep the memory). Returns immediately
     /// unless an [`crate::nsproxy::IpcNs`] dropped since the last sweep.
@@ -715,29 +882,95 @@ impl Kernel {
 
     /// The open files in all fd tables. An open file in several fd tables appears that many times.
     pub(crate) fn open_files(&self) -> Vec<FileRef> {
-        let mut tables: Vec<Rc<RefCell<FdTable>>> = Vec::new();
+        self.open_files_matching(|_| true)
+    }
+
+    pub(crate) fn open_files_matching(
+        &self,
+        mut matches: impl FnMut(&FileRef) -> bool,
+    ) -> Vec<FileRef> {
+        let mut tables = HashSet::new();
         let mut files = Vec::new();
-        for t in self.tasks.values() {
-            let fds = t.res.borrow().fds.clone();
-            if tables.iter().any(|p| Rc::ptr_eq(p, &fds)) {
-                continue;
+        for task in self.tasks.values() {
+            let res = task.res.borrow();
+            if tables.insert(Rc::as_ptr(&res.fds)) {
+                files.extend(res.fds.borrow().files().filter(|f| matches(f)).cloned());
             }
-            {
-                let table = fds.borrow();
-                files.extend(
-                    table
-                        .open_fds()
-                        .into_iter()
-                        .filter_map(|fd| table.get(fd).ok()),
-                );
-            }
-            tables.push(fds);
         }
         files
     }
 
+    pub(crate) fn has_object_watchers(&self, obj: wake::Object) -> bool {
+        let epoll_watching = self
+            .epoll_watches
+            .try_borrow()
+            .map_or(true, |w| w.has_object(obj));
+        epoll_watching
+            || !self.ex_gates.is_empty()
+            || self
+                .waiters
+                .iter()
+                .any(|(_, interest, wanted)| interest & wake::FILE != 0 && wanted.contains(obj))
+    }
+
+    pub(crate) fn has_edge_pipe_watchers(&self) -> bool {
+        !self.edge_waiters.is_empty()
+            || !self.ex_gates.is_empty()
+            || !self.fasync.is_empty()
+            || self
+                .epoll_watches
+                .try_borrow()
+                .map_or(true, |w| w.has_et_pipes())
+    }
+
+    /// A 64-bit Bloom filter for object-specific FILE waits and tracked epoll objects. Collisions
+    /// send I/O through the BKL. Global watchers (edge waiters, exclusive gates, O_ASYNC, AIO
+    /// polls, and wildcard FILE waiters) cover every pipe and PTY.
+    fn pipe_watch_mask(&self) -> u64 {
+        if !self.edge_waiters.is_empty()
+            || !self.ex_gates.is_empty()
+            || !self.fasync.is_empty()
+            || !self.aio_polls.is_empty()
+        {
+            return u64::MAX;
+        }
+        if !self.pipe_watch_dirty.get() {
+            return self.pipe_watch_cache.get();
+        }
+        let Ok(watches) = self.epoll_watches.try_borrow() else {
+            return u64::MAX;
+        };
+        let mut mask = watches.watch_mask();
+        drop(watches);
+        for (_, interest, wanted) in &self.waiters {
+            if interest & wake::FILE == 0 {
+                continue;
+            }
+            let Some(objects) = wanted.as_slice() else {
+                self.pipe_watch_cache.set(u64::MAX);
+                self.pipe_watch_dirty.set(false);
+                return u64::MAX;
+            };
+            for &obj in objects {
+                mask |= pipe_watch_bit(obj);
+            }
+        }
+        self.pipe_watch_cache.set(mask);
+        self.pipe_watch_dirty.set(false);
+        mask
+    }
+
     fn flush_wakeups(&self) {
-        let (channels, objects) = PENDING.with_borrow_mut(std::mem::take);
+        let (channels, mut objects) = PENDING.with_borrow_mut(|(c, o)| {
+            let channels = *c;
+            *c = 0;
+            let objects = if o.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(o)
+            };
+            (channels, objects)
+        });
         if channels == 0 {
             return;
         }
@@ -748,14 +981,28 @@ impl Kernel {
             let hit = interest & channels & wake::ALL != 0
                 || interest & wake::FILE != 0
                     && !objects.is_empty()
-                    && wanted
-                        .as_ref()
-                        .is_none_or(|w| objects.iter().any(|o| w.binary_search(o).is_ok()));
+                    && wanted.contains_any(&objects);
             if hit {
                 signal_later(event);
             }
         }
+        // Return the buffer to PENDING so repeated wake-ups reuse its allocation instead of
+        // re-allocating on every BKL hold, capped to avoid pinning a one-off huge burst.
+        if objects.capacity() > 0 && objects.capacity() <= 1024 {
+            objects.clear();
+            PENDING.with_borrow_mut(|(_, o)| {
+                if o.is_empty() && objects.capacity() > o.capacity() {
+                    *o = objects;
+                }
+            });
+        }
     }
+}
+
+/// Whether this thread recorded any pending wake-up requests while holding the BKL.
+#[inline]
+pub(crate) fn has_pending_wakeups() -> bool {
+    PENDING.with_borrow(|(c, _)| *c != 0)
 }
 
 // ---- The BKL ----
@@ -771,11 +1018,47 @@ const BKL_SPIN: std::time::Duration = std::time::Duration::from_micros(30);
 /// ([`Shared::dns_answers`]).
 pub(crate) type DnsAnswers = Mutex<Vec<(u64, Vec<u8>)>>;
 
+/// Hash object addresses including their higher bits (allocator alignment varies).
+pub(crate) fn pipe_watch_bit(obj: wake::Object) -> u64 {
+    1 << ((obj as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
+
+const BKL_ACTIVE: usize = 1 << (usize::BITS - 1);
+
+/// Isolate gate traffic from the watchdog's Hold::held and other Shared fields.
+#[repr(align(64))]
+#[derive(Default)]
+struct FastPipeSync {
+    /// BKL_ACTIVE closes admission. The low bits count admitted fast callers.
+    gate: AtomicUsize,
+    watch_mask: AtomicU64,
+}
+
+/// Pins a period in which the owning kernel cannot access pipe cores or change waiters.
+pub(crate) struct FastPipeGate<'a>(&'a Shared);
+
+impl FastPipeGate<'_> {
+    pub(crate) fn kernel_id(&self) -> usize {
+        self.0.id()
+    }
+
+    pub(crate) fn pipe_watched(&self, bit: u64) -> bool {
+        self.0.fast_pipe.watch_mask.load(Ordering::Relaxed) & bit != 0
+    }
+}
+
+impl Drop for FastPipeGate<'_> {
+    fn drop(&mut self) {
+        self.0.fast_pipe.gate.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Kernel objects shared by all guest threads.
 pub(crate) struct Shared {
     kernel: Mutex<Kernel>,
     /// Whether some thread holds the BKL, and which ([`Hold`]).
     hold: Hold,
+    fast_pipe: FastPipeSync,
     /// The latest hold of the BKL that the watchdog found too long ([`crate::watchdog`]).
     pub stall: Mutex<Option<crate::watchdog::Stall>>,
     /// The number of threads spinning for the BKL: at most [`max_spinners`]; the others go
@@ -791,28 +1074,84 @@ pub(crate) struct Shared {
     /// [`crate::loadavg`]) have stopped: all threads are waiting.
     pub checks_idle: AtomicBool,
     /// Incremented whenever the state threads recorded for no-BKL syscalls may be stale
-    /// ([`Shared::fast_changed`]).
-    fast: AtomicU64,
-    /// The futex wait queue. No-BKL futexes (`syscall::fast`) take only this lock; it may also be
-    /// taken while holding the BKL, but not the other way round. Checking the futex value and
-    /// registering as a waiter happen in one hold of it, and waking takes it too, so no wake-up
-    /// is lost between the two.
-    futexes: Mutex<Futexes>,
+    /// ([`Shared::fast_changed`], [`Kernel::fast_changed`]).
+    fast: Arc<AtomicU64>,
+    /// Per-console decoupled output channels for lock-free `Machine::read_console*`.
+    consoles_out: Arc<RwLock<BTreeMap<u32, Arc<TtyOutput>>>>,
+    /// Generation counter for cached `ConsoleRead` metadata.
+    console_meta_epoch: Arc<AtomicU64>,
+    /// Lock-free mirror of `Kernel::shutting_down`.
+    shutting_down: Arc<AtomicBool>,
+    /// The sharded futex wait queues. No-BKL futexes (`syscall::fast`) lock only the relevant
+    /// bucket; bucket locks may also be taken while holding the BKL, but never the reverse.
+    futexes: Futexes,
+}
+
+/// Borrowed handle to [`Shared::futexes`]. Implements `Drop` so callers written against the
+/// former `MutexGuard<'_, Futexes>` keep working unchanged.
+pub(crate) struct FutexesRef<'a>(&'a Futexes);
+
+impl Deref for FutexesRef<'_> {
+    type Target = Futexes;
+    fn deref(&self) -> &Futexes {
+        self.0
+    }
+}
+
+impl Drop for FutexesRef<'_> {
+    fn drop(&mut self) {}
 }
 
 impl Shared {
     pub fn new(kernel: Kernel) -> Shared {
+        let fast = kernel.fast.clone();
+        let consoles_out = kernel.consoles_out.clone();
+        let console_meta_epoch = kernel.console_meta_epoch.clone();
+        let shutting_down = kernel.shutting_down_flag.clone();
         Shared {
             kernel: Mutex::new(kernel),
             hold: Hold::default(),
+            fast_pipe: FastPipeSync::default(),
             stall: Mutex::new(None),
             spinning: AtomicU32::new(0),
             timers: Arc::new(Event::new().expect("cannot create an eventfd for the timers")),
             dns_answers: Arc::new(Mutex::new(Vec::new())),
             checks_idle: AtomicBool::new(false),
-            fast: AtomicU64::new(0),
-            futexes: Mutex::new(Futexes::default()),
+            fast,
+            consoles_out,
+            console_meta_epoch,
+            shutting_down,
+            futexes: Futexes::new(),
         }
+    }
+
+    pub(crate) fn console_output(&self, id: u32) -> Option<Arc<TtyOutput>> {
+        self.consoles_out
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+    }
+
+    pub(crate) fn console_meta_epoch(&self) -> u64 {
+        self.console_meta_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_enter_fast_pipe(&self) -> Option<FastPipeGate<'_>> {
+        let gate = &self.fast_pipe.gate;
+        let mut count = gate.load(Ordering::Relaxed);
+        while count < BKL_ACTIVE - 1 {
+            match gate.compare_exchange_weak(count, count + 1, Ordering::Acquire, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(FastPipeGate(self)),
+                Err(current) => count = current,
+            }
+        }
+        None
     }
 
     /// Takes the BKL. A kernel-layer panic poisons the lock: the offending process has already
@@ -827,7 +1166,7 @@ impl Shared {
     /// threads are already spinning, go straight to sleep.
     pub fn lock(&self) -> Bkl<'_> {
         if let Ok(k) = self.kernel.try_lock() {
-            return Bkl::new(k, &self.hold);
+            return Bkl::new(k, self);
         }
         if self.spinning.fetch_add(1, Ordering::Acquire) < max_spinners() {
             if let Some(k) = self.spin() {
@@ -838,7 +1177,7 @@ impl Shared {
         }
         Bkl::new(
             self.kernel.lock().unwrap_or_else(PoisonError::into_inner),
-            &self.hold,
+            self,
         )
     }
 
@@ -855,7 +1194,7 @@ impl Shared {
                 };
                 if let Some(k) = k {
                     self.spinning.fetch_sub(1, Ordering::Release);
-                    return Some(Bkl::new(k, &self.hold));
+                    return Some(Bkl::new(k, self));
                 }
             }
             std::hint::spin_loop();
@@ -885,8 +1224,8 @@ impl Shared {
     }
 
     /// The state threads recorded for no-BKL syscalls (`syscall::fast`) may be stale: some
-    /// thread's root directory, current directory or credentials changed. Called while holding
-    /// the BKL.
+    /// thread's root directory, current directory, credentials or user-namespace ID maps changed.
+    /// Called while holding the BKL.
     pub fn fast_changed(&self) {
         self.fast.fetch_add(1, Ordering::Release);
     }
@@ -896,9 +1235,9 @@ impl Shared {
         self.fast.load(Ordering::Acquire)
     }
 
-    /// The futex wait queue ([`Shared::futexes`]).
-    pub fn futexes(&self) -> MutexGuard<'_, Futexes> {
-        self.futexes.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The sharded futex wait queues ([`Shared::futexes`]).
+    pub fn futexes(&self) -> FutexesRef<'_> {
+        FutexesRef(&self.futexes)
     }
 
     /// The thread is about to go on running guest code: wakes the timer thread if the periodic
@@ -930,15 +1269,30 @@ impl Shared {
 
 /// Proof of holding the BKL; on release it wakes the waiting threads, then returns to the host
 /// the host memory released while it was held ([`crate::mm::release_unmapped`]).
-pub(crate) struct Bkl<'a>(ManuallyDrop<MutexGuard<'a, Kernel>>, &'a Hold);
+pub(crate) struct Bkl<'a>(ManuallyDrop<MutexGuard<'a, Kernel>>, &'a Shared);
 
 impl<'a> Bkl<'a> {
-    fn new(guard: MutexGuard<'a, Kernel>, hold: &'a Hold) -> Bkl<'a> {
+    fn new(guard: MutexGuard<'a, Kernel>, shared: &'a Shared) -> Bkl<'a> {
+        let gate = &shared.fast_pipe.gate;
+        // Close admission before draining existing callers. Yield after a short
+        // spin so a preempted caller can finish its copy and release the gate.
+        if gate.fetch_or(BKL_ACTIVE, Ordering::Acquire) != 0 {
+            let mut spins = 0u32;
+            while gate.load(Ordering::Acquire) != BKL_ACTIVE {
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let hold = &shared.hold;
         hold.held.store(true, Ordering::Relaxed);
         hold.record();
         HELD.set(&hold.held as *const AtomicBool as usize);
         crate::mm::defer_unmaps();
-        Bkl(ManuallyDrop::new(guard), hold)
+        Bkl(ManuallyDrop::new(guard), shared)
     }
 }
 
@@ -958,9 +1312,11 @@ impl DerefMut for Bkl<'_> {
 impl Drop for Bkl<'_> {
     fn drop(&mut self) {
         // A terminal whose last master was closed while the lock was held must be hung up, and
-        // hanging up sends signals and wakes waiters
+        // hanging up sends signals and wakes waiters. Skip catch_unwind when nothing closed.
         let k: &mut Kernel = &mut self.0;
-        if crate::bug::catch(|| crate::syscall::hang_up_closed(k)).is_none() {
+        if crate::tty::has_closed()
+            && crate::bug::catch(|| crate::syscall::hang_up_closed(k)).is_none()
+        {
             crate::bug::report(format_args!("kernel panic while hanging up terminals"));
         }
         // Any IPC namespace whose last holder (task, nsfs file, pinned sysctl, or mount) dropped
@@ -969,15 +1325,23 @@ impl Drop for Bkl<'_> {
             crate::bug::report(format_args!("kernel panic while collecting IPC namespaces"));
         }
         // Contain wake-up matching so a panic can never skip releasing the BKL; on failure, wake
-        // all waiters directly so none remain parked forever
+        // all waiters directly so none remain parked forever. Skip catch_unwind when no wake-ups
+        // were queued during this hold.
         let k: &Kernel = &self.0;
-        if crate::bug::catch(|| k.flush_wakeups()).is_none() {
+        if has_pending_wakeups() && crate::bug::catch(|| k.flush_wakeups()).is_none() {
             crate::bug::report(format_args!("kernel panic while flushing wake-ups"));
             for (event, ..) in &k.waiters {
                 signal_later(event);
             }
         }
-        self.1.held.store(false, Ordering::Relaxed);
+        let sync = &self.1.fast_pipe;
+        let mask = k.pipe_watch_mask();
+        if sync.watch_mask.load(Ordering::Relaxed) != mask {
+            sync.watch_mask.store(mask, Ordering::Relaxed);
+        }
+        // Publish the mask, fd epochs and all BKL-side core mutations to the next fast entrant.
+        sync.gate.fetch_and(!BKL_ACTIVE, Ordering::Release);
+        self.1.hold.held.store(false, Ordering::Relaxed);
         // SAFETY: self.0 is not used after this
         unsafe { ManuallyDrop::drop(&mut self.0) };
         HELD.set(0);
@@ -1000,17 +1364,12 @@ fn max_spinners() -> u32 {
     *N.get_or_init(|| (appine_hal::host_cpus().len() / 2).clamp(1, 4) as u32)
 }
 
-/// Whether some thread holds the BKL, and which, for the watchdog ([`crate::watchdog`]) that reads
-/// it without the lock. Each holder writes it when it takes the lock ([`Hold::record`]). It sits
-/// on one cache line with `held`, which the holder writes then anyway, so the other stores add
-/// almost nothing to taking the lock; it reads no clock.
+/// Watchdog metadata written on each BKL acquisition ([`Hold::record`]), packed onto one 64-byte
+/// cache line separate from [`Hold::held`] so spinning waiters reading `held` do not contend with
+/// the holder's relaxed metadata stores.
 #[derive(Default)]
 #[repr(C, align(64))]
-pub(crate) struct Hold {
-    /// Some thread holds the BKL (only a hint): waiters read only this while spinning and try to
-    /// take the lock only when it looks free, so that the lock's cache line does not bounce
-    /// between cores.
-    held: AtomicBool,
+struct HoldInfo {
     /// How many times the lock was taken (wrapping): a different count is a different hold.
     count: AtomicU32,
     /// The holder's host tid.
@@ -1025,6 +1384,19 @@ pub(crate) struct Hold {
     doing: AtomicU64,
     /// The guest pc at that entry.
     pc: AtomicU64,
+}
+
+/// Whether some thread holds the BKL, and which, for the watchdog ([`crate::watchdog`]) that reads
+/// it without the lock. `held` sits on its own cache line away from [`HoldInfo`] so BKL spinners
+/// polling `held` do not false-share with the holder's [`Hold::record`] stores; it reads no clock.
+#[derive(Default)]
+#[repr(C, align(64))]
+pub(crate) struct Hold {
+    /// Some thread holds the BKL (only a hint): waiters read only this while spinning and try to
+    /// take the lock only when it looks free, so that the lock's cache line does not bounce
+    /// between cores.
+    held: AtomicBool,
+    info: HoldInfo,
 }
 
 /// One look at [`Hold`] while the BKL was held: the same values seen again mean the same hold.
@@ -1048,19 +1420,20 @@ impl Hold {
             tid => tid,
         };
         let e = DOING.get();
-        self.host_tid.store(host_tid, Ordering::Relaxed);
-        self.tid.store(e.tid, Ordering::Relaxed);
-        self.tgid.store(e.tgid, Ordering::Relaxed);
-        for (word, bytes) in self.comm.iter().zip(e.comm.chunks_exact(8)) {
+        let info = &self.info;
+        info.host_tid.store(host_tid, Ordering::Relaxed);
+        info.tid.store(e.tid, Ordering::Relaxed);
+        info.tgid.store(e.tgid, Ordering::Relaxed);
+        for (word, bytes) in info.comm.iter().zip(e.comm.chunks_exact(8)) {
             word.store(
                 u64::from_ne_bytes(bytes.try_into().unwrap()),
                 Ordering::Relaxed,
             );
         }
-        self.doing.store(e.doing.bits(), Ordering::Relaxed);
-        self.pc.store(e.pc, Ordering::Relaxed);
-        let count = self.count.load(Ordering::Relaxed).wrapping_add(1);
-        self.count.store(count, Ordering::Relaxed);
+        info.doing.store(e.doing.bits(), Ordering::Relaxed);
+        info.pc.store(e.pc, Ordering::Relaxed);
+        let count = info.count.load(Ordering::Relaxed).wrapping_add(1);
+        info.count.store(count, Ordering::Relaxed);
     }
 
     /// The current holder, None when the lock looks free. The fields are read one by one without
@@ -1070,19 +1443,20 @@ impl Hold {
         if !self.held.load(Ordering::Relaxed) {
             return None;
         }
+        let info = &self.info;
         let mut comm = [0; 16];
-        for (bytes, word) in comm.chunks_exact_mut(8).zip(&self.comm) {
+        for (bytes, word) in comm.chunks_exact_mut(8).zip(&info.comm) {
             bytes.copy_from_slice(&word.load(Ordering::Relaxed).to_ne_bytes());
         }
         Some(HoldSample {
-            count: self.count.load(Ordering::Relaxed),
-            host_tid: self.host_tid.load(Ordering::Relaxed),
+            count: info.count.load(Ordering::Relaxed),
+            host_tid: info.host_tid.load(Ordering::Relaxed),
             entry: Entry {
-                tid: self.tid.load(Ordering::Relaxed),
-                tgid: self.tgid.load(Ordering::Relaxed),
+                tid: info.tid.load(Ordering::Relaxed),
+                tgid: info.tgid.load(Ordering::Relaxed),
                 comm,
-                doing: Doing::from_bits(self.doing.load(Ordering::Relaxed)),
-                pc: self.pc.load(Ordering::Relaxed),
+                doing: Doing::from_bits(info.doing.load(Ordering::Relaxed)),
+                pc: info.pc.load(Ordering::Relaxed),
             },
         })
     }
@@ -1193,9 +1567,7 @@ pub(crate) fn bkl_held() -> bool {
     HELD.get() != 0
 }
 
-/// Which kernel's BKL the current thread holds ([`Shared::id`]), 0 meaning none. Used only by
-/// checking builds ([`crate::vfs::store::Store::guard_with_bkl`]).
-#[cfg(any(debug_assertions, feature = "borrow-check"))]
+/// Which kernel's BKL the current thread holds ([`Shared::id`]), 0 meaning none.
 pub(crate) fn bkl_holder() -> usize {
     HELD.get()
 }
@@ -1359,8 +1731,21 @@ impl<'a> Cx<'a> {
         self.t.group.borrow().nofile()
     }
 
-    /// Installs a new descriptor for the calling process.
+    /// Records the calling thread as opener before publishing a new file description.
+    pub fn record_opener(&self, file: &FileRef) {
+        file.borrow_mut()
+            .f_cred
+            .get_or_insert_with(|| self.task.cred.borrow().file_cred());
+    }
+
+    /// Installs a newly opened file for the calling process.
     pub fn install_fd(&self, file: FileRef, cloexec: bool) -> Result<i32, Errno> {
+        self.record_opener(&file);
+        self.duplicate_fd(file, cloexec)
+    }
+
+    /// Adds a descriptor for an existing open file, preserving its opener.
+    pub fn duplicate_fd(&self, file: FileRef, cloexec: bool) -> Result<i32, Errno> {
         self.fds_mut()
             .install_capped(file, cloexec, 0..self.nofile(), self.kr().nr_open)
     }
@@ -1489,7 +1874,8 @@ impl<'a> Cx<'a> {
     /// Replaces the current thread's credentials (without the side effects of Linux's
     /// `commit_creds`, which `syscall::cred` adds): the main thread's are also the process's
     /// ([`ThreadGroup::cred`]). The no-BKL path records them ([`Shared::fast_changed`]).
-    pub fn set_cred(&self, cred: crate::cred::Cred) {
+    pub fn set_cred(&self, mut cred: crate::cred::Cred) {
+        cred.mint_identity();
         if self.tid() == self.tgid() {
             self.t.group.borrow_mut().cred = cred.clone();
         }
@@ -1501,14 +1887,14 @@ impl<'a> Cx<'a> {
     /// (kernel IDs, Linux's `cred_to_ucred`).
     pub fn ucred(&self) -> crate::unix::Ucred {
         let c = self.task.cred.borrow();
-        crate::unix::Ucred::of(self.tgid(), c.euid, c.egid)
+        crate::unix::Ucred::new(self.tgid(), &self.t.group, c.euid, c.egid)
     }
 
     /// The `SCM_CREDENTIALS` attached when none is declared: the pid and the current thread's real
     /// user and group IDs (Linux's `maybe_add_creds` uses `current_uid_gid`).
     pub fn scm_cred(&self) -> crate::unix::Ucred {
         let c = self.task.cred.borrow();
-        crate::unix::Ucred::of(self.tgid(), c.ruid, c.rgid)
+        crate::unix::Ucred::new(self.tgid(), &self.t.group, c.ruid, c.rgid)
     }
 
     /// File-creation mask.
@@ -1646,36 +2032,41 @@ pub(crate) fn block_for<'a>(
     interest: u32,
     objects: Option<&[wake::Object]>,
 ) -> (Bkl<'a>, Result<(), Errno>) {
-    const POLLIN: i16 = 1;
     crate::cell::assert_none_held();
     let listed = interest != 0;
+    let mut dirty_watch = false;
     if listed {
-        let objects = objects.map(|o| {
-            let mut o = Box::<[wake::Object]>::from(o);
-            o.sort_unstable();
-            o
-        });
-        k.waiters.push((event.clone(), interest, objects));
+        let wanted = Wanted::from_slice(objects);
+        dirty_watch = interest & wake::FILE != 0 && wanted.affects_pipe_watch_mask();
+        k.waiters.push((event.clone(), interest, wanted));
+        if dirty_watch {
+            k.pipe_watch_dirty.set(true);
+        }
     }
     drop(k);
     let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    let mut fds: Vec<(i32, i16, i16)> = host.iter().map(|&(fd, ev, _)| (fd, ev, 0)).collect();
-    fds.push((event.fd(), POLLIN, 0));
-    let r = appine_hal::poll(&mut fds, timeout);
+    let wait_res = if host.is_empty() {
+        event.wait(timeout)
+    } else {
+        event.poll_with(host, timeout).map(|(_, signaled)| signaled)
+    };
+    let (r, event_signaled) = match wait_res {
+        Ok(signaled) => (Ok(()), signaled),
+        // A host signal interrupted the wait (a debugger, say): treat it as an ordinary wake-up;
+        // conservatively clear the event on any error in case a signal raced with teardown.
+        Err(e) if e == Errno::EINTR.0 => (Ok(()), true),
+        Err(e) => (Err(Errno(e)), true),
+    };
     let mut k = shared.lock();
-    event.clear();
+    if event_signaled || event.is_signaled() {
+        event.clear();
+    }
     if listed {
         k.waiters.retain(|(e, ..)| !Arc::ptr_eq(e, event));
+        if dirty_watch {
+            k.pipe_watch_dirty.set(true);
+        }
     }
-    for (h, f) in host.iter_mut().zip(&fds) {
-        h.2 = f.2;
-    }
-    let r = match r {
-        Ok(_) => Ok(()),
-        // A host signal interrupted poll (a debugger, say): treat it as an ordinary wake-up
-        Err(e) if e == Errno::EINTR.0 => Ok(()),
-        Err(e) => Err(Errno(e)),
-    };
     (k, r)
 }
 
@@ -1775,7 +2166,9 @@ pub(crate) mod tests {
         let a = Shared::new(Kernel::new(Tier::Interpreter));
         let b = Shared::new(Kernel::new(Tier::Interpreter));
         let event = Arc::new(Event::new().unwrap());
-        a.lock().waiters.push((event.clone(), wake::LOCK, None));
+        a.lock()
+            .waiters
+            .push((event.clone(), wake::LOCK, Wanted::Any));
         // Requests made without holding the BKL are ignored rather than leaking into a later
         // kernel's lock release
         request_wake_on(wake::LOCK);
@@ -2081,5 +2474,176 @@ pub(crate) mod tests {
             ns_id
         };
         assert!(!a.lock().ipcs.contains_key(&ns_id));
+    }
+
+    #[test]
+    fn hold_separates_held_from_watchdog_info_cache_line() {
+        assert!(std::mem::offset_of!(Hold, info) >= 64);
+        assert!(std::mem::size_of::<HoldInfo>() <= 64);
+    }
+
+    #[test]
+    fn pending_wakeups_reuses_object_vec_capacity() {
+        let shared = Shared::new(Kernel::new(Tier::Interpreter));
+        {
+            let _k = shared.lock();
+            request_wake_object(0x1000);
+            request_wake_object(0x2000);
+            assert!(has_pending_wakeups());
+        }
+        assert!(!has_pending_wakeups());
+        let cap_after_first = PENDING.with_borrow(|(_, o)| {
+            assert!(o.is_empty());
+            o.capacity()
+        });
+        assert!(cap_after_first >= 2);
+        {
+            let _k = shared.lock();
+            request_wake_object(0x3000);
+        }
+        let cap_after_second = PENDING.with_borrow(|(_, o)| {
+            assert!(o.is_empty());
+            o.capacity()
+        });
+        assert_eq!(cap_after_second, cap_after_first);
+    }
+
+    #[test]
+    fn wanted_inline_and_many_matching() {
+        let any = Wanted::from_slice(None);
+        assert!(matches!(any, Wanted::Any));
+        assert!(any.as_slice().is_none());
+        assert!(any.contains(0x100));
+        assert!(any.contains_any(&[0x100]));
+        assert!(any.affects_pipe_watch_mask());
+
+        let empty = Wanted::from_slice(Some(&[]));
+        assert!(matches!(empty, Wanted::Inline(_, 0)));
+        assert_eq!(empty.as_slice(), Some(&[][..]));
+        assert!(!empty.contains(0x100));
+        assert!(!empty.contains_any(&[0x100]));
+        assert!(!empty.affects_pipe_watch_mask());
+
+        let one = Wanted::from_slice(Some(&[0x200]));
+        assert!(matches!(one, Wanted::Inline(_, 1)));
+        assert_eq!(one.as_slice(), Some(&[0x200][..]));
+        assert!(one.contains(0x200));
+        assert!(!one.contains(0x300));
+        assert!(one.contains_any(&[0x100, 0x200]));
+        assert!(!one.contains_any(&[0x100, 0x300]));
+        assert!(one.affects_pipe_watch_mask());
+
+        // 2 objects stay inline without sorting.
+        let two = Wanted::from_slice(Some(&[0x400, 0x200]));
+        assert!(matches!(two, Wanted::Inline(_, 2)));
+        assert_eq!(two.as_slice(), Some(&[0x400, 0x200][..]));
+        assert!(two.contains(0x200));
+        assert!(two.contains(0x400));
+        assert!(!two.contains(0x300));
+        assert!(two.contains_any(&[0x100, 0x200]));
+        assert!(two.contains_any(&[0x400]));
+        assert!(!two.contains_any(&[0x100, 0x300]));
+        assert!(two.affects_pipe_watch_mask());
+
+        // 3+ objects spill to a sorted boxed slice for binary search.
+        let many = Wanted::from_slice(Some(&[0x500, 0x100, 0x300, 0x200]));
+        assert!(matches!(many, Wanted::Many(_)));
+        assert_eq!(many.as_slice(), Some(&[0x100, 0x200, 0x300, 0x500][..]));
+        for obj in [0x100, 0x200, 0x300, 0x500] {
+            assert!(many.contains(obj));
+            assert!(many.contains_any(&[0x999, obj]));
+        }
+        assert!(!many.contains(0x400));
+        assert!(!many.contains_any(&[0x050, 0x400, 0x600]));
+        assert!(many.affects_pipe_watch_mask());
+    }
+
+    #[test]
+    fn pipe_watch_mask_cache_invalidation() {
+        let shared = Arc::new(Shared::new(Kernel::new(Tier::Interpreter)));
+        {
+            let k = shared.lock();
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_mask(), 0);
+        }
+
+        // Helper that runs one block_for wait on a background thread and lets `check` inspect
+        // `Kernel` while the waiter is parked.
+        let run_wait =
+            |interest: u32, objects: Option<Vec<wake::Object>>, check: &dyn Fn(&Kernel)| {
+                let event = Arc::new(Event::new().unwrap());
+                let wake_ev = event.clone();
+                let s = shared.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let k = s.lock();
+                    tx.send(()).unwrap();
+                    let (_k, r) = block_for(
+                        &s,
+                        k,
+                        &event,
+                        Some(Instant::now() + std::time::Duration::from_secs(5)),
+                        &mut [],
+                        interest,
+                        objects.as_deref(),
+                    );
+                    r.unwrap();
+                });
+                rx.recv().unwrap();
+                {
+                    let k = shared.lock();
+                    check(&k);
+                }
+                wake_ev.signal();
+                handle.join().unwrap();
+            };
+
+        // Non-FILE waiters and 0-object FILE waiters leave the cache clean at 0.
+        run_wait(wake::CHILD, None, &|k| {
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_mask(), 0);
+        });
+        run_wait(wake::FILE, Some(Vec::new()), &|k| {
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_mask(), 0);
+        });
+
+        // Object-specific FILE waiter dirties the cache on push, Bkl::drop recomputes and clears
+        // dirty, and waiter exit dirties and restores the mask to 0.
+        let obj1: wake::Object = 0x1234_5000;
+        let obj2: wake::Object = 0x5678_9000;
+        run_wait(wake::FILE, Some(vec![obj1, obj2]), &|k| {
+            let expected = pipe_watch_bit(obj1) | pipe_watch_bit(obj2);
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_cache.get(), expected);
+            assert_eq!(
+                shared.fast_pipe.watch_mask.load(Ordering::Relaxed),
+                expected
+            );
+            assert_eq!(k.pipe_watch_mask(), expected);
+        });
+        {
+            let k = shared.lock();
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_cache.get(), 0);
+            assert_eq!(shared.fast_pipe.watch_mask.load(Ordering::Relaxed), 0);
+            assert_eq!(k.pipe_watch_mask(), 0);
+        }
+
+        // Wildcard FILE waiter forces u64::MAX and clears on exit.
+        run_wait(wake::FILE, None, &|k| {
+            assert_eq!(k.pipe_watch_mask(), u64::MAX);
+        });
+        assert_eq!(shared.lock().pipe_watch_mask(), 0);
+
+        // Global watchers (edge_waiters) override cached mask to u64::MAX and restore cleanly.
+        {
+            let mut k = shared.lock();
+            let ev = Arc::new(Event::new().unwrap());
+            k.edge_waiters.push(ev);
+            assert_eq!(k.pipe_watch_mask(), u64::MAX);
+            k.edge_waiters.clear();
+            assert_eq!(k.pipe_watch_mask(), 0);
+        }
     }
 }

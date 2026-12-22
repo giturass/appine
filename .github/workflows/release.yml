@@ -21,8 +21,64 @@ env:
   BUILD_TOOLS_VERSION: 36.0.0
 
 jobs:
+  shared-storage:
+    name: Shared storage on both CPU tiers
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      APPINE_REQUIRE_ROOTFS: 1
+    steps:
+      - name: Validate requested source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          if [[ ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::source_sha must be a full lowercase 40-character commit SHA"
+            exit 1
+          fi
+
+      - name: Checkout Appine
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          path: appine
+          persist-credentials: false
+
+      - name: Confirm source revision
+        working-directory: appine
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - name: Install pinned Rust toolchain
+        working-directory: appine
+        run: rustup toolchain install
+
+      - name: Install host test compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: appine -> target
+
+      - uses: actions/cache@v6
+        with:
+          path: appine/target/rootfs
+          key: appine-rootfs-${{ hashFiles('appine/scripts/fetch-rootfs') }}
+
+      - name: Fetch rootfs
+        working-directory: appine
+        run: scripts/fetch-rootfs
+
+      - name: Test live shared-storage mounts
+        working-directory: appine
+        run: cargo test --locked -p appine-run --test shared_storage
+
   release:
     name: Signed Appine arm64 release
+    needs: shared-storage
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -127,9 +183,9 @@ jobs:
         working-directory: appine
         run: scripts/fetch-virglrenderer
 
-      - name: Build and lint release
+      - name: Build release and compile Android tests
         working-directory: appine/android
-        run: ./gradlew --no-daemon --no-configuration-cache assembleRelease lintRelease --console=plain
+        run: ./gradlew --no-daemon --no-configuration-cache assembleRelease lintRelease testReleaseUnitTest compileDebugAndroidTestKotlin --console=plain
 
       - name: Restore Appine release signing key
         env:
@@ -156,7 +212,12 @@ jobs:
             fi
           done
           mkdir -p target/release
-          apk_name="appine-1.1.0-${SOURCE_SHA:0:7}-release.apk"
+          apk_version="$(awk -F '"' '/^[[:space:]]*versionName = / { print $2 }' appine/android/app/build.gradle.kts)"
+          if [[ ! "$apk_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9]+)*$ ]]; then
+            echo "::error::Expected a release version in android/app/build.gradle.kts"
+            exit 1
+          fi
+          apk_name="appine-${apk_version}-${SOURCE_SHA:0:7}-release.apk"
           zipalign -P 16 -f 4 appine/android/app/build/outputs/apk/release/app-release.apk \
             "$RUNNER_TEMP/appine-aligned.apk"
           apksigner sign --ks "$RUNNER_TEMP/appine-release.p12" --ks-type PKCS12 \

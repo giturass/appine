@@ -6,6 +6,8 @@
 //! ready through [`Cx::wait`], releasing the BKL meanwhile; it can be interrupted by signals and
 //! times out according to `SO_RCVTIMEO`/`SO_SNDTIMEO`.
 
+use std::cell::Cell;
+use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -17,9 +19,9 @@ use crate::fd::{FileKind, FileRef, OpenFile, oflags};
 use crate::kernel::{Cx, request_wake_object, wake};
 use crate::net::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, InetSocket, NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT,
-    NETLINK_NETFILTER, NETLINK_ROUTE, NETLINK_SOCK_DIAG, NetlinkSocket, SOCK_DGRAM, SOCK_RAW,
-    SOCK_STREAM, Socket, TCP_CLOSE, TCP_INFO, TCP_LISTEN, ip_of, is_local, is_stub, map_proto,
-    mappable, servfail, stub_addr, translate_peer,
+    NETLINK_NETFILTER, NETLINK_ROUTE, NETLINK_SOCK_DIAG, NetlinkSocket, SO_PASSPIDFD, SO_PEERPIDFD,
+    SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Socket, TCP_CLOSE, TCP_INFO, TCP_LISTEN, ip_of, is_local,
+    is_stub, map_proto, mappable, servfail, stub_addr, translate_peer,
 };
 use crate::process::Signal;
 use crate::signal::{self, SigInfo};
@@ -36,6 +38,10 @@ const IP_TOS: i32 = 1;
 const IP_TTL: i32 = 2;
 const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_TCP: i32 = 6;
+const TCP_AO_ADD_KEY: i32 = 38;
+const TCP_AO_REPAIR: i32 = 42;
+const OPT_MAX: usize = 256;
+const TCP_AO_OPT_MAX: usize = 512;
 const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: i32 = 26;
 const IPPROTO_UDP: i32 = 17;
@@ -57,6 +63,7 @@ const NETLINK_CAP_ACK: i32 = 10;
 const NETLINK_EXT_ACK: i32 = 11;
 const NETLINK_GET_STRICT_CHK: i32 = 12;
 const SCM_CREDENTIALS: i32 = 2;
+const SO_DEVMEM_DONTNEED: i32 = 80;
 const SO_REUSEADDR: i32 = 2;
 const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
@@ -78,6 +85,7 @@ const SO_ATTACH_FILTER: i32 = 26;
 const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 const SO_DETACH_FILTER: i32 = 27;
 const SO_LOCK_FILTER: i32 = 44;
+const SO_ATTACH_BPF: i32 = 50;
 /// The most instructions of a classic BPF program (`BPF_MAXINSNS`).
 const BPF_MAXINSNS: usize = 4096;
 
@@ -88,6 +96,7 @@ const MSG_DONTWAIT: u32 = 0x40;
 const MSG_ERRQUEUE: u32 = 0x2000;
 const MSG_WAITALL: u32 = 0x100;
 const MSG_NOSIGNAL: u32 = 0x4000;
+const MSG_SOCK_DEVMEM: u32 = 0x0200_0000;
 const MSG_FASTOPEN: u32 = 0x2000_0000;
 
 const POLLIN: i16 = 0x001;
@@ -98,6 +107,11 @@ const POLLERR: i16 = 0x008;
 const SOCKADDR_MAX: usize = 128;
 /// The most bytes per send or receive.
 pub(super) const MSG_MAX: usize = 1 << 20;
+/// Maximum per-thread socket I/O scratch buffer retained across syscalls (256 KiB).
+/// Transfers larger than this (up to [`MSG_MAX`]) use a transient allocation freed on drop.
+const NET_SCRATCH_CAP: usize = 256 * 1024;
+/// Maximum coalesced host spans for direct vectored `SOCK_STREAM` I/O.
+const DIRECT_IOV_MAX: usize = 64;
 
 // ---- Creating sockets ----
 
@@ -152,6 +166,7 @@ pub(super) fn socket(cx: &mut Cx<'_>, domain: i32, ty: u32, protocol: i32) -> Sy
                 let mut raw = crate::rawicmp::RawIcmp::new(domain, tap);
                 raw.sync_rcvbuf(fd);
                 s.icmp = Some(raw);
+                s.sync_fast();
                 // The timer thread watches aggregation points for waiters in poll and epoll: this
                 // one may be new, so wake it
                 crate::kernel::signal_later(&cx.shared.timers);
@@ -529,9 +544,12 @@ fn bind_raw(
         unreachable!("raw ICMP socket")
     };
     if let Some(new) = replacement {
-        let old = std::mem::replace(&mut s.fd, new.into_raw_fd());
+        let new_fd = new.into_raw_fd();
+        let new_fast = s.fast.replace_fd(new_fd);
+        let old_fast = std::mem::replace(&mut s.fast, new_fast);
+        s.fd = new_fd;
         s.icmp.as_mut().unwrap().sync_rcvbuf(s.fd);
-        appine_hal::net::close(old);
+        drop(old_fast);
     }
     s.route = None;
     s.any = s.net.is_some() && crate::netns::is_any(addr);
@@ -909,9 +927,16 @@ pub(super) fn listen(cx: &mut Cx<'_>, fd: i32, backlog: i32) -> SysResult {
             if s.filter.as_deref() == Some(DROP_TCP) {
                 defer_listen(s, backlog)?;
             } else {
-                appine_hal::net::listen(s.fd, backlog).map_err(Errno)?;
+                // Publish listening before host listen so a concurrent fast recvfrom never probes
+                // a host TCP_LISTEN socket and returns EAGAIN instead of ENOTCONN.
+                s.fast.sync_socket_state(s.fast_no_poll(), true);
+                if let Err(e) = appine_hal::net::listen(s.fd, backlog) {
+                    s.sync_fast();
+                    return Err(Errno(e));
+                }
             }
             s.listening = true;
+            s.sync_fast();
             // Mark the socket's binding as actively listening in the namespace (crate::netns)
             if let (Some(net), Some(id)) = (&s.net, s.listener)
                 && map_proto(s) == IPPROTO_TCP
@@ -935,7 +960,14 @@ pub(super) fn listen(cx: &mut Cx<'_>, fd: i32, backlog: i32) -> SysResult {
                 let comm = cx.task.comm.get();
                 let len = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
                 let comm = String::from_utf8_lossy(&comm[..len]).into_owned();
-                cx.kr().portmap.borrow_mut().listened(comm, port, host);
+                cx.kr().portmap.borrow_mut().listened(crate::ListenEvent {
+                    comm,
+                    port,
+                    host_port: host,
+                    address: ip,
+                    dual_stack: ip.is_ipv6() && ip.is_unspecified() && !is_v6only(s),
+                    interface: s.bound_dev_if,
+                });
             }
         }
         Socket::Netlink(_) => return Err(Errno::EOPNOTSUPP),
@@ -985,6 +1017,7 @@ fn defer_listen(s: &mut InetSocket, backlog: i32) -> Result<(), Errno> {
         reuse_addr,
         forward: None,
     }));
+    s.sync_fast();
     Ok(())
 }
 
@@ -1011,6 +1044,7 @@ pub(super) fn accept4(cx: &mut Cx<'_>, fd: i32, addr: u64, addrlen: u64, flags: 
     match accepted {
         Ok(new) => {
             let file = socket_file(new, flags);
+            cx.record_opener(&file);
             cx.fds_mut().fill(newfd, file, flags & SOCK_CLOEXEC != 0);
             Ok(newfd as u64)
         }
@@ -1092,7 +1126,7 @@ fn accept_host(
                         new.track_mut().orig_dst = Some(o);
                     }
                 }
-                if proto == IPPROTO_TCP && net.is_none() {
+                if matches!(proto, IPPROTO_TCP | IPPROTO_MPTCP) && net.is_none() {
                     cx.k().traffic.protocols.tcp_passive_opens += 1;
                 }
                 let w = cx.kr().world();
@@ -1202,6 +1236,7 @@ pub(super) fn connect(cx: &mut Cx<'_>, fd: i32, addr: u64, len: u32) -> SysResul
             if stub_capable(s) {
                 s.stub_peer = is_stub(&addr);
                 if s.stub_peer {
+                    s.peer_map = None;
                     let _ = appine_hal::net::connect(s.fd, &addr);
                     return Ok(0);
                 }
@@ -1232,13 +1267,13 @@ pub(super) fn connect(cx: &mut Cx<'_>, fd: i32, addr: u64, len: u32) -> SysResul
                     return Err(Errno::ECONNREFUSED);
                 }
                 if nat_proto(s) == Some(IPPROTO_UDP as u8) {
+                    s.peer_map = None;
                     disconnect_host_keep_port(s.fd);
                     ensure_bound(s, None)?;
                     s.guest_peer = Some(connected_peer(&w, &me, s, &addr));
                     s.peer = Some(addr.clone());
                     s.any = false;
                     s.vconn = None;
-                    s.peer_map = None;
                     let t = s.track_mut();
                     t.nat_back.clear();
                     t.udp_target = None;
@@ -1348,7 +1383,9 @@ pub(super) fn connect(cx: &mut Cx<'_>, fd: i32, addr: u64, len: u32) -> SysResul
                 }
                 // Traffic in new network namespaces is not counted on the host's interfaces (nor
                 // in /proc/net/snmp)
-                let tcp = s.net.is_none() && s.ty == SOCK_STREAM && s.proto == IPPROTO_TCP;
+                let tcp = s.net.is_none()
+                    && s.ty == SOCK_STREAM
+                    && matches!(s.proto, IPPROTO_TCP | IPPROTO_MPTCP);
                 let stream = s.ty == SOCK_STREAM && nat_proto(s) == Some(IPPROTO_TCP as u8);
                 (
                     host_addr,
@@ -1552,12 +1589,12 @@ fn ensure_bound(s: &mut InetSocket, source: Option<&[u8]>) -> Result<(), Errno> 
 /// namespace's binding table ([`crate::netns::add_ephemeral`]) so it cannot alias an explicitly
 /// bound guest port and so later explicit binds check conflicts against it.
 fn claim_ephemeral(s: &mut InetSocket, addr: Option<&[u8]>) {
-    let Some(net) = s.net.clone() else {
-        return;
-    };
     if !mappable(s) || s.listener.is_some() {
         return;
     }
+    let Some(net) = s.net.as_ref() else {
+        return;
+    };
     let Ok(local) = appine_hal::net::sockname(s.fd, false) else {
         return;
     };
@@ -1582,7 +1619,7 @@ fn claim_ephemeral(s: &mut InetSocket, addr: Option<&[u8]>) {
     let (lo, hi) = net.devs.borrow().conf.port_range;
     let range = (lo.clamp(1, 65535) as u16, hi.clamp(1, 65535) as u16);
     let (guest, id) = crate::netns::add_ephemeral(
-        &net,
+        net,
         crate::netns::NewBinding {
             proto,
             addr: baddr,
@@ -1854,6 +1891,13 @@ fn inet_name(cx: &Cx<'_>, s: &InetSocket, peer: bool) -> Result<Vec<u8>, Errno> 
 
 // ---- Options ----
 
+fn sockopt_cap(level: i32, name: i32) -> usize {
+    match (level, name) {
+        (IPPROTO_TCP, TCP_AO_ADD_KEY..=TCP_AO_REPAIR) => TCP_AO_OPT_MAX,
+        _ => OPT_MAX,
+    }
+}
+
 pub(super) fn setsockopt(
     cx: &mut Cx<'_>,
     fd: i32,
@@ -1867,7 +1911,7 @@ pub(super) fn setsockopt(
     let (_file, sock, _) = socket_of(cx, fd)?;
     let name = new_timeouts(level, name);
     let optlen = len;
-    let len = (len as usize).min(256);
+    let len = (len as usize).min(sockopt_cap(level, name));
     let mut v = vec![0u8; len];
     cx.mm().read(UserSlice::new(value, len), &mut v)?;
     // Netlink and AF_UNIX sockets keep their options in process
@@ -1880,6 +1924,17 @@ pub(super) fn setsockopt(
                 priority_allowed(cx, &net),
             );
             return unix::setsockopt(u, level, name, &v, privileged).map(|()| 0);
+        }
+        Socket::Inet(_) if (level, name) == (SOL_SOCKET, SO_DEVMEM_DONTNEED) => {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        Socket::Inet(s) if level == SOL_SOCKET && matches!(name, SO_PASSPIDFD | SO_PEERPIDFD) => {
+            let value = v.get(..4).ok_or(Errno::EINVAL)?;
+            if name == SO_PEERPIDFD {
+                return Err(Errno::ENOPROTOOPT);
+            }
+            s.passpidfd = value != [0; 4];
+            return Ok(0);
         }
         Socket::Inet(_) => {}
     }
@@ -1918,7 +1973,6 @@ pub(super) fn setsockopt(
         Some(false) => return Ok(0),
         None => {}
     }
-    const SO_ATTACH_BPF: i32 = 50;
     const SO_ATTACH_REUSEPORT_CBPF: i32 = 51;
     const SO_ATTACH_REUSEPORT_EBPF: i32 = 52;
     let mut socket = sock.borrow_mut();
@@ -2033,6 +2087,9 @@ fn set_inet_option(
             s.v6only = i32::from_le_bytes(on.try_into().unwrap()) != 0;
         }
         _ => {
+            if level == SOL_SOCKET && name == SO_RCVLOWAT {
+                s.fast.mark_rcvlowat();
+            }
             appine_hal::net::setsockopt(s.fd, level, name, v).map_err(Errno)?;
             if level == SOL_SOCKET
                 && name == SO_RCVBUF
@@ -2151,33 +2208,16 @@ fn attach_classic_filter(
     {
         return Err(Errno::EPERM);
     }
-    if v.len() != 16 {
-        return Err(Errno::EINVAL);
-    }
-    if filter_locked(s.fd) {
-        return Err(Errno::EPERM);
-    }
-    let n = usize::from(u16::from_le_bytes([v[0], v[1]]));
-    let ptr = u64::from_le_bytes(v[8..16].try_into().unwrap());
-    if n == 0 || n > BPF_MAXINSNS || ptr == 0 {
-        return Err(Errno::EINVAL);
-    }
-    let mut insns = vec![0u8; n * 8];
-    cx.mm().read(UserSlice::new(ptr, n * 8), &mut insns)?;
-    let attach = |fd| attach_host_filter(fd, name, &insns);
+    let insns = read_classic_filter(cx, v, filter_locked(s.fd))?;
     let emulate = tcp_filter && (crate::bug::host_refuses_tcp_filters() || s.deferred.is_some());
     if !emulate {
-        match attach(s.fd) {
+        match attach_host_filter(s.fd, name, &insns) {
             Ok(()) => return Ok(None),
             Err(e) if tcp_filter && e == Errno::EPERM.0 => {}
             Err(e) => return Err(Errno(e)),
         }
     }
-    // On a restricted host, validate the program on UDP before emulating its verdict.
-    let scratch = appine_hal::net::socket(AF_INET, SOCK_DGRAM, 0).map_err(Errno)?;
-    let checked = attach(scratch);
-    appine_hal::net::close(scratch);
-    checked.map_err(Errno)?;
+    validate_classic_filter(&insns)?;
     if insns == DROP_TCP {
         let state = appine_hal::net::getsockopt(s.fd, IPPROTO_TCP, TCP_INFO, 1).map_err(Errno)?;
         if state.first() != Some(&TCP_CLOSE) || int_option(s.fd, SO_REUSEPORT)? != 0 {
@@ -2190,6 +2230,42 @@ fn attach_classic_filter(
         return Err(Errno::EOPNOTSUPP);
     }
     Ok(Some(insns))
+}
+
+/// Checks the guest `sock_fprog` size and filter lock before copying its classic BPF instructions.
+fn read_classic_filter(cx: &Cx<'_>, v: &[u8], locked: bool) -> Result<Vec<u8>, Errno> {
+    if v.len() != 16 {
+        return Err(Errno::EINVAL);
+    }
+    if locked {
+        return Err(Errno::EPERM);
+    }
+    let n = usize::from(u16::from_le_bytes([v[0], v[1]]));
+    let ptr = u64::from_le_bytes(v[8..16].try_into().unwrap());
+    if n == 0 || n > BPF_MAXINSNS || ptr == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut insns = vec![0u8; n * 8];
+    cx.mm().read(UserSlice::new(ptr, insns.len()), &mut insns)?;
+    Ok(insns)
+}
+
+/// Returns the retained instruction count and, when room is nonzero, the whole program or `EINVAL`.
+fn read_retained_filter(insns: &[u8], room: usize) -> Result<(u32, Vec<u8>), Errno> {
+    let n = insns.len() / 8;
+    match room {
+        0 => Ok((n as u32, Vec::new())),
+        r if r < n => Err(Errno::EINVAL),
+        _ => Ok((n as u32, insns.to_vec())),
+    }
+}
+
+/// Validates classic BPF instructions with the host verifier on a temporary UDP socket.
+fn validate_classic_filter(insns: &[u8]) -> Result<(), Errno> {
+    let scratch = appine_hal::net::socket(AF_INET, SOCK_DGRAM, 0).map_err(Errno)?;
+    let result = attach_host_filter(scratch, SO_ATTACH_FILTER, insns);
+    appine_hal::net::close(scratch);
+    result.map_err(Errno)
 }
 
 /// Pass a validated instruction count and a live host pointer as a sock_fprog.
@@ -2253,6 +2329,7 @@ fn activate_listener(k: &crate::kernel::Kernel, s: &mut InetSocket) -> Result<()
         ));
     }
     s.deferred = None;
+    s.sync_fast();
     s.fwd = None;
     forward_socket(k, s);
     Ok(())
@@ -2273,11 +2350,8 @@ fn priority_allowed(cx: &Cx<'_>, net: &crate::nsproxy::NetNs) -> bool {
         || cred.ns_capable(&net.owner, crate::cred::cap::NET_ADMIN)
 }
 
-/// setsockopt on a netlink socket. `SOL_SOCKET`: the timeouts, `SO_PASSCRED` and the options
-/// [`SockOpts`] records, others accepted without effect; `SOL_NETLINK` as Linux's
-/// `netlink_setsockopt` (the value read only when it is a whole int): memberships and flags
-/// recorded ([`NetlinkSocket`]), `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` shaping error acks;
-/// other levels ENOPROTOOPT.
+/// Sets `SOL_NETLINK` memberships and flags. At `SOL_SOCKET`, manages retained filters,
+/// timeouts and credential passing, and delegates generic options to [`crate::net::SockOpts`].
 fn netlink_setsockopt(
     cx: &Cx<'_>,
     s: &mut NetlinkSocket,
@@ -2297,11 +2371,41 @@ fn netlink_setsockopt(
                 let on = v.get(..4).ok_or(Errno::EINVAL)?;
                 s.passcred = on != [0; 4];
             }
+            SO_ATTACH_FILTER => {
+                let insns = read_classic_filter(cx, v, s.filter_locked)?;
+                validate_classic_filter(&insns)?;
+                s.filter = Some(insns);
+            }
+            SO_DETACH_FILTER => {
+                if v.len() < 4 {
+                    return Err(Errno::EINVAL);
+                }
+                if s.filter_locked {
+                    return Err(Errno::EPERM);
+                }
+                s.filter.take().ok_or(Errno::ENOENT)?;
+            }
+            SO_LOCK_FILTER => {
+                let on = v.get(..4).ok_or(Errno::EINVAL)? != [0; 4];
+                if s.filter_locked && !on {
+                    return Err(Errno::EPERM);
+                }
+                s.filter_locked = on;
+            }
+            SO_ATTACH_BPF => {
+                if v.len() < 4 {
+                    return Err(Errno::EINVAL);
+                }
+                if s.filter_locked {
+                    return Err(Errno::EPERM);
+                }
+                let fd = i32::from_le_bytes(v.try_into().map_err(|_| Errno::EINVAL)?);
+                cx.fds().get(fd)?;
+                return Err(Errno::EINVAL);
+            }
             _ => {
                 let admin = cx.cred().capable(crate::cred::cap::NET_ADMIN);
-                if let Some(r) = s.opts.set(name, v, admin, priority_allowed(cx, &net)) {
-                    r?;
-                }
+                s.opts.set(name, v, admin, priority_allowed(cx, &net))?;
             }
         }
         return Ok(());
@@ -2364,10 +2468,8 @@ fn netlink_setsockopt(
     Ok(())
 }
 
-/// getsockopt on a netlink socket: the data and the length to report when it differs from the
-/// data's (`NETLINK_LIST_MEMBERSHIPS` reports the whole set's size whatever fits). `SOL_SOCKET`
-/// as Linux's `sk_getsockopt` (no peer: pid 0, uid and gid -1), `SOL_NETLINK` as
-/// `netlink_getsockopt` (a flag needs room for an int), other levels ENOPROTOOPT.
+/// Reads netlink options with lengths in bytes, including the filter lock. Membership lists
+/// report their full length even when truncated. [`getsockopt`] handles count-based filter readback.
 fn netlink_getsockopt(
     s: &NetlinkSocket,
     level: i32,
@@ -2392,6 +2494,7 @@ fn netlink_getsockopt(
             }),
             SO_ACCEPTCONN => int(0),
             SO_PASSCRED => int(s.passcred as i32),
+            SO_LOCK_FILTER => int(s.filter_locked as i32),
             SO_RCVTIMEO => Ok((encode_timeval(s.rcvtimeo), None)),
             SO_SNDTIMEO => Ok((encode_timeval(s.sndtimeo), None)),
             SO_PEERCRED => {
@@ -2475,6 +2578,7 @@ pub(super) fn timeval(b: &[u8]) -> Result<Option<Duration>, Errno> {
     Ok((!d.is_zero() && d < super::KTIME_MAX).then_some(d))
 }
 
+/// Reads a guest socket option. For `SO_GET_FILTER`, optlen counts eight-byte instructions.
 pub(super) fn getsockopt(
     cx: &mut Cx<'_>,
     fd: i32,
@@ -2486,6 +2590,66 @@ pub(super) fn getsockopt(
     let (_file, sock, _) = socket_of(cx, fd)?;
     let name = new_timeouts(level, name);
     let room = usize::try_from(i32::from_le_bytes(get(cx, len)?)).map_err(|_| Errno::EINVAL)?;
+    if (level, name) == (SOL_SOCKET, SO_DEVMEM_DONTNEED) {
+        return Err(Errno::ENOPROTOOPT);
+    }
+    if (level, name) == (SOL_SOCKET, SO_PEERPIDFD) {
+        let file = match &*sock.borrow() {
+            Socket::Unix(u) => unix::peer_cred(u)
+                .ok_or(Errno::ENODATA)?
+                .pid
+                .file(cx.kr())?,
+            _ => return Err(Errno::ENODATA),
+        };
+        let fd = cx.reserve_fd()?;
+        let bytes = fd.to_le_bytes();
+        let n = room.min(bytes.len());
+        let copied = cx.mm().write(UserSlice::new(value, n), &bytes[..n]);
+        let result = copied.and_then(|()| put(cx, len, (n as u32).to_le_bytes()));
+        let mut table = cx.t.fds.borrow_mut();
+        if let Err(e) = result {
+            table.unreserve(fd);
+            return Err(e);
+        }
+        cx.record_opener(&file);
+        table.fill(fd, file, true);
+        return Ok(0);
+    }
+    if (level, name) == (SOL_SOCKET, SO_GET_FILTER) {
+        let (n, insns) = match &*sock.borrow() {
+            Socket::Netlink(s) => {
+                read_retained_filter(s.filter.as_deref().unwrap_or_default(), room)?
+            }
+            Socket::Inet(s) => match &s.filter {
+                Some(insns) => read_retained_filter(insns, room)?,
+                None => {
+                    let count = room.min(BPF_MAXINSNS) as u32;
+                    appine_hal::net::get_filter(s.fd, count).map_err(Errno)?
+                }
+            },
+            Socket::Unix(_) => return Err(Errno::ENOPROTOOPT),
+        };
+        cx.mm().write(UserSlice::new(value, insns.len()), &insns)?;
+        return put(cx, len, n.to_le_bytes()).map(|()| 0);
+    }
+    if (level, name) == (IPPROTO_TCP, appine_hal::net::TCP_AO_GET_KEYS)
+        && let Socket::Inet(s) = &*sock.borrow()
+    {
+        let stride = room.min(sockopt_cap(level, name));
+        let mut query = vec![0; stride];
+        cx.mm().read(UserSlice::new(value, stride), &mut query)?;
+        let keys = appine_hal::net::get_ao_keys(s.fd, &query).map_err(Errno)?;
+        for (i, record) in keys.records.chunks(stride.max(1)).enumerate() {
+            let n = stride.min(keys.record_size as usize);
+            let addr = value.checked_add((i * room) as u64).ok_or(Errno::EFAULT)?;
+            cx.mm().write(UserSlice::new(addr, n), &record[..n])?;
+        }
+        put(cx, len, keys.record_size.to_le_bytes())?;
+        let count = value
+            .checked_add(appine_hal::net::TCP_AO_NKEYS as u64)
+            .ok_or(Errno::EFAULT)?;
+        return put(cx, count, keys.matched.to_le_bytes()).map(|()| 0);
+    }
     let encode_tv = encode_timeval;
     if let Socket::Netlink(s) = &*sock.borrow() {
         let (out, size) = netlink_getsockopt(s, level, name, room)?;
@@ -2500,31 +2664,6 @@ pub(super) fn getsockopt(
         let out = r?;
         cx.mm().write(UserSlice::new(value, out.len()), &out)?;
         return Ok(0);
-    }
-    // SO_GET_FILTER: Linux's sk_get_filter takes optlen as a count of instructions (8 bytes
-    // each), and optlen comes back as the program's count; with 0 only the count is asked, and
-    // fewer than the program has is EINVAL. A program kept in Appine (InetSocket::filter) answers
-    // itself; otherwise the host is asked with the count, never above BPF_MAXINSNS
-    if (level, name) == (SOL_SOCKET, SO_GET_FILTER)
-        && let Socket::Inet(s) = &*sock.borrow()
-    {
-        let (n, insns) = match &s.filter {
-            Some(insns) => {
-                let n = insns.len() / 8;
-                match room {
-                    0 => (n, Vec::new()),
-                    r if r < n => return Err(Errno::EINVAL),
-                    _ => (n, insns.clone()),
-                }
-            }
-            None => {
-                let count = room.min(BPF_MAXINSNS) as u32;
-                let (n, insns) = appine_hal::net::get_filter(s.fd, count).map_err(Errno)?;
-                (n as usize, insns)
-            }
-        };
-        cx.mm().write(UserSlice::new(value, insns.len()), &insns)?;
-        return put(cx, len, (n as u32).to_le_bytes()).map(|()| 0);
     }
     // The ICMP errors the host recorded for raw ICMP sockets and for UDP sockets the aggregation
     // point watches must not be seen by the guest (crate::rawicmp)
@@ -2545,7 +2684,7 @@ pub(super) fn getsockopt(
             Some(Ok(s.icmp_err.replace(0).to_le_bytes().to_vec()))
         }
         Socket::Inet(s) if (level, name) == (SOL_SOCKET, SO_ERROR) && s.pending_err.get() != 0 => {
-            Some(Ok(s.pending_err.replace(0).to_le_bytes().to_vec()))
+            Some(Ok(s.take_pending_err().to_le_bytes().to_vec()))
         }
         Socket::Inet(InetSocket { icmp: Some(r), .. }) => r.getsockopt(level, name),
         Socket::Inet(s) => crate::rawicmp::udp_getsockopt(s, level, name).map(Ok),
@@ -2559,6 +2698,7 @@ pub(super) fn getsockopt(
                 (IPPROTO_IPV6, IPV6_V6ONLY) if s.net.is_some() && s.family == AF_INET6 => {
                     (s.v6only as i32).to_le_bytes().to_vec()
                 }
+                (SOL_SOCKET, SO_PASSPIDFD) => (s.passpidfd as i32).to_le_bytes().to_vec(),
                 (SOL_SOCKET, SO_ACCEPTCONN) if s.deferred.is_some() => 1i32.to_le_bytes().to_vec(),
                 (SOL_SOCKET, SO_REUSEADDR) if s.deferred.is_some() => s
                     .deferred
@@ -2568,8 +2708,13 @@ pub(super) fn getsockopt(
                     .to_le_bytes()
                     .to_vec(),
                 (IPPROTO_TCP, TCP_INFO) if s.deferred.is_some() => {
-                    let mut info = appine_hal::net::getsockopt(s.fd, level, name, room.min(256))
-                        .map_err(Errno)?;
+                    let mut info = appine_hal::net::getsockopt(
+                        s.fd,
+                        level,
+                        name,
+                        room.min(sockopt_cap(level, name)),
+                    )
+                    .map_err(Errno)?;
                     if let Some(state) = info.first_mut() {
                         *state = TCP_LISTEN;
                     }
@@ -2600,9 +2745,13 @@ pub(super) fn getsockopt(
                 }
                 // Raw ICMP is a ping socket on the host
                 (SOL_SOCKET, SO_TYPE) if s.raw => SOCK_RAW.to_le_bytes().to_vec(),
-                _ => {
-                    appine_hal::net::getsockopt(s.fd, level, name, room.min(256)).map_err(Errno)?
-                }
+                _ => appine_hal::net::getsockopt(
+                    s.fd,
+                    level,
+                    name,
+                    room.min(sockopt_cap(level, name)),
+                )
+                .map_err(Errno)?,
             },
             Socket::Netlink(_) => unreachable!("handled above"),
             Socket::Unix(u) => unix::getsockopt(u, level, name, &pid_ns, &cx.cred())?,
@@ -2766,7 +2915,13 @@ pub(super) fn sendto(
 ) -> SysResult {
     let (_file, sock, nonblock) = socket_of(cx, fd)?;
     let len = len.min(MSG_MAX);
-    let mut data = vec![0u8; len];
+    if addr == 0
+        && len > 0
+        && let Some(n) = try_direct_send_inet(cx, &sock, nonblock, &[(buf, len)], len, flags)?
+    {
+        return Ok(n as u64);
+    }
+    let mut data = NetScratch::take(len);
     cx.mm().read(UserSlice::new(buf, len), &mut data)?;
     let addr = if addr != 0 {
         read_addr(cx, addr, addrlen)?
@@ -2786,7 +2941,13 @@ pub(super) fn recvfrom(
     addrlen: u64,
 ) -> SysResult {
     let (_file, sock, nonblock) = socket_of(cx, fd)?;
-    let (received, message) = recv_into(cx, &sock, nonblock, &[(buf, len)], 0, flags)?;
+    let opts = RecvOpts {
+        nonblock,
+        control_len: 0,
+        flags,
+        want_addr: addr != 0,
+    };
+    let (received, message) = recv_into(cx, &sock, opts, &[(buf, len)])?;
     write_addr(cx, addr, addrlen, &message.addr)?;
     Ok(received as u64)
 }
@@ -2795,22 +2956,44 @@ pub(super) fn recvfrom(
 fn recv_into(
     cx: &mut Cx<'_>,
     sock: &SocketRef,
-    nonblock: bool,
+    opts: RecvOpts,
     iovecs: &[(u64, usize)],
-    control_len: usize,
-    flags: u32,
 ) -> Result<(usize, Message), Errno> {
+    if opts.flags & MSG_SOCK_DEVMEM != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
     let (copied, message, more) = if is_unix(sock) {
-        let (copied, message) = unix::recv_into(cx, sock, nonblock, iovecs, control_len, flags)?;
+        let (copied, message) = unix::recv_into(
+            cx,
+            sock,
+            opts.nonblock,
+            iovecs,
+            opts.control_len,
+            opts.flags,
+        )?;
         (copied, message, 0)
     } else {
-        let total = iovecs.iter().map(|&(_, len)| len).sum();
-        let message = recv(cx, sock, nonblock, total, control_len, flags)?;
-        scatter_received(cx, iovecs, 0, &message.data)?;
-        let more = recv_rest(cx, sock, nonblock, message.len, total, flags, iovecs);
-        (message.data.len(), message, more)
+        let total = iovec_total(iovecs);
+        let max = total.min(MSG_MAX);
+        if let Some((copied, message)) = try_direct_recv_inet(cx, sock, opts, iovecs, max)? {
+            (copied, message, 0)
+        } else {
+            let (copied, message) =
+                recv_with(cx, sock, opts, total, RecvSink::Scatter { iovecs, off: 0 })
+                    .map_err(RecvErr::into_errno)?;
+            let more = recv_rest(
+                cx,
+                sock,
+                opts.nonblock,
+                message.len,
+                total,
+                opts.flags,
+                iovecs,
+            );
+            (copied, message, more)
+        }
     };
-    let first = if flags & MSG_TRUNC != 0 {
+    let first = if opts.flags & MSG_TRUNC != 0 {
         message.len
     } else {
         copied
@@ -2838,23 +3021,33 @@ fn recv_rest(
     {
         return 0;
     }
+    let opts = RecvOpts {
+        nonblock,
+        control_len: 0,
+        flags,
+        want_addr: false,
+    };
     let mut got = first;
     let mut last = first;
     while last == MSG_MAX && got < total {
-        let m = match recv(cx, sock, nonblock, total - got, 0, flags) {
-            Ok(m) => m,
-            Err(e) => {
+        let m = match recv_with(
+            cx,
+            sock,
+            opts,
+            total - got,
+            RecvSink::Scatter { iovecs, off: got },
+        ) {
+            Ok((_, m)) => m,
+            Err(RecvErr::Sock(e)) => {
                 if !matches!(e, Errno::EAGAIN | Errno::EINTR | Errno::ERESTARTSYS)
                     && let Socket::Inet(s) = &*sock.borrow()
                 {
-                    s.pending_err.set(e.0);
+                    s.set_pending_err(e.0);
                 }
                 break;
             }
+            Err(RecvErr::Scatter(_)) => break,
         };
-        if scatter_received(cx, iovecs, got, &m.data).is_err() {
-            break;
-        }
         last = m.len;
         got += last;
     }
@@ -2886,25 +3079,32 @@ pub(super) fn sendmsg(cx: &mut Cx<'_>, fd: i32, msg: u64, flags: u32) -> SysResu
         control,
         controllen,
     } = read_msghdr(cx, msg)?;
-    let mut data = Vec::new();
-    for (base, len) in iovecs {
-        let len = len.min(MSG_MAX - data.len());
-        let start = data.len();
-        data.resize(start + len, 0);
-        cx.mm()
-            .read(UserSlice::new(base, len), &mut data[start..])?;
+    let total = iovec_total(&iovecs).min(MSG_MAX);
+    if (name == 0 || namelen == 0)
+        && controllen == 0
+        && total > 0
+        && let Some(n) = try_direct_send_inet(cx, &sock, nonblock, &iovecs, total, flags)?
+    {
+        return Ok(n as u64);
+    }
+    let mut data = NetScratch::take(total);
+    let (off, fault) = gather_iovecs(&cx.mm(), &iovecs, 0, &mut data);
+    if let Some(e) = fault {
+        return Err(e);
     }
     let addr = if name != 0 && namelen > 0 {
         read_addr(cx, name, namelen)?
     } else {
         Vec::new()
     };
-    let mut cmsg = vec![0u8; controllen.min(4096)];
-    if !cmsg.is_empty() {
-        cx.mm()
-            .read(UserSlice::new(control, cmsg.len()), &mut cmsg)?;
-    }
-    send(cx, &sock, nonblock, &data, &addr, &cmsg, flags).map(|n| n as u64)
+    let cmsg = if controllen > 0 {
+        let mut b = vec![0u8; controllen.min(4096)];
+        cx.mm().read(UserSlice::new(control, b.len()), &mut b)?;
+        b
+    } else {
+        Vec::new()
+    };
+    send(cx, &sock, nonblock, &data[..off], &addr, &cmsg, flags).map(|n| n as u64)
 }
 
 /// recvmmsg: recvmsg one by one. With `MSG_WAITFORONE` it no longer waits after the first is
@@ -2971,7 +3171,13 @@ fn recv_one(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, msg: u64, flags: 
     } else {
         controllen.min(4096)
     };
-    let (received, mut m) = recv_into(cx, sock, nonblock, &iovecs, room, flags)?;
+    let opts = RecvOpts {
+        nonblock,
+        control_len: room,
+        flags,
+        want_addr: name != 0,
+    };
+    let (received, mut m) = recv_into(cx, sock, opts, &iovecs)?;
     // Write msg_namelen, msg_controllen, msg_flags back to the msghdr
     if name != 0 {
         let n = (namelen as usize).min(m.addr.len());
@@ -3048,30 +3254,26 @@ fn scatter_received(
     })
 }
 
-/// Writes `data` over `iovecs` starting at byte offset `off`, returning how many bytes were
-/// written before any fault (`Ok(n)` with `n < data.len()` on a partial copy, or `Err(e)` when
+/// Writes `data` at the current iovec cursor and advances it for the next packet. Returns the
+/// prefix written before any fault (`Ok(n)` with `n < data.len()` on a partial copy, or `Err(e)` when
 /// nothing could be written at all, preserving `EFAULT` and `FUSE_RETRY`).
 pub(super) fn scatter_partial(
     cx: &mut Cx<'_>,
-    iovecs: &[(u64, usize)],
-    off: usize,
+    iovecs: &mut &[(u64, usize)],
+    off: &mut usize,
     data: &[u8],
 ) -> Result<usize, Errno> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-    let mut skip = off;
     let mut done = 0;
-    for &(base, len) in iovecs {
-        if skip >= len {
-            skip -= len;
+    while done < data.len()
+        && let Some(&(base, len)) = iovecs.first()
+    {
+        if *off == len {
+            *iovecs = &iovecs[1..];
+            *off = 0;
             continue;
         }
-        let n = (len - skip).min(data.len() - done);
-        if n == 0 {
-            break;
-        }
-        let dst = base.wrapping_add(skip as u64);
+        let n = (len - *off).min(data.len() - done);
+        let dst = base.wrapping_add(*off as u64);
         let slice = &data[done..done + n];
         if cx.write_user(UserSlice::new(dst, n), slice).is_err() {
             let mut part = 0;
@@ -3085,18 +3287,58 @@ pub(super) fn scatter_partial(
                 {
                     Ok(()) => part += step,
                     Err(e) => {
+                        *off += part;
                         done += part;
                         return if done > 0 { Ok(done) } else { Err(e) };
                     }
                 }
             }
-            done += part;
-        } else {
-            done += n;
         }
-        skip = 0;
+        done += n;
+        *off += n;
     }
     Ok(done)
+}
+
+/// Total byte length across `iovecs`, saturating on overflow.
+fn iovec_total(iovecs: &[(u64, usize)]) -> usize {
+    iovecs
+        .iter()
+        .fold(0usize, |acc, &(_, len)| acc.saturating_add(len))
+}
+
+/// Gathers up to `dst.len()` bytes from guest `iovecs` starting at byte offset `skip` into `dst`.
+/// Returns `(filled, fault)`: on a guest read fault, `filled` is the prefix already copied and
+/// `fault` holds the error.
+fn gather_iovecs(
+    mm: &crate::mm::Mm,
+    iovecs: &[(u64, usize)],
+    mut skip: usize,
+    dst: &mut [u8],
+) -> (usize, Option<Errno>) {
+    if dst.is_empty() {
+        return (0, None);
+    }
+    let mut filled = 0;
+    for &(base, len) in iovecs {
+        if skip >= len {
+            skip -= len;
+            continue;
+        }
+        let n = (len - skip).min(dst.len() - filled);
+        if let Err(e) = mm.read(
+            UserSlice::new(base.wrapping_add(skip as u64), n),
+            &mut dst[filled..filled + n],
+        ) {
+            return (filled, Some(e));
+        }
+        filled += n;
+        skip = 0;
+        if filled == dst.len() {
+            break;
+        }
+    }
+    (filled, None)
 }
 
 /// read, readv, write and writev on a socket (Linux's `sock_read_iter` and `sock_write_iter`): a
@@ -3115,50 +3357,44 @@ pub(super) fn rw(
         if iovecs.iter().all(|&(_, len)| len == 0) {
             return Ok(0);
         }
-        let (received, _) = recv_into(cx, sock, nonblock, iovecs, 0, 0)?;
+        let opts = RecvOpts {
+            nonblock,
+            control_len: 0,
+            flags: 0,
+            want_addr: false,
+        };
+        let (received, _) = recv_into(cx, sock, opts, iovecs)?;
         return Ok(received as u64);
+    }
+    let total = iovec_total(iovecs);
+    if total > 0
+        && let Some(n) = try_direct_send_inet(cx, sock, nonblock, iovecs, total, 0)?
+    {
+        return Ok(n as u64);
     }
     let stream = match &*sock.borrow() {
         Socket::Inet(s) => s.ty == SOCK_STREAM,
         Socket::Unix(u) => u.ty == SOCK_STREAM,
         Socket::Netlink(_) => false,
     };
-    // The iovecs not yet gathered, and the bytes sent so far. A fault ends a stream's data there
-    // and what came before it is still sent, as TCP's copy does; a message with a fault is not
-    // sent at all (EFAULT)
-    let mut rest = iovecs.iter().copied();
-    let mut cur = None;
-    let mut done = 0;
+    // A fault ends a stream's data there and what came before it is still sent, as TCP's copy
+    // does; a datagram/seqpacket message with a fault is not sent at all (EFAULT).
+    let mut done = 0usize;
     loop {
-        let mut data = Vec::new();
-        let mut fault = None;
-        while data.len() < MSG_MAX {
-            let Some((base, len)) = cur.take().or_else(|| rest.next()) else {
-                break;
-            };
-            let n = len.min(MSG_MAX - data.len());
-            let start = data.len();
-            data.resize(start + n, 0);
-            if let Err(e) = cx.mm().read(UserSlice::new(base, n), &mut data[start..]) {
-                data.truncate(start);
-                fault = Some(e);
-                break;
-            }
-            if n < len {
-                cur = Some((base.wrapping_add(n as u64), len - n));
-            }
-        }
-        if let Some(e) = fault.filter(|_| data.is_empty() || !stream) {
+        let want = (total - done).min(MSG_MAX);
+        let mut data = NetScratch::take(want);
+        let (filled, fault) = gather_iovecs(&cx.mm(), iovecs, done, &mut data);
+        if let Some(e) = fault.filter(|_| filled == 0 || !stream) {
             return if done > 0 { Ok(done as u64) } else { Err(e) };
         }
-        let last = fault.is_some() || (cur.is_none() && rest.len() == 0);
+        let last = fault.is_some() || done + filled == total;
         // Once some data has gone, a broken connection ends the write with its count and no
         // SIGPIPE (the next call gets both)
         let flags = if done > 0 { MSG_NOSIGNAL } else { 0 };
-        match send(cx, sock, nonblock, &data, &[], &[], flags) {
+        match send(cx, sock, nonblock, &data[..filled], &[], &[], flags) {
             Ok(n) => {
                 done += n;
-                if !stream || last || n < data.len() {
+                if !stream || last || n < filled {
                     return Ok(done as u64);
                 }
             }
@@ -3183,6 +3419,7 @@ pub(super) fn shutdown(cx: &mut Cx<'_>, fd: i32, how: i32) -> SysResult {
                         s.deferred = None;
                         s.fwd = None;
                         s.listening = false;
+                        s.sync_fast();
                         if let (Some(id), Some(net)) = (s.listener, &s.net) {
                             crate::netns::set_listening(net, id, false);
                         }
@@ -3202,6 +3439,7 @@ pub(super) fn shutdown(cx: &mut Cx<'_>, fd: i32, how: i32) -> SysResult {
                 wake_rd = true;
                 if s.listening {
                     s.listening = false;
+                    s.sync_fast();
                     if let (Some(id), Some(net)) = (s.listener, &s.net) {
                         crate::netns::set_listening(net, id, false);
                     }
@@ -3295,7 +3533,7 @@ pub(crate) fn send(
                 return Err(Errno::EOPNOTSUPP);
             }
             if s.ty == SOCK_STREAM && s.pending_err.get() != 0 {
-                return Err(Errno(s.pending_err.replace(0)));
+                return Err(Errno(s.take_pending_err()));
             }
             let to_stub = stub_capable(s) && (is_stub(addr) || (addr.is_empty() && s.stub_peer));
             (s.fd, s.ty, s.sndtimeo, to_stub)
@@ -3318,7 +3556,7 @@ pub(crate) fn send(
             any[..2].copy_from_slice(&(family as u16).to_le_bytes());
             let _ = appine_hal::net::bind(host_fd, &any);
         }
-        if cx.kr().dns_queries.len() >= DNS_MAX_INFLIGHT {
+        if cx.kr().dns_queries.len() >= appine_hal::net::DNS_MAX_INFLIGHT {
             crate::debug::log(format_args!(
                 "DNS stub: too many queries at once, one dropped"
             ));
@@ -3333,19 +3571,17 @@ pub(crate) fn send(
         };
         let answers = cx.shared.dns_answers.clone();
         let timers = cx.shared.timers.clone();
-        let started = std::thread::Builder::new()
-            .name("dns-stub".into())
-            .spawn(move || {
-                let answer = appine_hal::net::dns_query(&query).unwrap_or_else(|e| {
-                    crate::debug::log(format_args!("DNS stub: query failed: errno {e}"));
-                    servfail(&query)
-                });
-                answers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((id, answer));
-                timers.signal();
+        let started = appine_hal::net::submit_dns(query, move |query, result| {
+            let answer = result.unwrap_or_else(|err| {
+                crate::debug::log(format_args!("DNS stub: query failed: errno {err}"));
+                servfail(query)
             });
+            answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((id, answer));
+            timers.signal();
+        });
         if started.is_err() {
             cx.k().dns_queries.remove(&id);
             return Err(Errno::EAGAIN);
@@ -3355,9 +3591,6 @@ pub(crate) fn send(
     // Translate the destination address to the host's (crate::netns: ENETUNREACH when
     // unreachable), binding first if unbound; record the namespace the destination is in (low
     // port mapping follows it)
-    let w = cx.kr().world();
-    let init = cx.kr().init_ns.net.clone();
-    let cred = cx.cred();
     let mut target_in_new_ns = false;
     // A socket bound to the host's wildcard address sending to a mapped destination: specify the
     // source address (Socket::wide)
@@ -3379,46 +3612,36 @@ pub(crate) fn send(
         if nat_proto(s) == Some(IPPROTO_UDP as u8)
             && let Some((target, there)) = s.track.as_ref().and_then(|k| k.udp_target.as_ref())
         {
-            let Some((ip, h)) = target
-                .upgrade()
-                .and_then(|t| crate::netns::resolve_target(&t, IPPROTO_UDP, there))
-            else {
+            let Some(target) = target.upgrade() else {
+                return Ok(data.len());
+            };
+            let Some((ip, h)) = crate::netns::resolve_target(&target, IPPROTO_UDP, there) else {
                 return Ok(data.len());
             };
             let gport = port_of(there).unwrap_or(0);
-            if let Some(v) = &mut s.vconn {
-                let desired = crate::netns::with_host_endpoint(v, ip, h);
-                if !same_endpoint(v, &desired) {
-                    *v = desired;
-                }
-            } else {
-                let current = appine_hal::net::sockname(s.fd, true).ok();
-                let desired = match &current {
-                    Some(cur) => crate::netns::with_host_endpoint(cur, ip, h),
-                    None => crate::netns::with_host_endpoint(&crate::netns::any_like(there), ip, h),
-                };
-                if current
-                    .as_deref()
-                    .is_none_or(|cur| !same_endpoint(cur, &desired))
-                {
-                    let _ = appine_hal::net::connect(s.fd, &desired);
-                }
-            }
-            s.peer_map = Some((gport, h));
+            update_udp_peer(s, &target, gport, ip, h)?;
         }
     }
+    let mut virtual_peer = [0; SOCKADDR_MAX];
+    let mut virtual_addr = None;
     let host_addr = match &mut *sock.borrow_mut() {
         Socket::Inet(s) if ty != SOCK_STREAM && (s.net.is_some() || !addr.is_empty()) => {
-            let me = s.net.clone().unwrap_or_else(|| init.clone());
-            if let (true, Some(v)) = (addr.is_empty(), &s.vconn) {
-                pktinfo = crate::netns::implicit_bind(&me, s.family, false);
-                target_in_new_ns = true;
-                Some(v.clone())
-            } else if addr.is_empty() {
-                let src = crate::netns::implicit_bind(&me, s.family, s.icmp6());
-                ensure_bound(s, src.as_deref())?;
-                Some(Vec::new())
+            if addr.is_empty() {
+                let me = s.net.as_ref().unwrap();
+                if let Some(v) = &s.vconn {
+                    pktinfo = crate::netns::implicit_bind(me, s.family, false);
+                    target_in_new_ns = true;
+                    // Keep the destination selected for this send across a blocking host retry.
+                    virtual_peer[..v.len()].copy_from_slice(v);
+                    virtual_addr = Some(&virtual_peer[..v.len()]);
+                } else if !s.bound {
+                    let src = crate::netns::implicit_bind(me, s.family, s.icmp6());
+                    ensure_bound(s, src.as_deref())?;
+                }
+                None
             } else {
+                let w = cx.kr().world();
+                let me = net_of(cx, s);
                 // nftables nat rewrote the destination: record it, so the source of datagrams
                 // coming back is translated back
                 let Routed {
@@ -3428,7 +3651,7 @@ pub(crate) fn send(
                     actual,
                     verdict,
                     ..
-                } = route(&w, s, &me, addr, &cred)?;
+                } = route(&w, s, &me, addr, &cx.cred())?;
                 // Dropped or rejected by a filter chain: EPERM on OUTPUT (Linux's ip_local_out),
                 // silently dropped elsewhere
                 match verdict {
@@ -3523,7 +3746,7 @@ pub(crate) fn send(
         }
         _ => None,
     };
-    let addr = host_addr.as_deref().unwrap_or(addr);
+    let addr = virtual_addr.or(host_addr.as_deref()).unwrap_or(addr);
     // TCP ignores the given address (except with MSG_FASTOPEN, Linux's tcp_sendmsg_locked), so
     // it is not passed to the host here either: the host's LSM may check it by address family
     // (Ubuntu 24.04's AppArmor rejects AF_UNSPEC with EAFNOSUPPORT)
@@ -3534,8 +3757,8 @@ pub(crate) fn send(
             && !addr.is_empty()
             && let Socket::Inet(s) = &*sock.borrow()
         {
-            let me = s.net.as_deref().unwrap_or(&init);
-            if crate::netns::is_foreign_loopback(&w, me, addr) {
+            let me = s.net.as_deref().unwrap_or(&cx.kr().init_ns.net);
+            if crate::netns::is_foreign_loopback(&cx.kr().world(), me, addr) {
                 return Err(Errno::ECONNREFUSED);
             }
         }
@@ -3580,13 +3803,7 @@ pub(crate) fn send(
     let mut sent_datagram = false;
     let r = loop {
         let send = |payload: &[u8]| {
-            appine_hal::net::sendmsg(
-                host_fd,
-                payload,
-                addr,
-                control,
-                flags as i32 & !(MSG_DONTWAIT | MSG_NOSIGNAL) as i32,
-            )
+            appine_hal::net::sendmsg(host_fd, payload, addr, control, host_send_flags(flags))
         };
         let r = if tap.is_some()
             && let Socket::Inet(s) = &*sock.borrow()
@@ -3645,6 +3862,46 @@ pub(crate) fn send(
         claim_ephemeral(s, None);
     }
     r
+}
+
+/// Applies a freshly resolved namespace listener to an already connected UDP socket.
+fn update_udp_peer(
+    s: &mut InetSocket,
+    target: &crate::nsproxy::NetNs,
+    guest_port: u16,
+    ip: [u8; 4],
+    host_port: u16,
+) -> Result<(), Errno> {
+    let ports = Some((guest_port, host_port));
+    if let Some(v) = &mut s.vconn {
+        if !crate::netns::matches_host_endpoint(v, ip, host_port) {
+            crate::netns::set_host_endpoint(v, ip, host_port);
+        }
+    } else {
+        if s.peer_map == ports {
+            // Setting TTL makes the socket eligible for a traceroute tap. Even after untap,
+            // an addressed probe may have left the host connected to a different endpoint.
+            if !s.ttl_set && target.listeners.borrow().unique_udp_host_ip(guest_port) {
+                return Ok(());
+            }
+            if appine_hal::net::sockname(s.fd, true)
+                .is_ok_and(|cur| crate::netns::matches_host_endpoint(&cur, ip, host_port))
+            {
+                return Ok(());
+            }
+        }
+        let mut storage = [0; 28];
+        let len = if s.family == AF_INET6 { 28 } else { 16 };
+        let addr = &mut storage[..len];
+        addr[..2].copy_from_slice(&(s.family as u16).to_le_bytes());
+        crate::netns::set_host_endpoint(addr, ip, host_port);
+        if let Err(e) = appine_hal::net::connect(s.fd, addr) {
+            s.peer_map = None;
+            return Err(Errno(e));
+        }
+    }
+    s.peer_map = ports;
+    Ok(())
 }
 
 /// Validates a guest destination address for `sendto`/`sendmsg` on an inet socket as Linux 6.1
@@ -3745,6 +4002,10 @@ fn with_pktinfo(control: &[u8], src: &[u8]) -> Vec<u8> {
     out
 }
 
+fn host_send_flags(flags: u32) -> i32 {
+    (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_SOCK_DEVMEM)) as i32
+}
+
 /// The other side has closed: sends SIGPIPE to the current thread unless `MSG_NOSIGNAL` is set.
 pub(super) fn epipe(cx: &mut Cx<'_>, flags: u32) -> Errno {
     if flags & MSG_NOSIGNAL == 0 {
@@ -3752,6 +4013,68 @@ pub(super) fn epipe(cx: &mut Cx<'_>, flags: u32) -> Errno {
         signal::send_to_task(cx.kr(), &task, Signal::PIPE, SigInfo::kernel());
     }
     Errno::EPIPE
+}
+
+/// Options shared by [`recv_into`], [`recv_with`], and [`try_direct_recv_inet`].
+#[derive(Clone, Copy)]
+struct RecvOpts {
+    nonblock: bool,
+    control_len: usize,
+    flags: u32,
+    want_addr: bool,
+}
+
+/// Where [`recv_with`] delivers the received payload bytes.
+enum RecvSink<'a> {
+    /// Scatter directly into guest `iovecs` starting at byte offset `off` while the scratch
+    /// buffer is live, avoiding a second heap copy into [`Message::data`].
+    Scatter {
+        iovecs: &'a [(u64, usize)],
+        off: usize,
+    },
+    /// Copy the received prefix into [`Message::data`] (for kernel-internal callers like `fs.rs`).
+    Collect,
+}
+
+impl RecvSink<'_> {
+    fn deliver(self, cx: &mut Cx<'_>, bytes: &[u8]) -> Result<Vec<u8>, RecvErr> {
+        match self {
+            RecvSink::Scatter { iovecs, off } => {
+                scatter_received(cx, iovecs, off, bytes).map_err(RecvErr::Scatter)?;
+                Ok(Vec::new())
+            }
+            RecvSink::Collect => Ok(if bytes.is_empty() {
+                Vec::new()
+            } else {
+                bytes.to_vec()
+            }),
+        }
+    }
+
+    fn finish_owned(self, cx: &mut Cx<'_>, mut m: Message) -> Result<(usize, Message), RecvErr> {
+        let copied = m.data.len();
+        if let RecvSink::Scatter { iovecs, off } = self {
+            scatter_received(cx, iovecs, off, &m.data).map_err(RecvErr::Scatter)?;
+            m.data = Vec::new();
+        }
+        Ok((copied, m))
+    }
+}
+
+/// Distinguishes a socket-level receive error from a guest-memory scatter fault after the socket
+/// has already consumed the bytes (used by [`recv_rest`] so a scatter fault is not saved into
+/// `InetSocket::pending_err`).
+enum RecvErr {
+    Sock(Errno),
+    Scatter(Errno),
+}
+
+impl RecvErr {
+    fn into_errno(self) -> Errno {
+        match self {
+            RecvErr::Sock(e) | RecvErr::Scatter(e) => e,
+        }
+    }
 }
 
 /// Receives one message (shared by recv, recvfrom, recvmsg, read), at most `max` bytes.
@@ -3763,9 +4086,34 @@ pub(crate) fn recv(
     control_len: usize,
     flags: u32,
 ) -> Result<Message, Errno> {
+    let opts = RecvOpts {
+        nonblock,
+        control_len,
+        flags,
+        want_addr: false,
+    };
+    recv_with(cx, sock, opts, max, RecvSink::Collect)
+        .map(|(_, m)| m)
+        .map_err(RecvErr::into_errno)
+}
+
+fn recv_with(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    opts: RecvOpts,
+    max: usize,
+    sink: RecvSink<'_>,
+) -> Result<(usize, Message), RecvErr> {
+    let RecvOpts {
+        nonblock,
+        control_len,
+        flags,
+        want_addr,
+    } = opts;
     let max = max.min(MSG_MAX);
     if is_unix(sock) {
-        return unix::recv(cx, sock, nonblock, max, control_len, flags);
+        let m = unix::recv(cx, sock, nonblock, max, control_len, flags).map_err(RecvErr::Sock)?;
+        return sink.finish_owned(cx, m);
     }
     // Reading the error queue (MSG_ERRQUEUE) never waits: EAGAIN when no errors are queued
     let nonblock = nonblock || flags & (MSG_DONTWAIT | MSG_ERRQUEUE) != 0;
@@ -3776,7 +4124,9 @@ pub(crate) fn recv(
         _ => None,
     };
     if let Some(tap) = raw {
-        return raw_recv(cx, sock, &tap, nonblock, max, control_len, flags);
+        let m =
+            raw_recv(cx, sock, &tap, nonblock, max, control_len, flags).map_err(RecvErr::Sock)?;
+        return sink.finish_owned(cx, m);
     }
     // Datagrams produced in process: DNS stub answers, netlink answers and notifications
     fn take<T: Clone>(q: &mut std::collections::VecDeque<T>, peek: bool) -> Option<T> {
@@ -3787,31 +4137,42 @@ pub(crate) fn recv(
         }
     }
     let peek = flags & MSG_PEEK != 0;
-    let local = |d: Vec<u8>, addr: Vec<u8>| {
-        let n = d.len().min(max);
+    let local = |mut d: Vec<u8>, addr: Vec<u8>| {
+        let len = d.len();
+        let n = len.min(max);
+        d.truncate(n);
         Message {
-            data: d[..n].to_vec(),
-            len: d.len(),
+            data: d,
+            len,
             addr,
             control: Vec::new(),
             rights: None,
-            flags: if d.len() > n { MSG_TRUNC } else { 0 },
+            flags: if len > n { MSG_TRUNC } else { 0 },
         }
     };
+    enum Ready {
+        Host(i32, i32, Option<Duration>),
+        Owned(Message),
+        Wait,
+    }
     // The deadline for netlink answers (SO_RCVTIMEO), set the first time no answer can be read
     let mut netlink_deadline = None;
     let (host_fd, ty, timeout) = loop {
-        let host = match &mut *sock.borrow_mut() {
+        let ready = match &mut *sock.borrow_mut() {
             Socket::Inet(s) => {
                 if let Some(d) = take(&mut s.answers, peek) {
-                    return Ok(local(d, stub_addr(s.family)));
+                    if !peek && s.answers.is_empty() {
+                        s.sync_fast();
+                    }
+                    Ready::Owned(local(d, stub_addr(s.family)))
+                } else {
+                    Ready::Host(s.fd, s.ty, s.rcvtimeo)
                 }
-                Some((s.fd, s.ty, s.rcvtimeo))
             }
             Socket::Netlink(s) => {
                 // A dropped notification or reply is reported before what is queued (sock_error)
                 if s.overrun.take() {
-                    return Err(Errno::ENOBUFS);
+                    return Err(RecvErr::Sock(Errno::ENOBUFS));
                 }
                 if let Some((d, group)) = s.dequeue(max, peek) {
                     // From the kernel (pid 0), with the group a notification went to as a mask
@@ -3850,27 +4211,30 @@ pub(crate) fn recv(
                             &ucred,
                         );
                     }
-                    return Ok(m);
+                    Ready::Owned(m)
+                } else {
+                    let timeo = s.rcvtimeo;
+                    netlink_deadline.get_or_insert_with(|| timeo.map(|t| Instant::now() + t));
+                    Ready::Wait
                 }
-                let timeo = s.rcvtimeo;
-                netlink_deadline.get_or_insert_with(|| timeo.map(|t| Instant::now() + t));
-                None
             }
             Socket::Unix(_) => unreachable!("handled above"),
         };
-        match host {
-            Some(h) => break h,
+        match ready {
+            Ready::Host(fd, ty, timeo) => break (fd, ty, timeo),
+            Ready::Owned(m) => return sink.finish_owned(cx, m),
             // No netlink answer to read: wait until interrupted by a signal or until SO_RCVTIMEO
             // expires (before, it was ignored and the wait was forever)
-            None => {
+            Ready::Wait => {
                 let deadline = netlink_deadline.flatten();
                 if nonblock || deadline.is_some_and(|d| Instant::now() >= d) {
-                    return Err(Errno::EAGAIN);
+                    return Err(RecvErr::Sock(Errno::EAGAIN));
                 }
                 if cx.interrupted() {
-                    return Err(Errno::ERESTARTSYS);
+                    return Err(RecvErr::Sock(Errno::ERESTARTSYS));
                 }
-                cx.wait_objects(deadline, &mut [], wake::FILE, &[wake::of(sock)])?;
+                cx.wait_objects(deadline, &mut [], wake::FILE, &[wake::of(sock)])
+                    .map_err(RecvErr::Sock)?;
             }
         }
     };
@@ -3879,7 +4243,7 @@ pub(crate) fn recv(
         && let Socket::Inet(s) = &*sock.borrow()
         && s.pending_err.get() != 0
     {
-        return Err(Errno(s.pending_err.replace(0)));
+        return Err(RecvErr::Sock(Errno(s.take_pending_err())));
     }
     // A UDP socket handed to the aggregation point: ICMP errors the host recorded for it would
     // make the receive fail, so take them off first; when the receive fails because of one, take
@@ -3890,34 +4254,43 @@ pub(crate) fn recv(
         if flags & MSG_ERRQUEUE == 0
             && let Some(e) = crate::rawicmp::take_error(sock)
         {
-            return Err(e);
+            return Err(RecvErr::Sock(e));
         }
     }
     let mut retried = false;
     let deadline = timeout.map(|t| Instant::now() + t);
-    let mut buf = vec![0u8; max];
+    let mut buf = NetScratch::take(max);
     let mut got = 0;
     // Peeked data will be read again later, and the error queue is not received traffic
     let counted = flags & (MSG_PEEK | MSG_ERRQUEUE) == 0;
     // MSG_WAITALL on a stream waits until `max` bytes are there, as Linux's tcp_recvmsg does: a
     // read takes them piece by piece, a peek looks at the head of the queue again each time
     let wait_all = flags & MSG_WAITALL != 0 && ty == SOCK_STREAM;
-    let peek = flags & MSG_PEEK != 0;
     // The last wait for more data to peek ended because the host fd was ready
     let mut peek_ready = false;
     loop {
         let host_flags = flags & !(MSG_DONTWAIT | MSG_WAITALL);
         let into = if peek { &mut buf[..] } else { &mut buf[got..] };
-        match appine_hal::net::recvmsg(host_fd, into, control_len, host_flags as i32) {
+        let need_addr = if ty == SOCK_STREAM {
+            want_addr
+        } else {
+            want_addr
+                || flags & MSG_PEEK == 0
+                || flags & MSG_ERRQUEUE != 0
+                || matches!(&*sock.borrow(), Socket::Inet(s) if s.vconn.is_some())
+        };
+        match appine_hal::net::recvmsg_opt(host_fd, into, control_len, need_addr, host_flags as i32)
+        {
             Ok(r) => {
                 // The peer is recorded (InetSocket::vconn): datagrams not from it are dropped
                 // (peeked ones must be taken off too)
-                let foreign = matches!(&*sock.borrow(),
-                    Socket::Inet(s) if s.vconn.as_ref().is_some_and(|v| !same_endpoint(v, &r.addr)));
+                let foreign = ty != SOCK_STREAM
+                    && matches!(&*sock.borrow(),
+                        Socket::Inet(s) if s.vconn.as_ref().is_some_and(|v| !same_endpoint(v, &r.addr)));
                 if foreign {
                     if flags & MSG_PEEK != 0 {
-                        let mut skip = vec![0u8; 1];
-                        let _ = appine_hal::net::recvmsg(host_fd, &mut skip, 0, 0);
+                        let mut skip = [0u8; 1];
+                        let _ = appine_hal::net::recvmsg_opt(host_fd, &mut skip, 0, false, 0);
                     }
                     continue;
                 }
@@ -3942,42 +4315,29 @@ pub(crate) fn recv(
                         continue;
                     }
                 }
-                buf.truncate(got);
                 let len = if ty == SOCK_STREAM { got } else { r.len };
                 // A stream receive with MSG_TRUNC discards the data, copying nothing to the
                 // buffer, and returns its length (tcp_recvmsg); the host wrote nothing into `buf`
-                if ty == SOCK_STREAM && flags & MSG_TRUNC != 0 {
-                    buf.clear();
-                }
+                let copied = if ty == SOCK_STREAM && flags & MSG_TRUNC != 0 {
+                    0
+                } else {
+                    got
+                };
                 if counted {
                     account(cx, sock, true, len, &r.addr);
                 }
-                let addr = match &*sock.borrow() {
-                    Socket::Inet(s) if !r.addr.is_empty() => {
-                        // From a mapped low port on the local machine: report the guest's port
-                        // (crate::portmap)
-                        let w = cx.kr().world();
-                        let a =
-                            translate_peer(&cx.kr().portmap, &w, s, &r.addr, s.self_port.is_some());
-                        // From the destination DNAT rewrote to: report the one the guest sent to
-                        match s
-                            .track
-                            .as_ref()
-                            .and_then(|k| k.nat_back.iter().find(|(t, _)| same_endpoint(t, &a)))
-                        {
-                            Some((_, o)) => o.clone(),
-                            None => a,
-                        }
-                    }
-                    _ => r.addr,
+                let addr = if need_addr {
+                    translate_recv_addr(cx, sock, r.addr)
+                } else {
+                    Vec::new()
                 };
                 // UDP: record the peers received from; sending back to them is ESTABLISHED
                 // (filter chains)
-                if let Socket::Inet(s) = &mut *sock.borrow_mut()
-                    && s.ty == SOCK_DGRAM
+                if ty == SOCK_DGRAM
+                    && flags & MSG_PEEK == 0
+                    && let Socket::Inet(s) = &mut *sock.borrow_mut()
                     && s.icmp.is_none()
                     && crate::netns::is_inet(&addr)
-                    && flags & MSG_PEEK == 0
                     && !s
                         .track
                         .as_ref()
@@ -3989,22 +4349,34 @@ pub(crate) fn recv(
                     }
                     seen.push(addr.clone());
                 }
-                return Ok(Message {
-                    data: buf,
-                    len,
-                    addr,
-                    control: r.control,
-                    rights: None,
-                    flags: r.flags as u32,
-                });
+                let data = sink.deliver(cx, &buf[..copied])?;
+                return Ok((
+                    copied,
+                    Message {
+                        data,
+                        len,
+                        addr,
+                        control: r.control,
+                        rights: None,
+                        flags: r.flags as u32,
+                    },
+                ));
             }
             Err(e) if e == Errno::EAGAIN.0 => {
                 // Also wake up when DNS stub answers come in: they do not go through the host
                 // socket
-                if let Socket::Inet(s) = &mut *sock.borrow_mut()
-                    && let Some(d) = take(&mut s.answers, peek)
-                {
-                    return Ok(local(d, stub_addr(s.family)));
+                let stub = match &mut *sock.borrow_mut() {
+                    Socket::Inet(s) => {
+                        let d = take(&mut s.answers, peek).map(|d| (d, stub_addr(s.family)));
+                        if d.is_some() && !peek && s.answers.is_empty() {
+                            s.sync_fast();
+                        }
+                        d
+                    }
+                    _ => None,
+                };
+                if let Some((d, addr)) = stub {
+                    return sink.finish_owned(cx, local(d, addr));
                 }
                 // A datagram socket shut down for reading: a blocking receive with nothing queued
                 // returns 0 (Linux's __skb_wait_for_more_packets checks RCV_SHUTDOWN before
@@ -4015,20 +4387,24 @@ pub(crate) fn recv(
                     && ty == SOCK_DGRAM
                     && matches!(&*sock.borrow(), Socket::Inet(s) if s.rd_shut)
                 {
-                    return Ok(Message {
-                        data: Vec::new(),
-                        len: 0,
-                        addr: Vec::new(),
-                        control: Vec::new(),
-                        rights: None,
-                        flags: 0,
-                    });
+                    return Ok((
+                        0,
+                        Message {
+                            data: Vec::new(),
+                            len: 0,
+                            addr: Vec::new(),
+                            control: Vec::new(),
+                            rights: None,
+                            flags: 0,
+                        },
+                    ));
                 }
                 // MSG_WAITALL with part of the data read: wait for the rest; nonblocking, a signal,
                 // the timeout or an error ends it with what was read (Linux's tcp_recvmsg returns
                 // what it copied and leaves the signal to be handled)
                 if got == 0 {
-                    wait_host(cx, sock, host_fd, POLLIN, nonblock, deadline, Errno::EAGAIN)?;
+                    wait_host(cx, sock, host_fd, POLLIN, nonblock, deadline, Errno::EAGAIN)
+                        .map_err(RecvErr::Sock)?;
                 } else if wait_host(cx, sock, host_fd, POLLIN, nonblock, deadline, Errno::EAGAIN)
                     .is_err()
                 {
@@ -4045,29 +4421,424 @@ pub(crate) fn recv(
             // host error so the next read/SO_ERROR reports it instead of EOF.
             Err(e) if got > 0 => {
                 if let Socket::Inet(s) = &*sock.borrow() {
-                    s.pending_err.set(e);
+                    s.set_pending_err(e);
                 }
                 break;
             }
-            Err(e) => return Err(Errno(e)),
+            Err(e) => return Err(RecvErr::Sock(Errno(e))),
         }
     }
     // Part of a MSG_WAITALL read
-    buf.truncate(got);
-    if ty == SOCK_STREAM && flags & MSG_TRUNC != 0 {
-        buf.clear();
-    }
+    let copied = if ty == SOCK_STREAM && flags & MSG_TRUNC != 0 {
+        0
+    } else {
+        got
+    };
     if counted {
         account(cx, sock, true, got, &[]);
     }
-    Ok(Message {
-        len: got,
-        data: buf,
-        addr: Vec::new(),
-        control: Vec::new(),
-        rights: None,
-        flags: 0,
-    })
+    let data = sink.deliver(cx, &buf[..copied])?;
+    Ok((
+        copied,
+        Message {
+            len: got,
+            data,
+            addr: Vec::new(),
+            control: Vec::new(),
+            rights: None,
+            flags: 0,
+        },
+    ))
+}
+
+/// Translates a host peer address returned by `recvmsg` back to guest coordinates, undoing
+/// low-port mapping, namespace translation and DNAT.
+fn translate_recv_addr(cx: &Cx<'_>, sock: &SocketRef, raw_addr: Vec<u8>) -> Vec<u8> {
+    if raw_addr.is_empty() {
+        return raw_addr;
+    }
+    match &*sock.borrow() {
+        Socket::Inet(s) => {
+            let w = cx.kr().world();
+            let a = translate_peer(&cx.kr().portmap, &w, s, &raw_addr, s.self_port.is_some());
+            match s
+                .track
+                .as_ref()
+                .and_then(|k| k.nat_back.iter().find(|(t, _)| same_endpoint(t, &a)))
+            {
+                Some((_, o)) => o.clone(),
+                None => a,
+            }
+        }
+        _ => raw_addr,
+    }
+}
+
+/// Returns `(host_fd, timeout)` when `sock` is a plain internet stream socket eligible for direct
+/// vectored host I/O.
+fn direct_stream_host(sock: &SocketRef, send: bool) -> Option<(i32, Option<Duration>)> {
+    match &*sock.borrow() {
+        Socket::Inet(s)
+            if s.ty == SOCK_STREAM
+                && s.icmp.is_none()
+                && s.udp_tap.is_none()
+                && (send || (s.answers.is_empty() && s.vconn.is_none()))
+                && s.pending_err.get() == 0 =>
+        {
+            Some((s.fd, if send { s.sndtimeo } else { s.rcvtimeo }))
+        }
+        _ => None,
+    }
+}
+
+/// Direct zero-copy vectored receive for hot-page `SOCK_STREAM` calls without `MSG_PEEK`,
+/// `MSG_ERRQUEUE`, `MSG_TRUNC`, or `MSG_WAITALL`. Returns `Ok(None)` to fall back to
+/// [`NetScratch`] when any page is cold/CoW/FUSE/unmapped or the transfer exceeds
+/// [`DIRECT_IOV_MAX`] coalesced host spans.
+fn try_direct_recv_inet(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    opts: RecvOpts,
+    iovecs: &[(u64, usize)],
+    max: usize,
+) -> Result<Option<(usize, Message)>, Errno> {
+    let RecvOpts {
+        nonblock,
+        control_len,
+        flags,
+        want_addr,
+    } = opts;
+    if max == 0 || flags & (MSG_PEEK | MSG_ERRQUEUE | MSG_TRUNC | MSG_WAITALL) != 0 {
+        return Ok(None);
+    }
+    let Some((host_fd, timeout)) = direct_stream_host(sock, false) else {
+        return Ok(None);
+    };
+    let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+    let host_flags = (flags & !MSG_DONTWAIT) as i32;
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut spans = [(std::ptr::null_mut(), 0usize); DIRECT_IOV_MAX];
+    loop {
+        let recv_res = {
+            let mm = cx.mm();
+            let Some(count) = translate_iovecs(
+                &mm,
+                iovecs,
+                0,
+                max,
+                appine_engine::prot::WRITE,
+                &mut spans,
+                |p| p,
+            ) else {
+                return Ok(None);
+            };
+            // SAFETY: `translate_iovecs` validated every span via `mmu.translate(_, prot::WRITE)`
+            // so each points to mapped, writable guest RAM; BKL is held and `mm` is borrowed so no
+            // thread can unmap or downgrade write permissions; `host_fd` is `SOCK_NONBLOCK`, so
+            // `recvmsg` never blocks or releases the BKL.
+            unsafe {
+                appine_hal::net::recvmsg_iov(
+                    host_fd,
+                    &spans[..count],
+                    control_len,
+                    want_addr,
+                    host_flags,
+                )
+            }
+        };
+        match recv_res {
+            Ok(r) => {
+                let got = r.len;
+                account(cx, sock, true, got, &r.addr);
+                let addr = if want_addr {
+                    translate_recv_addr(cx, sock, r.addr)
+                } else {
+                    Vec::new()
+                };
+                return Ok(Some((
+                    got,
+                    Message {
+                        data: Vec::new(),
+                        len: got,
+                        addr,
+                        control: r.control,
+                        rights: None,
+                        flags: r.flags as u32,
+                    },
+                )));
+            }
+            Err(e) if e == Errno::EAGAIN.0 => {
+                wait_host(cx, sock, host_fd, POLLIN, nonblock, deadline, Errno::EAGAIN)?;
+                // BKL was released during the wait: if another reader recorded a pending error,
+                // fall back to `recv_with` so it is consumed before reading more data.
+                if matches!(&*sock.borrow(), Socket::Inet(s) if s.pending_err.get() != 0) {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e == Errno::EFAULT.0 => return Ok(None),
+            Err(e) => return Err(Errno(e)),
+        }
+    }
+}
+
+/// Direct zero-copy vectored send for hot-page `SOCK_STREAM` calls without `MSG_FASTOPEN`,
+/// destination address, or control data. Returns `Ok(None)` before sending anything if any page
+/// in the first chunk cannot be translated so callers fall back to [`NetScratch`].
+fn try_direct_send_inet(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    nonblock: bool,
+    iovecs: &[(u64, usize)],
+    max_total: usize,
+    flags: u32,
+) -> Result<Option<usize>, Errno> {
+    if max_total == 0 || flags & MSG_FASTOPEN != 0 {
+        return Ok(None);
+    }
+    let Some((host_fd, timeout)) = direct_stream_host(sock, true) else {
+        return Ok(None);
+    };
+    let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+    let host_flags = host_send_flags(flags);
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut done = 0usize;
+    let mut spans = [(std::ptr::null::<u8>(), 0usize); DIRECT_IOV_MAX];
+    let res = loop {
+        let chunk = (max_total - done).min(MSG_MAX);
+        let send_res = {
+            let mm = cx.mm();
+            let Some(count) = translate_iovecs(
+                &mm,
+                iovecs,
+                done,
+                chunk,
+                appine_engine::prot::READ,
+                &mut spans,
+                <*mut u8>::cast_const,
+            ) else {
+                if done == 0 {
+                    return Ok(None);
+                }
+                break Ok(None);
+            };
+            // SAFETY: `translate_iovecs` validated every span via `mmu.translate(_, prot::READ)`
+            // so each points to mapped, readable guest RAM; BKL is held and `mm` is borrowed so no
+            // thread can unmap those pages; `host_fd` is `SOCK_NONBLOCK`, so `sendmsg` never
+            // blocks or releases the BKL.
+            unsafe { appine_hal::net::sendmsg_iov(host_fd, &spans[..count], &[], &[], host_flags) }
+        };
+        match send_res {
+            Ok(n) => {
+                done += n;
+                if n == 0 || done == max_total || nonblock {
+                    break Ok(Some(done));
+                }
+            }
+            Err(e) if e == Errno::EAGAIN.0 => {
+                if let Err(err) = wait_host(
+                    cx,
+                    sock,
+                    host_fd,
+                    POLLOUT,
+                    nonblock,
+                    deadline,
+                    Errno::EAGAIN,
+                ) {
+                    break if done > 0 { Ok(Some(done)) } else { Err(err) };
+                }
+            }
+            Err(e) if e == Errno::EPIPE.0 => {
+                break if done > 0 {
+                    Ok(Some(done))
+                } else {
+                    Err(epipe(cx, flags))
+                };
+            }
+            Err(e) if e == Errno::EFAULT.0 && done == 0 => return Ok(None),
+            Err(e) => {
+                break if done > 0 {
+                    Ok(Some(done))
+                } else {
+                    Err(Errno(e))
+                };
+            }
+        }
+    };
+    if done > 0 {
+        account(cx, sock, false, done, &[]);
+    }
+    match res {
+        Ok(Some(n)) => Ok(Some(n)),
+        Ok(None) => {
+            // Earlier chunks were already sent directly; finish `[done..max_total]` via NetScratch
+            // with MSG_NOSIGNAL so cold pages fault in and any later error/fault returns `done`.
+            let tail_flags = flags | MSG_NOSIGNAL;
+            while done < max_total {
+                let want = (max_total - done).min(MSG_MAX);
+                let mut data = NetScratch::take(want);
+                let (filled, fault) = gather_iovecs(&cx.mm(), iovecs, done, &mut data);
+                if filled == 0 {
+                    break;
+                }
+                match send(cx, sock, nonblock, &data[..filled], &[], &[], tail_flags) {
+                    Ok(n) => {
+                        done += n;
+                        if fault.is_some() || n < filled || nonblock {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            Ok(Some(done))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Translates `iovecs` starting at byte offset `skip` (capped at `max_bytes`) into coalesced host
+/// `(ptr, len)` spans using only already-mapped soft-MMU entries with permission `need`
+/// (`prot::READ` or `prot::WRITE`).
+///
+/// Returns the number of spans written to `out`, or `None` if any page is unmapped or lacks `need`
+/// (cold, CoW read-only, tmpfs unadmitted, unread FUSE, or invalid) or if more than
+/// [`DIRECT_IOV_MAX`] non-contiguous spans are needed.
+fn translate_iovecs<P: Copy>(
+    mm: &crate::mm::Mm,
+    iovecs: &[(u64, usize)],
+    mut skip: usize,
+    max_bytes: usize,
+    need: u32,
+    out: &mut [(P, usize); DIRECT_IOV_MAX],
+    mut ptr_of: impl FnMut(*mut u8) -> P,
+) -> Option<usize> {
+    let mmu = mm.mmu();
+    let page_size = appine_engine::PAGE_SIZE;
+    let mut total = 0usize;
+    let mut count = 0usize;
+    let mut prev_end = 0usize;
+    for &(base, len) in iovecs {
+        if skip >= len {
+            skip -= len;
+            continue;
+        }
+        let mut cur = base.checked_add(skip as u64)?;
+        let mut rem = (len - skip).min(max_bytes - total);
+        skip = 0;
+        while rem > 0 {
+            let page_left = (page_size - cur % page_size) as usize;
+            let chunk = page_left.min(rem);
+            let host = mmu.translate(cur, need)?.as_ptr();
+            let host_addr = host as usize;
+            if count > 0 && prev_end == host_addr {
+                out[count - 1].1 += chunk;
+            } else {
+                if count == DIRECT_IOV_MAX {
+                    return None;
+                }
+                out[count] = (ptr_of(host), chunk);
+                count += 1;
+            }
+            prev_end = host_addr.checked_add(chunk)?;
+            cur = cur.checked_add(chunk as u64)?;
+            total += chunk;
+            rem -= chunk;
+        }
+        if total == max_bytes {
+            break;
+        }
+    }
+    debug_assert_eq!(total, max_bytes);
+    Some(count)
+}
+
+thread_local! {
+    /// Per-thread scratch buffer reused across socket send and receive syscalls.
+    ///
+    /// Stored as an owned `Vec<u8>` in a `Cell` rather than a `RefCell`: callers take ownership
+    /// for one operation via [`NetScratch`], so no `RefCell` borrow is held across blocking waits
+    /// (`wait_host` / `wait_peek`) or FUSE page fills (`copy_result`), and re-entrant socket I/O
+    /// on the same thread safely falls back to a transient `Vec` instead of panicking.
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
+    static NET_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// RAII guard for a per-thread socket I/O scratch slice of exact length `len`.
+///
+/// The cached `Vec<u8>` retains its initialized high-water mark (up to [`NET_SCRATCH_CAP`])
+/// across calls so warm socket I/O neither allocates nor re-zeroes. Callers must only read or
+/// copy out bytes overwritten in the current operation (`&scratch[..got]`) and never assume the
+/// slice is zero-filled. Oversized transfers (`> NET_SCRATCH_CAP`, up to [`MSG_MAX`]) use a
+/// transient buffer freed on drop.
+struct NetScratch {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl NetScratch {
+    /// Minimum cached allocation once a thread needs scratch space, avoiding repeated tiny
+    /// reallocations as transfer sizes grow toward a page or [`NET_SCRATCH_CAP`].
+    const MIN_CAP: usize = 4096;
+
+    fn take(len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+            };
+        }
+        if len > NET_SCRATCH_CAP {
+            return Self {
+                buf: vec![0u8; len],
+                len,
+            };
+        }
+        let mut buf = NET_SCRATCH.try_with(Cell::take).unwrap_or_default();
+        if buf.capacity() < len {
+            let target = len
+                .max(Self::MIN_CAP)
+                .next_power_of_two()
+                .min(NET_SCRATCH_CAP);
+            buf.reserve_exact(target - buf.len());
+        }
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        Self { buf, len }
+    }
+}
+
+impl Deref for NetScratch {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl DerefMut for NetScratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+impl Drop for NetScratch {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() == 0 || buf.capacity() > NET_SCRATCH_CAP {
+            return;
+        }
+        let _ = NET_SCRATCH.try_with(|cell| {
+            let existing = cell.take();
+            if buf.capacity() > existing.capacity()
+                || (buf.capacity() == existing.capacity() && buf.len() > existing.len())
+            {
+                cell.set(buf);
+            } else {
+                cell.set(existing);
+            }
+        });
+    }
 }
 
 /// Waits for a MSG_PEEK|MSG_WAITALL peek to have `want` bytes to look at: the host socket's
@@ -4089,6 +4860,9 @@ fn wait_peek(
     }
     if cx.interrupted() {
         return Err(Errno::ERESTARTSYS);
+    }
+    if let Socket::Inet(s) = &*sock.borrow() {
+        s.fast.mark_rcvlowat();
     }
     let old = appine_hal::net::getsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, 4);
     let want = i32::try_from(want).unwrap_or(i32::MAX);
@@ -4268,7 +5042,10 @@ fn netlink_send(
     addr: &[u8],
 ) -> Result<usize, Errno> {
     enum Delivery {
-        Kernel(Vec<RtnlNotes>),
+        Kernel(
+            Vec<RtnlNotes>,
+            Option<(Rc<crate::nsproxy::NetNs>, Vec<crate::nft::NftNote>)>,
+        ),
         Peer(SocketRef),
         Drop,
     }
@@ -4288,7 +5065,7 @@ fn netlink_send(
         } else if dst_pid != 0 {
             if dst_pid == s.pid {
                 s.enqueue(data.to_vec(), 0);
-                Delivery::Kernel(Vec::new())
+                Delivery::Kernel(Vec::new(), None)
             } else {
                 let peer = netlink_find_peer(cx.kr(), sock, &s.net, s.protocol, dst_pid)
                     .ok_or(Errno::ECONNREFUSED)?;
@@ -4308,13 +5085,18 @@ fn netlink_send(
             if before.is_some_and(|g| g != init.nft.borrow().generation) {
                 forward_all(cx.kr());
             }
-            Delivery::Kernel(host.notes.into_inner())
+            let nft_notes = host.nft_notes.take();
+            let nft = (!nft_notes.is_empty()).then(|| (host.ns(), nft_notes));
+            Delivery::Kernel(host.notes.into_inner(), nft)
         }
     };
     match delivery {
-        Delivery::Kernel(notes) => {
+        Delivery::Kernel(notes, nft) => {
             request_wake_object(wake::of(sock));
             rtnl_notify(cx.k(), notes, Some(sock));
+            if let Some((ns, nft_notes)) = nft {
+                nft_notify(cx.k(), &ns, nft_notes, Some(sock));
+            }
         }
         Delivery::Peer(peer) => {
             if let Socket::Netlink(p) = &mut *peer.borrow_mut() {
@@ -4361,6 +5143,29 @@ const CHANGING_IOCTLS: [u32; 15] = [
     0x8936, 0x8937, 0x8943,
 ];
 
+/// Visits every live netlink socket with its namespace and whether it is `sender`, waking the
+/// socket when `deliver` queued any notification.
+fn notify_netlink(
+    k: &mut crate::kernel::Kernel,
+    sender: Option<&SocketRef>,
+    mut deliver: impl FnMut(&mut NetlinkSocket, &Rc<crate::nsproxy::NetNs>, bool) -> bool,
+) {
+    k.rtnl_sockets.retain(|w| w.strong_count() > 0);
+    for sock in k.rtnl_sockets.iter().filter_map(|w| w.upgrade()) {
+        let is_sender = sender.is_some_and(|s| Rc::ptr_eq(&sock, s));
+        let any = match &mut *sock.borrow_mut() {
+            Socket::Netlink(s) => {
+                let ns = s.net.clone().unwrap_or_else(|| k.init_ns.net.clone());
+                deliver(s, &ns, is_sender)
+            }
+            _ => false,
+        };
+        if any {
+            request_wake_object(wake::of(&sock));
+        }
+    }
+}
+
 /// Queues the notifications of a change request on the sockets of each namespace that joined
 /// their groups, and wakes them. Notifications already echoed to `sender` via `NLM_F_ECHO` skip
 /// `sender` during multicast broadcast so a subscribed sender does not receive a duplicate.
@@ -4368,26 +5173,75 @@ fn rtnl_notify(k: &mut crate::kernel::Kernel, notes: Vec<RtnlNotes>, sender: Opt
     if notes.is_empty() {
         return;
     }
-    k.rtnl_sockets.retain(|w| w.strong_count() > 0);
-    for sock in k.rtnl_sockets.iter().filter_map(|w| w.upgrade()) {
-        let is_sender = sender.is_some_and(|s| Rc::ptr_eq(&sock, s));
-        let Socket::Netlink(s) = &mut *sock.borrow_mut() else {
-            continue;
-        };
-        let ns = s.net.clone().unwrap_or_else(|| k.init_ns.net.clone());
+    notify_netlink(k, sender, |s, ns, is_sender| {
         let mut any = false;
-        for (_, changes) in notes.iter().filter(|(n, _)| Rc::ptr_eq(n, &ns)) {
+        for (_, changes) in notes.iter().filter(|(n, _)| Rc::ptr_eq(n, ns)) {
             for note in changes {
-                if note.echo && is_sender {
-                    continue;
+                if !(note.echo && is_sender) {
+                    any |= s.notify(note.group, &note.msg);
                 }
-                any |= s.notify(note.group, &note.msg);
             }
         }
-        if any {
-            request_wake_object(wake::of(&sock));
-        }
+        any
+    });
+}
+
+/// Snapshots `ns` before an out-of-band state change (such as writing `disable_ipv6`) when at
+/// least one `NETLINK_ROUTE` socket in `ns` is subscribed to rtnetlink notifications.
+pub(super) fn rtnl_snapshot_ns(
+    cx: &Cx<'_>,
+    ns: &Rc<crate::nsproxy::NetNs>,
+) -> Option<crate::net::Snapshot> {
+    if !rtnl_watched(cx.kr(), None)
+        .iter()
+        .any(|w| Rc::ptr_eq(w, ns))
+    {
+        return None;
     }
+    let host = KernelHost::of(cx, None);
+    Some(crate::net::Snapshot::take(&host.at(ns)))
+}
+
+/// Emits rtnetlink notifications (`seq = 0, port = 0`) for link, address and route changes in `ns`
+/// since `before`.
+pub(super) fn rtnl_notify_ns(
+    cx: &mut Cx<'_>,
+    ns: Rc<crate::nsproxy::NetNs>,
+    before: crate::net::Snapshot,
+) {
+    let changes = {
+        let host = KernelHost::of(cx, None);
+        let after = crate::net::Snapshot::take(&host.at(&ns));
+        after.changes(&before, crate::net::NotifyCause::default())
+    };
+    if !changes.is_empty() {
+        rtnl_notify(cx.k(), vec![(ns, changes)], None);
+    }
+}
+
+/// Broadcasts committed nftables notifications to every `NETLINK_NETFILTER` socket in `ns` that
+/// joined `NFNLGRP_NFTABLES` (skipping `sender` for notifications already echoed via `NLM_F_ECHO`).
+fn nft_notify(
+    k: &mut crate::kernel::Kernel,
+    ns: &Rc<crate::nsproxy::NetNs>,
+    notes: Vec<crate::nft::NftNote>,
+    sender: Option<&SocketRef>,
+) {
+    if notes.is_empty() {
+        return;
+    }
+    notify_netlink(k, sender, |s, sock_ns, is_sender| {
+        if s.protocol != NETLINK_NETFILTER || !Rc::ptr_eq(sock_ns, ns) {
+            return false;
+        }
+        let mut any = false;
+        for note in &notes {
+            if !(note.echo && is_sender) {
+                any |= s.notify_proto(NETLINK_NETFILTER, crate::nft::NFNLGRP_NFTABLES, &note.msg);
+            }
+        }
+        any
+    });
 }
 
 /// A namespace and the notifications for what a request changed in it.
@@ -4412,6 +5266,8 @@ struct KernelHost<'a> {
     /// ([`rtnl_watched`]), and the notifications for what this request changed in them.
     watched: Vec<Rc<crate::nsproxy::NetNs>>,
     notes: std::cell::RefCell<Vec<RtnlNotes>>,
+    /// Committed nftables notifications to broadcast on `NFNLGRP_NFTABLES`.
+    nft_notes: std::cell::RefCell<Vec<crate::nft::NftNote>>,
 }
 
 impl<'a> KernelHost<'a> {
@@ -4428,6 +5284,7 @@ impl<'a> KernelHost<'a> {
             comm: cx.task.comm.get(),
             watched: Vec::new(),
             notes: Default::default(),
+            nft_notes: Default::default(),
         }
     }
 
@@ -4468,6 +5325,7 @@ impl<'a> KernelHost<'a> {
             comm: self.comm,
             watched: Vec::new(),
             notes: Default::default(),
+            nft_notes: Default::default(),
         }
     }
 
@@ -4507,6 +5365,14 @@ impl crate::net::Host for KernelHost<'_> {
         crate::netdev::base(&self.ns())
     }
 
+    fn ipv4_addresses(&self, iface: &appine_hal::net::Interface) -> Vec<Vec<u8>> {
+        if let Some(ns) = &self.net {
+            crate::netdev::addr4_messages(iface.index, &ns.lo.borrow().v4)
+        } else {
+            crate::net::addr_messages(iface, AF_INET as u8)
+        }
+    }
+
     fn links(&self) -> Vec<crate::net::Link> {
         let ns = self.ns();
         let mut all: Vec<crate::net::Link> = crate::netdev::base(&ns)
@@ -4529,7 +5395,7 @@ impl crate::net::Host for KernelHost<'_> {
     }
 
     fn tables(&self) -> Vec<crate::route::Entry> {
-        crate::netdev::tables(&self.ns(), self.routes())
+        crate::netdev::tables(&self.ns(), self.routes()).entries
     }
 
     fn all_interfaces(&self) -> Vec<appine_hal::net::Interface> {
@@ -4633,7 +5499,9 @@ impl crate::net::Host for KernelHost<'_> {
             comm,
             ..*peer
         };
-        crate::nft::handle(&self.ns(), &self.cred, data, &peer)
+        let res = crate::nft::handle_with_notes(&self.ns(), &self.cred, data, &peer);
+        self.nft_notes.borrow_mut().extend(res.notes);
+        res.replies
     }
 }
 
@@ -5107,6 +5975,10 @@ fn interface_ioctl(cx: &mut Cx<'_>, host_fd: i32, request: u32, arg: u64) -> Sys
 pub(crate) fn readiness(sock: &Socket) -> (i16, Option<i32>) {
     const POLLRDNORM: i16 = 0x040;
     const POLLWRNORM: i16 = 0x100;
+    #[cfg(debug_assertions)]
+    if let Socket::Inet(s) = sock {
+        debug_assert_eq!(s.fast.poll_allowed(), !s.fast_no_poll());
+    }
     match sock {
         // What a raw ICMP socket receives is in the aggregation point's queue (crate::rawicmp),
         // taken off by the timer thread
@@ -5185,13 +6057,11 @@ pub(crate) fn deliver_dns(k: &mut crate::kernel::Kernel, answers: &crate::kernel
             }
             s.answers.push_back(answer);
             s.answered += 1;
+            s.sync_fast();
         }
         request_wake_object(wake::of(&*sock));
     }
 }
-
-/// Most DNS stub queries resolving at once (host threads), across the kernel.
-const DNS_MAX_INFLIGHT: usize = 128;
 
 /// Whether a socket's sends and connects to `127.0.0.53:53` go to the DNS stub: a UDP socket in
 /// the initial network namespace (not UDP-Lite, a ping socket or a raw ICMP socket, which are
@@ -5768,6 +6638,88 @@ mod tests {
     }
 
     #[test]
+    fn connected_udp_rechecks_same_port_ip_changes_and_traceroute_probes() {
+        let mut kernel = crate::kernel::Kernel::new(crate::process::Tier::Interpreter);
+        let target = kernel.new_net_ns(kernel.init_ns.net.owner.clone()).unwrap();
+        let [a, b] = target.host_net.unwrap();
+        let first = [127, a, b, 2];
+        let second = [127, a, b, 1];
+        let port = 41000;
+        let guest = 7000;
+        let bind = |ip, wide| {
+            crate::netns::add_binding(
+                &target,
+                guest,
+                crate::netns::NewBinding {
+                    proto: IPPROTO_UDP,
+                    addr: if wide {
+                        crate::netns::BindAddr::AnyV4
+                    } else {
+                        crate::netns::BindAddr::V4([127, 0, 0, 2])
+                    },
+                    v6only: false,
+                    reuseaddr: true,
+                    reuseport: false,
+                    euid: 0,
+                    bound_dev_if: 0,
+                    listening: true,
+                    accepted: false,
+                    host_ip: ip,
+                    host_port: port,
+                    wide,
+                },
+            )
+        };
+
+        let id = bind(first, false);
+        let udp = |family| {
+            InetSocket::new(
+                appine_hal::net::socket(family, SOCK_DGRAM, IPPROTO_UDP).unwrap(),
+                family,
+                SOCK_DGRAM,
+            )
+        };
+        let mut clients = [udp(AF_INET), udp(AF_INET6)];
+        for s in &mut clients {
+            update_udp_peer(s, &target, guest, first, port).unwrap();
+            assert_eq!(s.peer_map, Some((guest, port)));
+            let cur = appine_hal::net::sockname(s.fd, true).unwrap();
+            assert!(crate::netns::matches_host_endpoint(&cur, first, port));
+            assert_eq!(u16::from_le_bytes([cur[0], cur[1]]) as i32, s.family);
+
+            // An addressed traceroute send can change the native peer but leave the guest
+            // mapping intact. The tap can already be gone when the next send runs.
+            s.ttl_set = true;
+            let probe = crate::netns::with_host_endpoint(&cur, second, port + 1);
+            appine_hal::net::connect(s.fd, &probe).unwrap();
+            update_udp_peer(s, &target, guest, first, port).unwrap();
+            assert_eq!(appine_hal::net::sockname(s.fd, true).unwrap(), cur);
+            s.ttl_set = false;
+        }
+        crate::netns::remove_binding(&target, id);
+        bind([0; 4], true);
+        for s in &mut clients {
+            update_udp_peer(s, &target, guest, second, port).unwrap();
+            let cur = appine_hal::net::sockname(s.fd, true).unwrap();
+            assert!(crate::netns::matches_host_endpoint(&cur, second, port));
+        }
+
+        let mut virtual_client = InetSocket::new(-1, AF_INET, SOCK_DGRAM);
+        let v = sockaddr_in(first, port);
+        let storage = v.as_ptr();
+        virtual_client.vconn = Some(v);
+        update_udp_peer(&mut virtual_client, &target, guest, second, port).unwrap();
+        let v = virtual_client.vconn.take().unwrap();
+        assert_eq!(v.as_ptr(), storage);
+        assert!(crate::netns::matches_host_endpoint(&v, second, port));
+        assert_eq!(
+            update_udp_peer(&mut virtual_client, &target, guest, first, port + 1),
+            Err(Errno::EBADF)
+        );
+        assert_eq!(virtual_client.peer_map, None);
+    }
+
+    #[test]
     fn rebind_raw_host_fd_copies_options_and_is_atomic_on_error() {
         let fd1 = match appine_hal::net::socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP) {
             Err(e) if e == Errno::EACCES.0 || e == Errno::EPERM.0 => return,
@@ -5835,5 +6787,739 @@ mod tests {
             (1, DROP_TCP.to_vec())
         );
         assert!(filter_locked(fd2));
+    }
+
+    fn with_test_cx(f: impl FnOnce(&mut Cx<'_>)) {
+        use std::sync::Arc;
+
+        use crate::fd::FdTable;
+        use crate::kernel::{Kernel, Shared};
+        use crate::mm::Mm;
+        use crate::process::{RLIMIT_NOFILE, ThreadGroup, Tier};
+        use crate::signal::SigHandlers;
+        use crate::task::{FsContext, Task, TaskState};
+        use crate::vfs::{INIT_MNT_NS, MntNs, Node};
+
+        let shared = Arc::new(Shared::new(Kernel::new(Tier::Interpreter)));
+        let _cpu = {
+            let mut k = shared.lock();
+            let group = Rc::new(RefCell::new(ThreadGroup::new(
+                10,
+                1,
+                Rc::new(RefCell::new(SigHandlers::default())),
+            )));
+            group.borrow_mut().rlimits[RLIMIT_NOFILE as usize] = (4096, 4096);
+            let mm = Mm::new().into_shared();
+            let fds = Rc::new(RefCell::new(FdTable::with_host_stdio()));
+            let fs = Rc::new(RefCell::new(FsContext {
+                root: Node::ROOT,
+                cwd: Node::ROOT,
+                umask: 0o022,
+                mnt_ns: MntNs::standalone(INIT_MNT_NS, crate::cred::UserNs::init()),
+            }));
+            let cpu = unsafe { appine_engine::Cpu::new(mm.borrow().mmu()) };
+            let state = TaskState {
+                mm,
+                fds,
+                fs,
+                group: group.clone(),
+                vfs: None,
+                altstack: Default::default(),
+                clear_child_tid: 0,
+                vfork_done: None,
+                restart: None,
+                fast_sleep: None,
+                sem_undo: Rc::new(crate::ipc::SemUndo::new()),
+            };
+            let task = Task::new(10, 10, &cpu, state, k.init_ns.clone(), 0, [0; 16]).unwrap();
+            group.borrow_mut().threads.push(10);
+            k.groups.insert(10, group);
+            k.tasks.insert(10, task.clone());
+
+            let mut t = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut t);
+            f(&mut cx);
+            cpu
+        };
+    }
+
+    const TEST_BASE: u64 = 0x1000_0000;
+    const TEST_UNMAPPED: u64 = 0x2000_0000;
+
+    fn write_guest(cx: &Cx<'_>, va: u64, bytes: &[u8]) {
+        cx.mm()
+            .write(UserSlice::new(va, bytes.len()), bytes)
+            .unwrap();
+    }
+
+    fn read_guest(cx: &Cx<'_>, va: u64, out: &mut [u8]) {
+        cx.mm().read(UserSlice::new(va, out.len()), out).unwrap();
+    }
+
+    fn host_fd_of(cx: &Cx<'_>, fd: i32) -> i32 {
+        let (_, sock, _) = socket_of(cx, fd).unwrap();
+        match &*sock.borrow() {
+            Socket::Inet(s) => s.fd,
+            _ => unreachable!("expected inet socket"),
+        }
+    }
+
+    fn host_send_all(fd: i32, data: &[u8], deadline: Instant) {
+        let mut sent = 0;
+        while sent < data.len() {
+            let mut pfd = [(fd, POLLOUT, 0)];
+            appine_hal::poll(
+                &mut pfd,
+                Some(deadline.saturating_duration_since(Instant::now())),
+            )
+            .unwrap();
+            match appine_hal::net::sendmsg(fd, &data[sent..], &[], &[], 0) {
+                Ok(n) => sent += n,
+                Err(e) if e == Errno::EAGAIN.0 => {}
+                Err(e) => panic!("host send errno: {e}"),
+            }
+        }
+    }
+
+    fn host_recv_exact(fd: i32, len: usize, deadline: Instant) -> Vec<u8> {
+        let mut tmp = vec![0u8; 65536];
+        let mut total = Vec::with_capacity(len);
+        while total.len() < len {
+            let mut pfd = [(fd, POLLIN, 0)];
+            appine_hal::poll(
+                &mut pfd,
+                Some(deadline.saturating_duration_since(Instant::now())),
+            )
+            .unwrap();
+            match appine_hal::net::recvmsg_opt(fd, &mut tmp, 0, false, 0) {
+                Ok(r) if r.len > 0 => total.extend_from_slice(&tmp[..r.len]),
+                Err(e) if e == Errno::EAGAIN.0 => {}
+                Ok(r) => panic!("unexpected EOF/empty recv: len={}", r.len),
+                Err(e) => panic!("host recv errno: {e}"),
+            }
+        }
+        total
+    }
+
+    /// Maps `TEST_BASE..+64 KiB` RW for scratch/headers/buffers and binds a loopback TCP pair.
+    fn with_mapped_cx(f: impl FnOnce(&mut Cx<'_>)) {
+        with_test_cx(|cx| {
+            let rw_prot = appine_engine::prot::READ | appine_engine::prot::WRITE;
+            cx.mm_mut()
+                .map_anonymous(TEST_BASE, 16 * appine_engine::PAGE_SIZE, rw_prot)
+                .unwrap();
+            f(cx);
+        });
+    }
+
+    #[test]
+    fn devmem_is_rejected_before_host_io() {
+        with_mapped_cx(|cx| {
+            for (family, ty, protocol) in [
+                (AF_INET, SOCK_STREAM, 0),
+                (AF_INET6, SOCK_STREAM, 0),
+                (AF_INET, SOCK_DGRAM, 0),
+                (AF_UNIX, SOCK_DGRAM, 0),
+                (AF_NETLINK, SOCK_RAW, NETLINK_ROUTE),
+            ] {
+                let fd = socket(cx, family, ty as u32, protocol).unwrap() as i32;
+                let set = |cx: &mut Cx<'_>, addr, len| {
+                    setsockopt(cx, fd, SOL_SOCKET, SO_DEVMEM_DONTNEED, addr, len)
+                };
+                assert_eq!(set(cx, TEST_UNMAPPED, 4), Err(Errno::EFAULT));
+                assert_eq!(set(cx, TEST_BASE, 4), Err(Errno::ENOPROTOOPT));
+                let short = if matches!(family, AF_INET | AF_INET6) {
+                    Errno::ENOPROTOOPT
+                } else {
+                    Errno::EINVAL
+                };
+                assert_eq!(set(cx, TEST_BASE, 1), Err(short));
+                for (room, errno) in [(-1i32, Errno::EINVAL), (4, Errno::ENOPROTOOPT)] {
+                    put(cx, TEST_BASE, room.to_le_bytes()).unwrap();
+                    assert_eq!(
+                        getsockopt(
+                            cx,
+                            fd,
+                            SOL_SOCKET,
+                            SO_DEVMEM_DONTNEED,
+                            TEST_UNMAPPED,
+                            TEST_BASE
+                        ),
+                        Err(errno)
+                    );
+                }
+                assert_eq!(
+                    recvfrom(cx, fd, TEST_BASE, 1, MSG_DONTWAIT | MSG_SOCK_DEVMEM, 0, 0),
+                    Err(Errno::EOPNOTSUPP)
+                );
+            }
+        });
+        assert_eq!(
+            host_send_flags(MSG_FASTOPEN | MSG_SOCK_DEVMEM),
+            MSG_FASTOPEN as i32
+        );
+    }
+
+    #[test]
+    fn tcp_ao_option_cap_is_scoped_to_ao() {
+        for name in 38..=42 {
+            assert_eq!(sockopt_cap(IPPROTO_TCP, name), 512);
+            assert_eq!(sockopt_cap(SOL_SOCKET, name), 256);
+        }
+        for name in [37, 43] {
+            assert_eq!(sockopt_cap(IPPROTO_TCP, name), 256);
+        }
+    }
+
+    #[test]
+    fn netlink_bpf_filter_socket_options() {
+        const PROG: u64 = TEST_BASE + 64;
+        const OUT: u64 = TEST_BASE + 128;
+        const LEN: u64 = TEST_BASE + 160;
+        let two = [0x80, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 255, 255, 255, 255];
+        let fprog = |n: u16, ptr: u64| {
+            let mut v = [0; 16];
+            v[..2].copy_from_slice(&n.to_le_bytes());
+            v[8..].copy_from_slice(&ptr.to_le_bytes());
+            v
+        };
+        with_mapped_cx(|cx| {
+            cx.set_cred(crate::cred::Cred {
+                euid: 1000,
+                cap_effective: 0,
+                cap_permitted: 0,
+                ..cx.cred()
+            });
+            for protocol in [NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, NETLINK_NETFILTER] {
+                let fd = socket(cx, AF_NETLINK, SOCK_RAW as u32, protocol).unwrap() as i32;
+                let set = |cx: &mut Cx<'_>, opt, bytes: &[u8]| {
+                    write_guest(cx, TEST_BASE, bytes);
+                    setsockopt(cx, fd, SOL_SOCKET, opt, TEST_BASE, bytes.len() as u32)
+                };
+                let get_opt = |cx: &mut Cx<'_>, opt, room: u32| -> Result<(u32, [u8; 16]), Errno> {
+                    put(cx, LEN, room.to_le_bytes())?;
+                    write_guest(cx, OUT, &[0xa5; 16]);
+                    getsockopt(cx, fd, SOL_SOCKET, opt, OUT, LEN)?;
+                    Ok((u32::from_le_bytes(get(cx, LEN)?), get(cx, OUT)?))
+                };
+                let int = 0i32.to_le_bytes();
+                assert_eq!(set(cx, SO_DETACH_FILTER, &int), Err(Errno::ENOENT));
+                for n in [0, 2] {
+                    assert_eq!(set(cx, SO_DETACH_FILTER, &int[..n]), Err(Errno::EINVAL));
+                }
+                for room in [0, 4] {
+                    assert_eq!(get_opt(cx, SO_GET_FILTER, room), Ok((0, [0xa5; 16])));
+                }
+                for size in [0, 4, 15, 17] {
+                    assert_eq!(
+                        set(cx, SO_ATTACH_FILTER, &[0; 17][..size]),
+                        Err(Errno::EINVAL)
+                    );
+                }
+                for (n, ptr) in [(0, PROG), (4097, PROG), (1, 0)] {
+                    assert_eq!(
+                        set(cx, SO_ATTACH_FILTER, &fprog(n, ptr)),
+                        Err(Errno::EINVAL)
+                    );
+                }
+                assert_eq!(
+                    set(cx, SO_ATTACH_FILTER, &fprog(1, TEST_UNMAPPED)),
+                    Err(Errno::EFAULT)
+                );
+                assert_eq!(set(cx, SO_ATTACH_BPF, &[0; 2]), Err(Errno::EINVAL));
+                assert_eq!(
+                    set(cx, SO_ATTACH_BPF, &(-1i32).to_le_bytes()),
+                    Err(Errno::EBADF)
+                );
+                assert_eq!(
+                    set(cx, SO_ATTACH_BPF, &fd.to_le_bytes()),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(set(cx, SO_ATTACH_BPF, &[0; 5]), Err(Errno::EINVAL));
+                for opt in [SO_DETACH_FILTER, SO_ATTACH_BPF] {
+                    assert_eq!(get_opt(cx, opt, 4), Err(Errno::ENOPROTOOPT));
+                }
+
+                write_guest(cx, PROG, &two);
+                assert_eq!(set(cx, SO_ATTACH_FILTER, &fprog(2, PROG)), Ok(0));
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 0), Ok((2, [0xa5; 16])));
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 1), Err(Errno::EINVAL));
+                write_guest(cx, PROG, &[0xff; 8]);
+                assert_eq!(
+                    set(cx, SO_ATTACH_FILTER, &fprog(1, PROG)),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 2), Ok((2, two)));
+                write_guest(cx, PROG, DROP_TCP);
+                assert_eq!(set(cx, SO_ATTACH_FILTER, &fprog(1, PROG)), Ok(0));
+                let mut replaced = [0xa5; 16];
+                replaced[..8].copy_from_slice(DROP_TCP);
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 4), Ok((1, replaced)));
+                assert_eq!(set(cx, SO_DETACH_FILTER, &int), Ok(0));
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 2), Ok((0, [0xa5; 16])));
+                assert_eq!(set(cx, SO_DETACH_FILTER, &int), Err(Errno::ENOENT));
+
+                assert_eq!(set(cx, SO_LOCK_FILTER, &int), Ok(0));
+                assert_eq!(set(cx, SO_LOCK_FILTER, &1i32.to_le_bytes()), Ok(0));
+                let (len, value) = get_opt(cx, SO_LOCK_FILTER, 4).unwrap();
+                assert_eq!((len, &value[..4]), (4, 1i32.to_le_bytes().as_slice()));
+                assert_eq!(set(cx, SO_LOCK_FILTER, &int), Err(Errno::EPERM));
+                assert_eq!(
+                    set(cx, SO_ATTACH_FILTER, &fprog(1, TEST_UNMAPPED)),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(set(cx, SO_ATTACH_FILTER, &int), Err(Errno::EINVAL));
+                assert_eq!(set(cx, SO_DETACH_FILTER, &int), Err(Errno::EPERM));
+                assert_eq!(set(cx, SO_ATTACH_BPF, &[0; 2]), Err(Errno::EINVAL));
+                assert_eq!(
+                    set(cx, SO_ATTACH_BPF, &(-1i32).to_le_bytes()),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(set(cx, SO_ATTACH_BPF, &[0; 5]), Err(Errno::EPERM));
+            }
+        });
+    }
+
+    fn tcp_pair(cx: &mut Cx<'_>, nonblock: bool) -> (i32, i32) {
+        let nb = if nonblock { SOCK_NONBLOCK } else { 0 };
+        let lfd = socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+        let lo = sockaddr_in([127, 0, 0, 1], 0);
+        write_guest(cx, TEST_BASE, &lo);
+        bind(cx, lfd, TEST_BASE, lo.len() as u32).unwrap();
+        listen(cx, lfd, 8).unwrap();
+        let len_va = TEST_BASE + 64;
+        put(cx, len_va, (lo.len() as u32).to_le_bytes()).unwrap();
+        getsockname(cx, lfd, TEST_BASE, len_va).unwrap();
+
+        let cfd = socket(cx, AF_INET, SOCK_STREAM as u32 | nb, 0).unwrap() as i32;
+        match connect(cx, cfd, TEST_BASE, lo.len() as u32) {
+            Ok(_) | Err(Errno::EINPROGRESS) => {}
+            Err(e) => panic!("connect failed: {e:?}"),
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let sfd = loop {
+            match accept4(cx, lfd, 0, 0, nb) {
+                Ok(fd) => break fd as i32,
+                Err(Errno::EAGAIN) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("accept4 failed: {e:?}"),
+            }
+        };
+        if nonblock {
+            let mut pfd = [(host_fd_of(cx, cfd), POLLOUT, 0)];
+            appine_hal::poll(&mut pfd, Some(Duration::from_secs(2))).unwrap();
+        }
+        let _ = cx.fds_mut().close(lfd);
+        (cfd, sfd)
+    }
+
+    fn write_msghdr(
+        cx: &Cx<'_>,
+        hdr: u64,
+        name: (u64, u32),
+        iov: (u64, usize),
+        control: (u64, usize),
+    ) {
+        let mut b = [0u8; 56];
+        b[0..8].copy_from_slice(&name.0.to_le_bytes());
+        b[8..12].copy_from_slice(&name.1.to_le_bytes());
+        b[16..24].copy_from_slice(&iov.0.to_le_bytes());
+        b[24..32].copy_from_slice(&(iov.1 as u64).to_le_bytes());
+        b[32..40].copy_from_slice(&control.0.to_le_bytes());
+        b[40..48].copy_from_slice(&(control.1 as u64).to_le_bytes());
+        write_guest(cx, hdr, &b);
+    }
+
+    fn write_iovecs(cx: &Cx<'_>, iov: u64, entries: &[(u64, usize)]) {
+        for (i, &(base, len)) in entries.iter().enumerate() {
+            let mut v = [0u8; 16];
+            v[0..8].copy_from_slice(&base.to_le_bytes());
+            v[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+            write_guest(cx, iov + (i as u64) * 16, &v);
+        }
+    }
+
+    #[test]
+    fn net_scratch_reuses_capped_buffer_handles_reentrancy_and_frees_oversized() {
+        let empty = NetScratch::take(0);
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.buf.capacity(), 0);
+        drop(empty);
+
+        // Warm reuse keeps capacity and high-water mark without re-zeroing.
+        let (ptr1, cap1) = {
+            let mut s = NetScratch::take(1024);
+            assert_eq!(s.len(), 1024);
+            assert!(s.buf.capacity() >= NetScratch::MIN_CAP);
+            s.fill(0xA5);
+            (s.as_ptr(), s.buf.capacity())
+        };
+        {
+            let mut outer = NetScratch::take(512);
+            assert_eq!(outer.as_ptr(), ptr1);
+            assert_eq!(outer.buf.capacity(), cap1);
+            assert_eq!(outer[0], 0xA5);
+
+            // Re-entrant take allocates a separate buffer instead of panicking; the larger
+            // capacity (<= NET_SCRATCH_CAP) wins when both drop.
+            let inner = NetScratch::take(16384);
+            assert_ne!(inner.as_ptr(), outer.as_ptr());
+            assert!(inner.buf.capacity() >= 16384);
+            outer[0] = 0x5A;
+            drop(inner);
+        }
+        {
+            let grown = NetScratch::take(8192);
+            assert!(grown.buf.capacity() >= 16384);
+            assert!(grown.buf.capacity() <= NET_SCRATCH_CAP);
+        }
+
+        // Oversized (> NET_SCRATCH_CAP) uses a transient allocation freed on drop.
+        let cached_before = {
+            let s = NetScratch::take(8192);
+            (s.as_ptr(), s.buf.capacity())
+        };
+        let big = NetScratch::take(NET_SCRATCH_CAP + 4096);
+        assert_eq!(big.len(), NET_SCRATCH_CAP + 4096);
+        assert_ne!(big.as_ptr(), cached_before.0);
+        drop(big);
+        let after = NetScratch::take(8192);
+        assert_eq!(after.as_ptr(), cached_before.0);
+        assert_eq!(after.buf.capacity(), cached_before.1);
+    }
+
+    #[test]
+    fn tcp_io_zero_length_eagain_peek_trunc_and_efault() {
+        with_mapped_cx(|cx| {
+            let ro_va = 0x1010_0000u64;
+            cx.mm_mut()
+                .map_anonymous(ro_va, appine_engine::PAGE_SIZE, appine_engine::prot::READ)
+                .unwrap();
+
+            let (cfd, sfd) = tcp_pair(cx, true);
+            let (_, csock, _) = socket_of(cx, cfd).unwrap();
+            let (_, ssock, _) = socket_of(cx, sfd).unwrap();
+
+            let tx_va = TEST_BASE + 0x1000;
+            let rx_va = TEST_BASE + 0x2000;
+            let hdr_va = TEST_BASE + 0x3000;
+            let iov_va = TEST_BASE + 0x3100;
+            let ctrl_va = TEST_BASE + 0x3200;
+
+            // Zero-length TCP rw read and sendto.
+            assert_eq!(rw(cx, &ssock, true, &[(rx_va, 0)], false), Ok(0));
+            assert_eq!(sendto(cx, cfd, tx_va, 0, 0, 0, 0), Ok(0));
+
+            // Nonblocking EAGAIN on TCP recvfrom and recvmsg (with and without control room).
+            assert_eq!(recvfrom(cx, sfd, rx_va, 64, 0, 0, 0), Err(Errno::EAGAIN));
+            write_iovecs(cx, iov_va, &[(rx_va, 64)]);
+            write_msghdr(cx, hdr_va, (0, 0), (iov_va, 1), (0, 0));
+            assert_eq!(recvmsg(cx, sfd, hdr_va, 0), Err(Errno::EAGAIN));
+            write_msghdr(cx, hdr_va, (0, 0), (iov_va, 1), (ctrl_va, 128));
+            assert_eq!(recvmsg(cx, sfd, hdr_va, 0), Err(Errno::EAGAIN));
+
+            // MSG_PEEK and MSG_PEEK | MSG_WAITALL without leaking dirty NetScratch bytes.
+            let payload = b"hello world";
+            write_guest(cx, tx_va, payload);
+            assert_eq!(sendto(cx, cfd, tx_va, payload.len(), 0, 0, 0), Ok(11));
+            {
+                let mut dirty = NetScratch::take(4096);
+                dirty.fill(0xCC);
+            }
+            write_guest(cx, rx_va, &[0xEE; 16]);
+            assert_eq!(recvfrom(cx, sfd, rx_va, 5, MSG_PEEK, 0, 0), Ok(5));
+            let mut got = [0u8; 16];
+            read_guest(cx, rx_va, &mut got);
+            assert_eq!(&got[..5], b"hello");
+            assert_eq!(&got[5..], &[0xEE; 11]);
+            // Nonblocking MSG_PEEK|MSG_WAITALL for more than queued returns available prefix.
+            assert_eq!(
+                recvfrom(cx, sfd, rx_va, 16, MSG_PEEK | MSG_WAITALL, 0, 0),
+                Ok(11)
+            );
+            read_guest(cx, rx_va, &mut got);
+            assert_eq!(&got[..11], payload);
+            assert_eq!(&got[11..], &[0xEE; 5]);
+            // Consuming read gets the full payload (direct hot-page fast path).
+            write_guest(cx, rx_va, &[0xDD; 16]);
+            assert_eq!(recvfrom(cx, sfd, rx_va, 16, 0, 0, 0), Ok(11));
+            read_guest(cx, rx_va, &mut got);
+            assert_eq!(&got[..11], payload);
+            assert_eq!(&got[11..], &[0xDD; 5]);
+
+            // TCP MSG_TRUNC discards bytes without touching guest buffer (NULL is valid).
+            assert_eq!(sendto(cx, cfd, tx_va, payload.len(), 0, 0, 0), Ok(11));
+            assert_eq!(recvfrom(cx, sfd, 0, 64, MSG_TRUNC, 0, 0), Ok(11));
+            assert_eq!(recvfrom(cx, sfd, rx_va, 16, 0, 0, 0), Err(Errno::EAGAIN));
+
+            // EFAULT edge cases: bad send buffer/addr, bad/RO recv buffer, bad addrlen, stream rw
+            // partial fault.
+            assert_eq!(
+                sendto(cx, cfd, TEST_UNMAPPED, 8, 0, 0, 0),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(
+                sendto(cx, cfd, tx_va, 4, 0, TEST_UNMAPPED, 16),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(sendto(cx, cfd, tx_va, 5, 0, 0, 0), Ok(5));
+            assert_eq!(
+                recvfrom(cx, sfd, TEST_UNMAPPED, 5, 0, 0, 0),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(sendto(cx, cfd, tx_va, 5, 0, 0, 0), Ok(5));
+            assert_eq!(recvfrom(cx, sfd, ro_va, 5, 0, 0, 0), Err(Errno::EFAULT));
+            assert_eq!(sendto(cx, cfd, tx_va, 5, 0, 0, 0), Ok(5));
+            assert_eq!(
+                recvfrom(cx, sfd, rx_va, 5, 0, TEST_BASE + 0x4000, 0),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(
+                rw(cx, &csock, true, &[(tx_va, 5), (TEST_UNMAPPED, 5)], true),
+                Ok(5)
+            );
+            assert_eq!(recvfrom(cx, sfd, rx_va, 16, 0, 0, 0), Ok(5));
+
+            for fd in [cfd, sfd] {
+                let _ = cx.fds_mut().close(fd);
+            }
+        });
+    }
+
+    #[test]
+    fn tcp_large_transfer_direct_vectored_and_waitall_over_msg_max() {
+        with_mapped_cx(|cx| {
+            let rw_prot = appine_engine::prot::READ | appine_engine::prot::WRITE;
+            let page = appine_engine::PAGE_SIZE;
+            let large_tx_va = 0x1020_0000u64;
+            let large_rx_va = 0x1030_0000u64;
+            cx.mm_mut()
+                .map_anonymous(large_tx_va, 128 * page, rw_prot)
+                .unwrap();
+            cx.mm_mut()
+                .map_anonymous(large_rx_va, 128 * page, rw_prot)
+                .unwrap();
+
+            let tx_va = TEST_BASE + 0x1000;
+            let rx_va = TEST_BASE + 0x2000;
+            let hdr_va = TEST_BASE + 0x3000;
+            let iov_va = TEST_BASE + 0x3100;
+
+            // Large (> 256 KiB) TCP transfer: cold pages (NetScratch transient fallback), then
+            // direct vectored sendmsg/recvmsg on hot pages.
+            let large_len = 320 * 1024;
+            let pattern: Vec<u8> = (0..large_len)
+                .map(|i| ((i * 31) ^ (i >> 8)) as u8)
+                .collect();
+            write_guest(cx, large_tx_va, &pattern);
+            let (bc, bs) = tcp_pair(cx, false);
+            let (_, bcsock, _) = socket_of(cx, bc).unwrap();
+            let bs_host = host_fd_of(cx, bs);
+            assert!(
+                cx.mm()
+                    .mmu()
+                    .translate(large_rx_va, appine_engine::prot::WRITE)
+                    .is_none()
+            );
+            let echo = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let total = host_recv_exact(bs_host, large_len, deadline);
+                host_send_all(bs_host, &total, deadline);
+            });
+            assert_eq!(
+                rw(cx, &bcsock, false, &[(large_tx_va, large_len)], true),
+                Ok(large_len as u64)
+            );
+            assert_eq!(
+                recvfrom(cx, bc, large_rx_va, large_len, MSG_WAITALL, 0, 0),
+                Ok(large_len as u64)
+            );
+            echo.join().unwrap();
+            let mut echoed = vec![0u8; large_len];
+            read_guest(cx, large_rx_va, &mut echoed);
+            assert_eq!(echoed, pattern);
+
+            // Now large_rx_va is hot: verify direct vectored sendmsg/recvmsg across 2 iovecs.
+            let half = 64 * 1024;
+            write_iovecs(
+                cx,
+                iov_va,
+                &[(large_tx_va, half), (large_tx_va + half as u64, half)],
+            );
+            write_msghdr(cx, hdr_va, (0, 0), (iov_va, 2), (0, 0));
+            assert_eq!(sendmsg(cx, bc, hdr_va, 0), Ok((2 * half) as u64));
+            let mut got_total = 0usize;
+            while got_total < 2 * half {
+                let first_rem = half.saturating_sub(got_total);
+                let vecs = if first_rem > 0 {
+                    vec![
+                        (large_rx_va + got_total as u64, first_rem),
+                        (large_rx_va + half as u64, half),
+                    ]
+                } else {
+                    vec![(large_rx_va + got_total as u64, 2 * half - got_total)]
+                };
+                write_iovecs(cx, iov_va, &vecs);
+                write_msghdr(cx, hdr_va, (0, 0), (iov_va, vecs.len()), (0, 0));
+                got_total += recvmsg(cx, bs, hdr_va, 0).unwrap() as usize;
+            }
+            let mut vec_out = vec![0u8; 2 * half];
+            read_guest(cx, large_rx_va, &mut vec_out);
+            assert_eq!(vec_out, pattern[..2 * half]);
+
+            // MSG_WAITALL partial on EOF and > MSG_MAX (recv_rest piece-by-piece).
+            write_guest(cx, tx_va, b"hello");
+            let (wc, ws) = tcp_pair(cx, false);
+            assert_eq!(sendto(cx, ws, tx_va, 5, 0, 0, 0), Ok(5));
+            shutdown(cx, ws, 1).unwrap();
+            assert_eq!(recvfrom(cx, wc, rx_va, 16, MSG_WAITALL, 0, 0), Ok(5));
+            assert_eq!(recvfrom(cx, wc, rx_va, 16, MSG_WAITALL, 0, 0), Ok(0));
+
+            let (mc, ms) = tcp_pair(cx, false);
+            let ms_host = host_fd_of(cx, ms);
+            let over_max = MSG_MAX + 16 * 1024;
+            let over_va = 0x1040_0000u64;
+            cx.mm_mut()
+                .map_anonymous(over_va, (over_max as u64).next_multiple_of(page), rw_prot)
+                .unwrap();
+            let feeder = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let data: Vec<u8> = (0..over_max).map(|i| (i ^ (i >> 8)) as u8).collect();
+                host_send_all(ms_host, &data, deadline);
+            });
+            assert_eq!(
+                recvfrom(cx, mc, over_va, over_max, MSG_WAITALL, 0, 0),
+                Ok(over_max as u64)
+            );
+            feeder.join().unwrap();
+            let mut tail = [0u8; 64];
+            let tail_off = over_max - tail.len();
+            read_guest(cx, over_va + tail_off as u64, &mut tail);
+            for (i, &b) in tail.iter().enumerate() {
+                let idx = tail_off + i;
+                assert_eq!(b, (idx ^ (idx >> 8)) as u8);
+            }
+
+            for fd in [bc, bs, wc, ws, mc, ms] {
+                let _ = cx.fds_mut().close(fd);
+            }
+        });
+    }
+
+    #[test]
+    fn udp_io_zero_length_trunc_and_control_messages() {
+        with_mapped_cx(|cx| {
+            let tx_va = TEST_BASE + 0x1000;
+            let rx_va = TEST_BASE + 0x2000;
+            let hdr_va = TEST_BASE + 0x3000;
+            let iov_va = TEST_BASE + 0x3100;
+            let ctrl_va = TEST_BASE + 0x3200;
+            let u_addr_va = TEST_BASE + 0x5000;
+            let u_len_va = TEST_BASE + 0x5040;
+            let src_va = TEST_BASE + 0x5100;
+
+            let u_srv = socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            let u_cli = socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            let lo = sockaddr_in([127, 0, 0, 1], 0);
+            write_guest(cx, u_addr_va, &lo);
+            bind(cx, u_srv, u_addr_va, lo.len() as u32).unwrap();
+            put(cx, u_len_va, (lo.len() as u32).to_le_bytes()).unwrap();
+            getsockname(cx, u_srv, u_addr_va, u_len_va).unwrap();
+            connect(cx, u_cli, u_addr_va, lo.len() as u32).unwrap();
+            put(cx, TEST_BASE + 0x5080, 1i32.to_le_bytes()).unwrap();
+            setsockopt(cx, u_srv, SOL_IP, 8, TEST_BASE + 0x5080, 4).unwrap();
+
+            assert_eq!(recvfrom(cx, u_srv, rx_va, 32, 0, 0, 0), Err(Errno::EAGAIN));
+            let payload = b"hello world";
+            write_guest(cx, tx_va, payload);
+
+            // Zero-length UDP datagram and datagram rw fault rejecting the entire message.
+            let (_, u_cli_sock, _) = socket_of(cx, u_cli).unwrap();
+            assert_eq!(rw(cx, &u_cli_sock, true, &[(tx_va, 0)], true), Ok(0));
+            assert_eq!(recvfrom(cx, u_srv, rx_va, 32, 0, 0, 0), Ok(0));
+            assert_eq!(
+                rw(
+                    cx,
+                    &u_cli_sock,
+                    true,
+                    &[(tx_va, 4), (TEST_UNMAPPED, 4)],
+                    true
+                ),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(recvfrom(cx, u_srv, rx_va, 32, 0, 0, 0), Err(Errno::EAGAIN));
+
+            // UDP MSG_TRUNC returns full datagram length (11) while copying only 4 bytes.
+            assert_eq!(
+                sendto(cx, u_cli, tx_va, payload.len(), 0, 0, 0),
+                Ok(payload.len() as u64)
+            );
+            write_guest(cx, rx_va, &[0xBB; 16]);
+            assert_eq!(recvfrom(cx, u_srv, rx_va, 4, MSG_TRUNC, 0, 0), Ok(11));
+            let mut got = [0u8; 16];
+            read_guest(cx, rx_va, &mut got);
+            assert_eq!(&got[..4], b"hell");
+            assert_eq!(&got[4..], &[0xBB; 12]);
+
+            // Control messages: stack (128 B), heap (1024 B), null (MSG_CTRUNC), and unmapped
+            // (MSG_CTRUNC + controllen 0, payload preserved).
+            for (ctrl_ptr, ctrl_len, expect_cmsg, expect_ctrunc) in [
+                (ctrl_va, 128usize, true, false),
+                (ctrl_va, 1024usize, true, false),
+                (0u64, 128usize, false, true),
+                (TEST_UNMAPPED, 128usize, false, true),
+            ] {
+                assert_eq!(sendto(cx, u_cli, tx_va, 5, 0, 0, 0), Ok(5));
+                write_iovecs(cx, iov_va, &[(rx_va, 16)]);
+                write_msghdr(cx, hdr_va, (src_va, 16), (iov_va, 1), (ctrl_ptr, ctrl_len));
+                assert_eq!(recvmsg(cx, u_srv, hdr_va, 0), Ok(5));
+                let out_namelen = u32::from_le_bytes(get(cx, hdr_va + 8).unwrap());
+                let out_clen = u64::from_le_bytes(get(cx, hdr_va + 40).unwrap());
+                let out_flags = u32::from_le_bytes(get(cx, hdr_va + 48).unwrap());
+                assert_eq!(out_namelen, 16);
+                assert_eq!(out_clen > 0, expect_cmsg);
+                assert_eq!(out_flags & MSG_CTRUNC != 0, expect_ctrunc);
+            }
+
+            for fd in [u_srv, u_cli] {
+                let _ = cx.fds_mut().close(fd);
+            }
+        });
+    }
+
+    #[test]
+    fn tcp_recv_into_cow_page_breaks_cow_without_mutating_child() {
+        with_mapped_cx(|cx| {
+            let (cfd, sfd) = tcp_pair(cx, true);
+            let tx_va = TEST_BASE + 0x1000;
+            let cow_va = TEST_BASE + 0x6000;
+            write_guest(cx, tx_va, b"hello");
+            write_guest(cx, cow_va, b"ORIGINAL");
+
+            let child_mm = cx.mm_mut().fork().unwrap();
+            assert!(
+                cx.mm()
+                    .mmu()
+                    .translate(cow_va, appine_engine::prot::WRITE)
+                    .is_none()
+            );
+            assert_eq!(sendto(cx, cfd, tx_va, 5, 0, 0, 0), Ok(5));
+            assert_eq!(recvfrom(cx, sfd, cow_va, 5, 0, 0, 0), Ok(5));
+
+            let mut parent_bytes = [0u8; 8];
+            let mut child_bytes = [0u8; 8];
+            read_guest(cx, cow_va, &mut parent_bytes);
+            child_mm
+                .borrow()
+                .read(UserSlice::new(cow_va, 8), &mut child_bytes)
+                .unwrap();
+            assert_eq!(&parent_bytes, b"helloNAL");
+            assert_eq!(&child_bytes, b"ORIGINAL");
+
+            for fd in [cfd, sfd] {
+                let _ = cx.fds_mut().close(fd);
+            }
+        });
     }
 }

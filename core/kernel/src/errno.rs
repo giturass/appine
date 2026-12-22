@@ -101,6 +101,8 @@ impl Errno {
     pub const EBADFD: Errno = Errno(77);
     /// Protocol error (a FUSE daemon answering INIT with another major version).
     pub const EPROTO: Errno = Errno(71);
+    /// Streams pipe error (ALSA suspended PCM state).
+    pub const ESTRPIPE: Errno = Errno(86);
     /// Too many users (a multithreaded process setns-ing into a time namespace).
     pub const EUSERS: Errno = Errno(87);
     /// Accessing a corrupted shared library (execve: an interpreter that is not an aarch64 ELF).

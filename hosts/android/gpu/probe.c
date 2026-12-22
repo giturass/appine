@@ -48,9 +48,10 @@ static bool has_extension(VkExtensionProperties *props, uint32_t count, const ch
     return false;
 }
 
-static bool probe_device(FILE *out, VkPhysicalDevice gpu, enum path path, struct gpu_route *reverse) {
+static bool probe_device(FILE *out, VkPhysicalDevice gpu, enum path path, struct gpu_route *route) {
     const bool dedicated = path == DEDICATED_CONTROL;
     const bool blob = path == ANDROID_BLOB || path == CPU_EXPORT_BLOB;
+    const bool reverse = path == CPU_EXPORT_BLOB;
     const bool gpu_mapping = path != DMA_BUF;
     bool passed = false;
     const VkExternalMemoryHandleTypeFlagBits type =
@@ -215,14 +216,16 @@ static bool probe_device(FILE *out, VkPhysicalDevice gpu, enum path path, struct
                 uint32_t types = req.memoryTypeBits & props.memoryTypeBits;
                 REQUIRE(types, "GPU import memory type");
                 alloc.memoryTypeIndex = (uint32_t)__builtin_ctz(types);
+                fprintf(out, "CPU export type=%u, GPU import type=%u\n", index, alloc.memoryTypeIndex);
+            }
+            if (route) {
                 VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
                 VkPhysicalDeviceProperties2 properties = {
                     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
                 vkGetPhysicalDeviceProperties2(gpu, &properties);
-                memcpy(reverse->uuid, id.deviceUUID, sizeof(reverse->uuid));
-                reverse->cpu_type = index;
-                reverse->gpu_type = alloc.memoryTypeIndex;
-                fprintf(out, "CPU export type=%u, GPU import type=%u\n", index, alloc.memoryTypeIndex);
+                memcpy(route->uuid, id.deviceUUID, sizeof(route->uuid));
+                route->cpu_type = index;
+                route->gpu_type = alloc.memoryTypeIndex;
             }
             REQUIRE(props.allocationSize >= allocation &&
                         (props.memoryTypeBits & (1u << alloc.memoryTypeIndex)),
@@ -339,7 +342,7 @@ done:
     return passed;
 }
 
-static bool probe(FILE *out, enum path path, struct gpu_route *reverse) {
+static bool probe(FILE *out, enum path path, struct gpu_route *route) {
     bool passed = false;
     fprintf(out, "uid=%u page=%d path=%s\n", getuid(), getpagesize(),
             (const char *[]){"dma-buf", "opaque-fd", "dedicated-control", "android-blob", "cpu-export-blob"}[path]);
@@ -355,7 +358,7 @@ static bool probe(FILE *out, enum path path, struct gpu_route *reverse) {
     REQUIRE(devices, "physical device list allocation");
     CHECK(vkEnumeratePhysicalDevices(instance, &n, devices));
     for (uint32_t i = 0; i < n; i++) {
-        if (probe_device(out, devices[i], path, reverse)) {
+        if (probe_device(out, devices[i], path, route)) {
             passed = true;
             fputs("PASS\n", out);
             break;
@@ -372,5 +375,7 @@ bool appine_gpu_probe(FILE *out, enum path path) {
     struct gpu_route route;
     return probe(out, path, path == CPU_EXPORT_BLOB ? &route : NULL);
 }
+
+bool appine_gpu_probe_forward(FILE *out, struct gpu_route *route) { return probe(out, ANDROID_BLOB, route); }
 
 bool appine_gpu_probe_reverse(FILE *out, struct gpu_route *route) { return probe(out, CPU_EXPORT_BLOB, route); }

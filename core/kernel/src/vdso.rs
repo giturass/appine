@@ -9,21 +9,20 @@
 //!   syscall path run on them. Clocks it does not handle fall back to a real syscall, as on Linux.
 //!   (Starnix fills a vvar page of its own from Zircon's clock transformations, which are exact
 //!   there; parameters of our own would drift from the host's NTP-adjusted clocks.) The copy is
-//!   changed only where Appine's contract needs it: the `Linux` version note says 6.1.0, and
-//!   symbols other than the four below (newer kernels' `__kernel_getrandom`, whose data is not
-//!   mapped) are hidden. Before it is used, its clock functions run once in the interpreter and
-//!   must return what the host returns ([`host_works`]).
+//!   changed only where Appine's contract needs it: the `Linux` version note says 6.12.0, and
+//!   symbols other than the four below are hidden. Before the copy is used, its clock functions
+//!   run in the interpreter and must return what the host returns ([`host_works`]).
 //! - Otherwise a minimal ELF shared object assembled here byte by byte ([`build`]), whose clock
 //!   functions are svc stubs answered by the kernel layer.
 //!
-//! Both export four symbols of version `LINUX_2.6.39`, as arm64 Linux does:
+//! Both guest images export these four arm64 symbols of version `LINUX_2.6.39`:
 //!
 //! - `__kernel_rt_sigreturn` is exactly `mov x8, #139; svc #0` (libgcc's unwinder recognises
 //!   signal frames by matching these two instructions byte for byte; Linux's vDSO also puts a nop
 //!   in front of it);
 //! - `__kernel_clock_gettime`, `__kernel_gettimeofday` and `__kernel_clock_getres`.
 //!
-//! The dynamic segment provides `DT_HASH`, `DT_SYMTAB`, `DT_STRTAB`, `DT_VERSYM` and `DT_VERDEF`,
+//! The built image provides `DT_HASH`, `DT_SYMTAB`, `DT_STRTAB`, `DT_VERSYM` and `DT_VERDEF`,
 //! which satisfies the vDSO parsers of musl, glibc and the Go runtime.
 //!
 //! In a time namespace with offsets the host's code would return the host's clocks: a process
@@ -56,8 +55,8 @@ pub(crate) struct Vvar {
     pub len: u64,
     /// The host address of its start. The guest can read only the first `data` bytes, the clocks'
     /// data the host's code reads: one host page, two when the host itself runs in a time
-    /// namespace (the namespace's page, then the real data). The rest (the time-namespace page,
-    /// newer kernels' random-number state) gets SIGBUS, as on Linux outside a time namespace.
+    /// namespace (the namespace's page, then the real data). Guest reads beyond this prefix get
+    /// SIGBUS, even if the host has a readable RNG page there.
     pub host: usize,
     pub data: u64,
 }
@@ -241,9 +240,9 @@ fn from_host() -> Option<Image> {
     None
 }
 
-/// Hides every defined symbol but the four exported ones (`__kernel_getrandom` on newer kernels
-/// reads vvar pages the guest does not get), by making them undefined: musl, glibc and Go skip
-/// undefined symbols.
+/// Hides functions outside the guest ABI, including `__kernel_getrandom`, whose vvar layout
+/// depends on the host. musl and Go skip undefined symbols. glibc's vDSO lookup also needs the
+/// function's value cleared to keep it from resolving the original address.
 fn hide_others(b: &mut [u8]) {
     let Some(t) = Tables::of(b) else { return };
     for i in 1..t.nsyms {
@@ -258,16 +257,16 @@ fn hide_others(b: &mut [u8]) {
         let keep = cstr(b, t.strings + name as usize)
             .is_some_and(|n| n == SIGRETURN || CLOCKS.iter().any(|&(c, _)| c == n));
         if !keep {
-            b[sym + 6..sym + 8].copy_from_slice(&0u16.to_le_bytes());
+            b[sym + 6..sym + 16].fill(0); // st_shndx = SHN_UNDEF, st_value = 0
         }
     }
 }
 
 /// Makes the `Linux` note (the version of the kernel the vDSO was built with,
-/// `LINUX_VERSION_CODE`) say 6.1.0, the version `uname` reports (glibc's
+/// `LINUX_VERSION_CODE`) say 6.12.0, the version `uname` reports (glibc's
 /// `_dl_discover_osversion` read the kernel version from it).
 fn set_version_note(b: &mut [u8]) {
-    const VERSION_CODE: u32 = 6 << 16 | 1 << 8;
+    const VERSION_CODE: u32 = 6 << 16 | 12 << 8;
     let (Some(phoff), Some(phentsize), Some(phnum)) = (u64_at(b, 32), u16_at(b, 54), u16_at(b, 56))
     else {
         return;
@@ -366,7 +365,9 @@ fn host_works(image: &[u8], vvar: Vvar, clocks: &[(u64, u32); 3]) -> bool {
         let s = cpu.state_mut();
         s.x = [0; 31];
         (s.x[0], s.x[1], s.x[30]) = (args[0], args[1], DONE);
-        (s.sp, s.pc) = (STACK + page as u64, TEXT + entry);
+        // The arm64 counter-read barrier may load from [sp]. Leave a mapped,
+        // aligned caller frame below the output buffer.
+        (s.sp, s.pc) = (buf - 16, TEXT + entry);
         for _ in 0..100_000 {
             match cpu.step() {
                 None => {}
@@ -697,7 +698,7 @@ struct Tables {
 
 impl Tables {
     /// Finds the tables as musl's `__vdsosym` does: the load bias from `PT_LOAD`, the dynamic
-    /// entries from `PT_DYNAMIC`, the symbol count from `DT_HASH`. None when something is missing
+    /// entries from `PT_DYNAMIC`, the symbol count from the SysV or GNU hash table. None when a table is missing
     /// or outside the image.
     fn of(b: &[u8]) -> Option<Tables> {
         let (phoff, phentsize) = (u64_at(b, 32)? as usize, u16_at(b, 54)? as usize);
@@ -713,8 +714,8 @@ impl Tables {
         let (dynv, bias) = (dynv?, bias?);
         let at =
             |v: u64| Some(usize::try_from(v.wrapping_add(bias)).ok()?).filter(|&a| a < b.len());
-        let (mut strings, mut syms, mut hash, mut versym, mut verdef) =
-            (None, None, None, None, None);
+        let (mut strings, mut syms, mut hash, mut gnu_hash, mut versym, mut verdef) =
+            (None, None, None, None, None, None);
         let mut d = dynv;
         loop {
             let tag = u64_at(b, d)?;
@@ -724,6 +725,7 @@ impl Tables {
             let val = u64_at(b, d + 8)?;
             match tag {
                 4 => hash = at(val),
+                0x6fff_fef5 => gnu_hash = at(val),
                 5 => strings = at(val),
                 6 => syms = at(val),
                 0x6fff_fff0 => versym = at(val),
@@ -733,7 +735,10 @@ impl Tables {
             d += 16;
         }
         let (strings, syms) = (strings?, syms?);
-        let nsyms = u32_at(b, hash? + 4)? as usize;
+        let nsyms = match hash {
+            Some(hash) => u32_at(b, hash + 4)? as usize,
+            None => gnu_symbol_count(b.get(gnu_hash?..)?)?,
+        };
         (syms.checked_add(nsyms.checked_mul(24)?)? <= b.len()).then_some(Tables {
             strings,
             syms,
@@ -743,6 +748,30 @@ impl Tables {
             verdef,
         })
     }
+}
+
+/// A GNU hash table groups symbols by bucket. The chain for the last nonempty
+/// bucket ends at the final dynamic symbol, marked by the low bit of its hash.
+fn gnu_symbol_count(table: &[u8]) -> Option<usize> {
+    let buckets = u32_at(table, 0)? as usize;
+    let first = u32_at(table, 4)? as usize;
+    let bloom_words = u32_at(table, 8)? as usize;
+    let start = 16 + bloom_words * 8; // ELF64 bloom filter
+    let end = start + buckets * 4;
+    let last = table
+        .get(start..end)?
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        .max()?;
+    if last == 0 {
+        return Some(first);
+    }
+    let chain = end + last.checked_sub(first)? * 4;
+    let tail = table
+        .get(chain..)?
+        .chunks_exact(4)
+        .position(|hash| hash[0] & 1 != 0)?;
+    Some(last + tail + 1)
 }
 
 /// Looks `name` of version `LINUX_2.6.39` up as musl's `__vdsosym` does (src/internal/vdso.c), the
@@ -827,6 +856,22 @@ mod tests {
         }
         assert!(lookup(b, b"__kernel_time").is_none());
         assert!(lookup(b, b"__kernel_getrandom").is_none());
+        let t = Tables::of(b).unwrap();
+        for i in 1..t.nsyms {
+            let sym = t.syms + i * 24;
+            let shndx = u16_at(b, sym + 6).unwrap();
+            let name = cstr(b, t.strings + u32_at(b, sym).unwrap() as usize);
+            let exported =
+                name.is_some_and(|n| n == SIGRETURN || CLOCKS.iter().any(|&(c, _)| c == n));
+            if !exported && shndx < 0xff00 {
+                assert_eq!(shndx, 0, "unexpected exported vDSO symbol {name:?}");
+                assert_eq!(
+                    u64_at(b, sym + 8),
+                    Some(0),
+                    "hidden vDSO symbol {name:?} kept non-zero st_value"
+                );
+            }
+        }
     }
 
     #[test]
@@ -847,6 +892,21 @@ mod tests {
         assert!(lookup(&renamed, CLOCKS[0].0).is_none());
     }
 
+    #[test]
+    fn hiding_getrandom_clears_its_symbol_value() {
+        let mut b = build().bytes;
+        let t = Tables::of(&b).unwrap();
+        let sym = t.syms + 24; // Repurpose the built image's first function.
+        let name = t.strings + u32_at(&b, sym).unwrap() as usize;
+        let getrandom = b"__kernel_getrandom\0";
+        b[name..name + getrandom.len()].copy_from_slice(getrandom);
+        assert!(lookup(&b, b"__kernel_getrandom").is_some_and(|(at, _)| at != 0));
+
+        hide_others(&mut b);
+        assert!(lookup(&b, b"__kernel_getrandom").is_none());
+        assert_eq!(u64_at(&b, sym + 8), Some(0));
+    }
+
     /// The development and CI hosts are arm64 Linux: their own vDSO is used, with its notes and
     /// symbols changed only as Appine's contract needs.
     #[cfg(target_arch = "aarch64")]
@@ -857,12 +917,15 @@ mod tests {
         check_exports(b, sigreturn_offset());
         let vvar = vvar().unwrap();
         assert!(vvar.len >= vvar.data && vvar.len.is_multiple_of(PAGE_SIZE));
-        // The version notes (name "Linux", type 0, a 4-byte description) say 6.1.0
-        for at in (4..b.len() - 12).filter(|&at| &b[at..at + 6] == b"Linux\0") {
+        // The version notes (name "Linux", type 0, a 4-byte description) say 6.12.0
+        let mut found = false;
+        for at in (8..b.len() - 12).filter(|&at| &b[at..at + 6] == b"Linux\0") {
             if u32_at(b, at - 4) == Some(0) && u32_at(b, at - 8) == Some(4) {
-                assert_eq!(u32_at(b, at + 8), Some(0x0006_0100));
+                assert_eq!(u32_at(b, at + 8), Some(0x0006_0c00));
+                found = true;
             }
         }
+        assert!(found, "missing Linux version note");
         // Only the clock functions' entries differ in the svc image
         let svc = svc_image();
         assert_eq!(svc.len(), b.len());

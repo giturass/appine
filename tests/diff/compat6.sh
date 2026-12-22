@@ -290,8 +290,8 @@ PY
 # epoll_ctl's error order (the event first, then both fds, poll support, then epfd being an epoll);
 # epoll_wait refusing a buffer outside the address space; ppoll writing revents back when
 # interrupted; a pipe's write end without readers being writable with POLLERR. Not compared: which
-# of a bad buffer and a bad epfd epoll_wait reports, the buffer in 6.1 and 6.8 and the fd in CI's
-# newer kernel (tests/guest/linux61.c checks 6.1's answer)
+# of a bad buffer and a bad epfd epoll_wait reports, the buffer in 6.12 and the fd in CI's
+# newer kernel (tests/guest/linux612.c checks 6.12's answer)
 python3 - <<'PY'
 import ctypes, errno, os, select, signal, struct
 libc = ctypes.CDLL(None, use_errno=True)

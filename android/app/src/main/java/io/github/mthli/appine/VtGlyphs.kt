@@ -43,113 +43,7 @@ internal class VtGlyphs {
      * down and left arms (0 none, 1 light, 2 heavy, 3 double) as four digits.
      */
     private fun lines(c: Canvas, arms: Int, x: Int, y: Int, w: Int, h: Int, light: Int) {
-        val up = arms / 1000
-        val right = arms / 100 % 10
-        val down = arms / 10 % 10
-        val left = arms % 10
-        fun width(weight: Int) = if (weight == 2) light * 2 else light
-        // Single (light or heavy) lines are centred; T is the widest one, and single arms reach
-        // across the centre square of T × T, so joins are filled
-        val t = maxOf(
-            if (up in 1..2) width(up) else 0, if (down in 1..2) width(down) else 0,
-            if (left in 1..2) width(left) else 0, if (right in 1..2) width(right) else 0,
-        )
-        val cx = x + (w - t) / 2
-        val cy = y + (h - t) / 2
-        // A double line is two light lines a light width apart: x1, x2 (vertical) and y1, y2
-        // (horizontal) are their left and top edges
-        val x1 = x + (w - 3 * light) / 2
-        val x2 = x1 + 2 * light
-        val y1 = y + (h - 3 * light) / 2
-        val y2 = y1 + 2 * light
-        val midX = x + w / 2
-        val midY = y + h / 2
-
-        // Single arms; where doubles cross them, they stop at the double line they meet
-        if (up in 1..2) {
-            val lx = x + (w - width(up)) / 2
-            val end = when {
-                left == 3 && right == 3 -> if (down != 0) cy + t else y1 + light
-                left == 3 || right == 3 -> y2 + light
-                else -> cy + t
-            }
-            rect(c, lx, y, lx + width(up), end)
-        }
-        if (down in 1..2) {
-            val lx = x + (w - width(down)) / 2
-            val start = when {
-                left == 3 && right == 3 -> if (up != 0) cy else y2
-                left == 3 || right == 3 -> y1
-                else -> cy
-            }
-            rect(c, lx, start, lx + width(down), y + h)
-        }
-        if (left in 1..2) {
-            val ty = y + (h - width(left)) / 2
-            val end = when {
-                up == 3 && down == 3 -> if (right != 0) cx + t else x1 + light
-                up == 3 || down == 3 -> x2 + light
-                else -> cx + t
-            }
-            rect(c, x, ty, end, ty + width(left))
-        }
-        if (right in 1..2) {
-            val ty = y + (h - width(right)) / 2
-            val start = when {
-                up == 3 && down == 3 -> if (left != 0) cx else x2
-                up == 3 || down == 3 -> x1
-                else -> cx
-            }
-            rect(c, start, ty, x + w, ty + width(right))
-        }
-
-        // Double arms: each of the two lines stops where it meets the line on its own side (the
-        // inner corner), or else the single line, or else the far double line (the outer corner)
-        fun single(weight: Int) = weight == 1 || weight == 2
-        if (right == 3) {
-            fun start(side: Int, other: Int, inner: Int, outer: Int) = when {
-                side == 3 -> inner
-                single(side) -> x + (w - width(side)) / 2
-                other == 3 -> outer
-                single(other) -> x + (w - width(other)) / 2
-                else -> midX
-            }
-            rect(c, start(up, down, x2, x1), y1, x + w, y1 + light)
-            rect(c, start(down, up, x2, x1), y2, x + w, y2 + light)
-        }
-        if (left == 3) {
-            fun end(side: Int, other: Int, inner: Int, outer: Int) = when {
-                side == 3 -> inner
-                single(side) -> x + (w - width(side)) / 2 + width(side)
-                other == 3 -> outer
-                single(other) -> x + (w - width(other)) / 2 + width(other)
-                else -> midX
-            }
-            rect(c, x, y1, end(up, down, x1 + light, x2 + light), y1 + light)
-            rect(c, x, y2, end(down, up, x1 + light, x2 + light), y2 + light)
-        }
-        if (down == 3) {
-            fun start(side: Int, other: Int, inner: Int, outer: Int) = when {
-                side == 3 -> inner
-                single(side) -> y + (h - width(side)) / 2
-                other == 3 -> outer
-                single(other) -> y + (h - width(other)) / 2
-                else -> midY
-            }
-            rect(c, x1, start(left, right, y2, y1), x1 + light, y + h)
-            rect(c, x2, start(right, left, y2, y1), x2 + light, y + h)
-        }
-        if (up == 3) {
-            fun end(side: Int, other: Int, inner: Int, outer: Int) = when {
-                side == 3 -> inner
-                single(side) -> y + (h - width(side)) / 2 + width(side)
-                other == 3 -> outer
-                single(other) -> y + (h - width(other)) / 2 + width(other)
-                else -> midY
-            }
-            rect(c, x1, y, x1 + light, end(left, right, y1 + light, y2 + light))
-            rect(c, x2, y, x2 + light, end(right, left, y1 + light, y2 + light))
-        }
+        emitLineRects(arms, x, y, w, h, light) { l, t, r, b -> rect(c, l, t, r, b) }
     }
 
     private fun rect(c: Canvas, l: Int, t: Int, r: Int, b: Int) {
@@ -252,10 +146,10 @@ internal class VtGlyphs {
             in 0x2589..0x258F -> leftPart(0x2590 - cp)
             0x2590 -> rect(c, mx, y, r, b)
             in 0x2591..0x2593 -> {
-                val alpha = (cp - 0x2590) * 64
-                fill.alpha = alpha
+                val baseAlpha = fill.alpha
+                fill.alpha = (baseAlpha * (cp - 0x2590) * 64 + 127) / 255
                 rect(c, x, y, r, b)
-                fill.alpha = 255
+                fill.alpha = baseAlpha
             }
             0x2594 -> rect(c, x, y, r, y + h / 8)
             0x2595 -> rect(c, r - w / 8, y, r, b)
@@ -300,7 +194,147 @@ internal class VtGlyphs {
         c.drawPath(path, smooth)
     }
 
-    private companion object {
+    internal companion object {
+        @PublishedApi
+        internal fun armWidth(weight: Int, light: Int): Int = if (weight == 2) light * 2 else light
+
+        @PublishedApi
+        internal fun doubleEdge(
+            side: Int,
+            other: Int,
+            inner: Int,
+            outer: Int,
+            origin: Int,
+            span: Int,
+            light: Int,
+            mid: Int,
+            end: Boolean,
+        ): Int = when {
+            side == 3 -> inner
+            side in 1..2 -> {
+                val sw = armWidth(side, light)
+                origin + (span - sw) / 2 + if (end) sw else 0
+            }
+            other == 3 -> outer
+            other in 1..2 -> {
+                val sw = armWidth(other, light)
+                origin + (span - sw) / 2 + if (end) sw else 0
+            }
+            else -> mid
+        }
+
+        /**
+         * Emits the filled rectangles of a straight box-drawing glyph (`arms`: up, right, down,
+         * left weights in 0..3 as four decimal digits). Equal-weight collinear single arms merge
+         * into one full-span rectangle to cut draw-call overhead on `│`, `─`, `├`, `┼`, etc.
+         */
+        inline fun emitLineRects(
+            arms: Int,
+            x: Int,
+            y: Int,
+            w: Int,
+            h: Int,
+            light: Int,
+            emit: (l: Int, t: Int, r: Int, b: Int) -> Unit,
+        ) {
+            val up = arms / 1000
+            val right = arms / 100 % 10
+            val down = arms / 10 % 10
+            val left = arms % 10
+            // Single (light or heavy) lines are centred; T is the widest one, and single arms reach
+            // across the centre square of T × T, so joins are filled
+            val t = maxOf(
+                if (up in 1..2) armWidth(up, light) else 0,
+                if (down in 1..2) armWidth(down, light) else 0,
+                if (left in 1..2) armWidth(left, light) else 0,
+                if (right in 1..2) armWidth(right, light) else 0,
+            )
+            val cx = x + (w - t) / 2
+            val cy = y + (h - t) / 2
+            // A double line is two light lines a light width apart: x1, x2 (vertical) and y1, y2
+            // (horizontal) are their left and top edges
+            val x1 = x + (w - 3 * light) / 2
+            val x2 = x1 + 2 * light
+            val y1 = y + (h - 3 * light) / 2
+            val y2 = y1 + 2 * light
+            val midX = x + w / 2
+            val midY = y + h / 2
+
+            // Single arms; equal-weight collinear arms merge into a single full-cell bar, and
+            // unmerged arms crossing double lines stop at the double line they meet.
+            if (up in 1..2 && up == down) {
+                val sw = armWidth(up, light)
+                val lx = x + (w - sw) / 2
+                emit(lx, y, lx + sw, y + h)
+            } else {
+                if (up in 1..2) {
+                    val sw = armWidth(up, light)
+                    val lx = x + (w - sw) / 2
+                    val end = when {
+                        left == 3 && right == 3 -> if (down != 0) cy + t else y1 + light
+                        left == 3 || right == 3 -> y2 + light
+                        else -> cy + t
+                    }
+                    emit(lx, y, lx + sw, end)
+                }
+                if (down in 1..2) {
+                    val sw = armWidth(down, light)
+                    val lx = x + (w - sw) / 2
+                    val start = when {
+                        left == 3 && right == 3 -> if (up != 0) cy else y2
+                        left == 3 || right == 3 -> y1
+                        else -> cy
+                    }
+                    emit(lx, start, lx + sw, y + h)
+                }
+            }
+            if (left in 1..2 && left == right) {
+                val sw = armWidth(left, light)
+                val ty = y + (h - sw) / 2
+                emit(x, ty, x + w, ty + sw)
+            } else {
+                if (left in 1..2) {
+                    val sw = armWidth(left, light)
+                    val ty = y + (h - sw) / 2
+                    val end = when {
+                        up == 3 && down == 3 -> if (right != 0) cx + t else x1 + light
+                        up == 3 || down == 3 -> x2 + light
+                        else -> cx + t
+                    }
+                    emit(x, ty, end, ty + sw)
+                }
+                if (right in 1..2) {
+                    val sw = armWidth(right, light)
+                    val ty = y + (h - sw) / 2
+                    val start = when {
+                        up == 3 && down == 3 -> if (left != 0) cx else x2
+                        up == 3 || down == 3 -> x1
+                        else -> cx
+                    }
+                    emit(start, ty, x + w, ty + sw)
+                }
+            }
+
+            // Double arms: each of the two lines stops where it meets the line on its own side (the
+            // inner corner), or else the single line, or else the far double line (the outer corner)
+            if (right == 3) {
+                emit(doubleEdge(up, down, x2, x1, x, w, light, midX, false), y1, x + w, y1 + light)
+                emit(doubleEdge(down, up, x2, x1, x, w, light, midX, false), y2, x + w, y2 + light)
+            }
+            if (left == 3) {
+                emit(x, y1, doubleEdge(up, down, x1 + light, x2 + light, x, w, light, midX, true), y1 + light)
+                emit(x, y2, doubleEdge(down, up, x1 + light, x2 + light, x, w, light, midX, true), y2 + light)
+            }
+            if (down == 3) {
+                emit(x1, doubleEdge(left, right, y2, y1, y, h, light, midY, false), x1 + light, y + h)
+                emit(x2, doubleEdge(right, left, y2, y1, y, h, light, midY, false), x2 + light, y + h)
+            }
+            if (up == 3) {
+                emit(x1, y, x1 + light, doubleEdge(left, right, y1 + light, y2 + light, y, h, light, midY, true))
+                emit(x2, y, x2 + light, doubleEdge(right, left, y1 + light, y2 + light, y, h, light, midY, true))
+            }
+        }
+
         /**
          * U+2500–U+257F: up, right, down and left weights as four digits (0 none, 1 light,
          * 2 heavy, 3 double); dashes, arcs and diagonals are drawn by their own functions and

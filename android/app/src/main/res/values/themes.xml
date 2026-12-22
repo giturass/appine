@@ -32,37 +32,18 @@
         <item name="android:windowBackground">?attr/colorSurface</item>
     </style>
 
-    <!-- Also used by notification and privacy dialogs, independently of configuration night mode. -->
-    <style name="Theme.Appine.Terminal" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">@color/appine_dark_primary</item>
-        <item name="colorOnPrimary">@color/appine_dark_on_primary</item>
-        <item name="colorPrimaryContainer">@color/appine_dark_primary_container</item>
-        <item name="colorOnPrimaryContainer">@color/appine_dark_on_primary_container</item>
-        <item name="colorSecondary">@color/appine_dark_secondary</item>
-        <item name="colorOnSecondary">@color/appine_dark_on_secondary</item>
-        <item name="colorSecondaryContainer">@color/appine_dark_secondary_container</item>
-        <item name="colorOnSecondaryContainer">@color/appine_dark_on_secondary_container</item>
-        <item name="colorTertiary">@color/appine_dark_tertiary</item>
-        <item name="colorOnTertiary">@color/appine_dark_on_tertiary</item>
-        <item name="colorTertiaryContainer">@color/appine_dark_tertiary_container</item>
-        <item name="colorOnTertiaryContainer">@color/appine_dark_on_tertiary_container</item>
-        <item name="colorSurface">@color/appine_dark_surface</item>
-        <item name="colorOnSurface">@color/appine_dark_on_surface</item>
-        <item name="colorSurfaceVariant">@color/appine_dark_surface_variant</item>
-        <item name="colorOnSurfaceVariant">@color/appine_dark_on_surface_variant</item>
-        <item name="colorSurfaceContainerLowest">@color/appine_dark_surface_container_lowest</item>
-        <item name="colorSurfaceContainerLow">@color/appine_dark_surface_container_low</item>
-        <item name="colorSurfaceContainer">@color/appine_dark_surface_container</item>
-        <item name="colorSurfaceContainerHigh">@color/appine_dark_surface_container_high</item>
-        <item name="colorSurfaceContainerHighest">@color/appine_dark_surface_container_highest</item>
-        <item name="colorOutline">@color/appine_dark_outline</item>
-        <item name="colorOutlineVariant">@color/appine_dark_outline_variant</item>
+    <!-- The terminal: Material 3 DayNight (overridden by MainActivity.attachBaseContext when a
+         dark or light terminal theme is forced), on the terminal's background, with the
+         wallpaper's colours from Android 12 on (its dialogs, menus and the list of tabs;
+         DynamicColors in onCreate). Transparent system bars show the terminal's current background;
+         MainActivity sets icon contrast when that background changes. fallbackLineSpacing keeps CJK and other
+         fallback glyphs from changing line height in controls and tooltips -->
+    <style name="Theme.Appine.Terminal" parent="Theme.Appine">
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@color/terminal_background</item>
         <item name="android:enforceStatusBarContrast">false</item>
         <item name="android:enforceNavigationBarContrast">false</item>
-        <item name="android:windowBackground">@android:color/black</item>
-        <!-- Keep CJK and other fallback glyphs from changing line height in controls and tooltips. -->
         <item name="android:fallbackLineSpacing">false</item>
     </style>
 

@@ -595,7 +595,7 @@ for target in "" "-j DROP"; do
 done
 for p in 9001 9002 9003 9004 9005 9006 9007 9008 9009 9010; do ./ratesend $p; done
 '
-# Small checks: O_DIRECT opens (store files only; not directories, devices or procfs);
+# Small checks: O_DIRECT opens (store and tmpfs files; not directories, devices or procfs);
 # getdents64 on a removed directory and with a count above INT_MAX; copy_file_range's order of
 # checks and across filesystems; datagram sends to a socket shut down for reading (EPIPE, no
 # SIGPIPE) and after SHUT_WR, and POLLHUP after both; kcmp's KCMP_IO; sigaction clearing unknown
@@ -632,12 +632,13 @@ static void sigpipe(int s) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    // tmpfs takes O_DIRECT from 6.6 on, where 6.1 refuses it: not compared
+    direct("/dev/shm/direct", O_RDWR | O_CREAT);
     direct("/tmp/direct", O_RDWR | O_CREAT);
     direct("/tmp", O_RDONLY);
     direct("/tmp", O_WRONLY);
     direct("/dev/null", O_RDONLY);
     direct("/proc/self/status", O_RDONLY);
+    unlink("/dev/shm/direct");
     unlink("/tmp/direct");
 
     mkdir("/tmp/gone", 0755);
