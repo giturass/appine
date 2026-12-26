@@ -5,11 +5,11 @@
 >
 > Verified: 2026-12-17 (full refresh: 16 claims independently verified — 14 confirmed, 2 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: added real Android CJK font advance and ink-bound checks and updated font notices)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: verifies condensed JetBrains Mono, natural CJK and halfwidth fallback, mixed preedit, row and cursor pixels, and restored font notices)
 
 ## Responsibilities
 
-`android/tests` owns Android instrumentation tests under `android/app/src/androidTest/java/io/github/mthli/appine/` (19 classes, 154 `@Test` cases): kernel/JNI bridge, Tier 3 native execution, guest setup and mirrors, backups, GPU Vulkan/Venus, ALSA/AAudio, Wayland/Xwayland GUI display and input, terminal input/resizing/shell integration, `DocumentsProvider`, privacy, diagnostics, run policy, and offline license reader checks.
+`android/tests` owns Android instrumentation tests under `android/app/src/androidTest/java/io/github/mthli/appine/` (19 classes, 155 `@Test` cases): kernel/JNI bridge, Tier 3 native execution, guest setup and mirrors, backups, GPU Vulkan/Venus, ALSA/AAudio, Wayland/Xwayland GUI display and input, terminal input/resizing/shell integration, `DocumentsProvider`, privacy, diagnostics, run policy, and offline license reader checks.
 
 Outside the module: runtime implementations belong to their `android/*` and `kernel/*` maps; Gradle test runner, debug variant (`test-hooks`), manifest, and debug network-security config belong to `android/build`; pure-JVM unit tests under `android/app/src/test/` (15 classes: `BackgroundImageTrimTest`, `BackupUnitTest`, `ClipboardReadsTest`, `DisplayInputUnitTest`, `DisplayPerfHintTest`, `DisplayRefreshRateTest`, `DisplayRotationTest`, `GpuDmabufSettingsTest`, `PeriodicSaveGateTest`, `SearchExtraKeysTest`, `StartConfigTest`, `TerminalServiceLifecycleTest`, `TerminalThemeTest`, `TierSettingsTest`, `VtRendererTest`) sit alongside their runtime modules.
 
@@ -22,7 +22,7 @@ Outside the module: runtime implementations belong to their `android/*` and `ker
 
 ## Public entry points
 
-- From `android/`: `./gradlew connectedDebugAndroidTest` (runs all 18 `@RunWith(AndroidJUnit4::class)` classes against the debug APK).
+- From `android/`: `./gradlew connectedDebugAndroidTest` (runs all 19 `@RunWith(AndroidJUnit4::class)` classes against the debug APK).
 - Runner arguments (`-Pandroid.testInstrumentationRunnerArguments.<key>=<value>`):
   - `network=true`: enables `MachineTest.downloadedDistributionsRun`, `MachineTest.debianImportsBothSourcesWithTheSelectedMirror` (~50 MB Debian download), `BrowserTest.tmuxAndScreenSurviveReattachAndNesting`, `AudioTest.alpineAlsaPlaybackMixerConcurrentAndKill`, `AudioTest.alpinePulseAudioAlsaSinkPlayback`, and the 9 network-gated `DisplayTest` cases (`alpineWestonSimpleShmAndFootRenderPixels`, `alpineFootInputImeExtraKeysAndTouchpad`, `alpineClipboardSwitcherScaleAndPrivacy`, `alpineAppineX11RootfulXwayland`, plus the `guiHeavy`/`guiDebian` tests below).
   - `guiHeavy=true`: alongside `network=true`, enables 4 heavy desktop `DisplayTest` cases (`alpineGtk3AndGtk4AppsPopupsImeClipboard`, `alpineMpvVideoAndAlsaAudio`, `alpineXwaylandDesktopAndX11Apps`, `alpineFirefoxWayland`).
@@ -56,7 +56,7 @@ Outside the module: runtime implementations belong to their `android/*` and `ker
 ### Terminal UI, input, rendering, and shell integration
 
 - `TerminalInputTest` (27 cases; shell-free `VtView` in `LicensesActivity` + one live `MainActivity` case): paste safety (trailing-newline strip with `screenshots=true`, unsafe/empty remainders, bracketed-paste mode, stale session-switch clicks, `finishComposingText` and `android.R.id.paste`), IME shadow buffer & composition (`replaceText` diffs, surrogate pairs, Backspace/Enter/extra-key sync, unsafe replacement, gated on API >= 34; plus `setComposingRegion`/selection swipe-to-delete, CJK composition, surrounding-text deletion, `attach(null)` cleanup), Mode 1004 focus & scroll preservation, `VtSession` reset/OSC 7501/9;4/133 ordering/`finishIfRunning`, `MainActivity` OSC 52 re-prompting across tab switch and stop/resume, and `Settings.englishKeyboard` + `EditorInfo.hintLocales`.
-- `VtFontTest` (1 case; no kernel startup): three font sizes and four bundled styles against real Android Paint, checking ASCII half-em advances, CJK glyph availability/two-cell advances, and ink bounds within the renderer baseline and row.
+- `VtFontTest` (2 cases; no kernel startup): six odd/even font sizes and four styles inspect the renderer's condensed/natural paints, ASCII half-em advances, CJK and halfwidth glyph availability/advances/ink bounds, and mixed preedit width. Software bitmap comparisons verify mixed Latin/CJK/halfwidth rows and block-cursor ink against independently constructed natural JetBrains Mono fallback paints across three sizes and four styles.
 - `TerminalResizeTest` (10 cases; isolated stores, shell-free `VtView`): 5 software `Bitmap.sameAs` preview checks + 2 `VtFrame.outputPending` burst/sync-hold checks without `Bitmap.sameAs` + `hardwareRecordingPopulatesAndRecoversAfterDiscard` (`RenderNode` recording and `discardDisplayLists()` recovery).
 - `VtShellIntegrationTest` (5 cases; isolated Alpine stores): zsh `RPROMPT` (`k=r`) and multi-line `k=c`, login `ash` `promptClick` after background output, two-phase frame capture (DEC mode 2026 hold + incremental `dirty != DIRTY_FULL`/`rowCount < rows` release, clean-frame `null`, 400-chunk concurrency), cross-distro rc hooks and multi-line `PS1` `k=c`, and `20-wheel.conf`/`doas -s`/overwritten ash `PS1` fallback.
 - `ShellTitleTest` (2 cases): bash and ash OSC 2 directory restoration, pipelines/literal controls/history fallback, and ash foreground fallback.
@@ -70,7 +70,7 @@ Outside the module: runtime implementations belong to their `android/*` and `ker
 - `DiagnosticsTest` (6 cases): `PendingLogSave` retention/single-use/owner-finish delete, save-dir isolation from share pruning and `DiagnosticProvider`, `DiagnosticFiles` rotation, own-PID logcat + ZIP entry whitelist, read-only `ACTION_SEND` + `DiagnosticProvider` confinement, locked/stale callback rejection.
 - `PrivacyTest` (7 cases): privacy overriding `file_access`, cold/recreated/resumed locked `LicensesActivity` (`INVISIBLE` + `FLAG_SECURE`), `deferNextUnlock`, pause-visible vs stop-invisible, non-exported `NotificationActivity`/`ReportReceiver`, control vs copy `PendingIntent`s, and locked clipboard denial.
 - `RunPolicyTest` (6 cases): `keep_awake` migration, `nextRunPolicy`, `GuestActivity` fake-clock idle grace, `ConsoleTracker`/`sessionForKill`, `Notifications.listenEndpoint`, and `Notifications.listenKey` uniqueness + live posting.
-- `LicenseTest` (2 cases): `LicenseCatalog` uniqueness/assets/required notices (Appine AGPL, Fuchsia Starnix, libghostty-vt + deps, Iosevka Term, Alpine bundled packages, Android libraries, rusqlite/SQLite, no proc-macros or Termux) and `LicenseActivity` offline WebView reflow + scroll restoration across `recreate()`.
+- `LicenseTest` (2 cases): `LicenseCatalog` uniqueness/assets/required notices (Appine AGPL, Fuchsia Starnix, libghostty-vt + deps, JetBrains Mono, Alpine bundled packages, Android libraries, rusqlite/SQLite, no proc-macros or Termux) and `LicenseActivity` offline WebView reflow + scroll restoration across `recreate()`.
 
 - `MainActivityTest` verifies cold launch/decor controller setup on API 35+. The two additional
   `TerminalResizeTest` cases verify first-frame margin/chrome backgrounds and rejection of
@@ -101,6 +101,7 @@ None.
 
 ## To verify
 
+- `VtFontTest` font metrics and row/cursor pixel comparisons on installed Android devices.
 - Full `connectedDebugAndroidTest` suite (including `network=true`, `guiHeavy=true`, `guiDebian=true`) on physical ARM64 devices (4 KB and 16 KB pages) and physical mobile GPU drivers.
 - Real biometric hardware, API 30 diagnostic trace attachments, real vendor IME/CJK keyboards, interactive SAF backup/document pickers, Bluetooth audio route changes / lockscreen playback, and live Android process force-stop + activity restoration.
 - Debian `BrowserTest` and static guest browser launcher execution outside Alpine.

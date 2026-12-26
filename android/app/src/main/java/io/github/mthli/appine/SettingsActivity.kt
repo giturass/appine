@@ -485,7 +485,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             R.string.settings_cursor_style, R.string.settings_cursor_blink -> R.drawable.ic_settings_cursor
             R.string.settings_show_tab_list -> R.drawable.ic_settings_tabs
             R.string.settings_volume_keys -> R.drawable.ic_settings_volume
-            R.string.settings_tier, R.string.settings_gui, R.string.settings_gpu -> R.drawable.ic_settings_debug
+            R.string.settings_tier, R.string.settings_gui, R.string.settings_gpu,
+            R.string.settings_gpu_dmabuf -> R.drawable.ic_settings_debug
             R.string.settings_export_logs, R.string.settings_export_backup -> R.drawable.ic_settings_export
             R.string.settings_import_backup -> R.drawable.ic_settings_storage
             R.string.settings_licenses -> R.drawable.ic_settings_license

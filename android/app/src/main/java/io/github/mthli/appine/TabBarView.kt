@@ -1,11 +1,14 @@
 package io.github.mthli.appine
 
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -18,6 +21,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.drawable.toDrawable
 import androidx.core.view.updateLayoutParams
 import io.github.mthli.appine.TabBarView.Companion.LEAVE_SCALE
@@ -61,7 +65,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     /** The current tab's session, as last rendered; null with none. */
     private var current: VtSession? = null
 
-    /** [current]'s number in the row, which the row draws the indicator under; null with none. */
+    /** [current]'s number in the row, enclosed in a filled circle; null with none. */
     private var currentTab: TextView? = null
 
     /** The row's tabs in its order; a closed one leaves the list as it starts fading out. */
@@ -73,13 +77,6 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
      * closing the current tab shows the next one, which renders the row once more.
      */
     private var slideFrom: Map<Tab, Int>? = null
-
-    /** Where the current tab's place was on screen, taken with [slideFrom]; null with no tab. */
-    private var indicatorFrom: Int? = null
-
-    /** How far right of [currentTab]'s place the indicator is drawn while it slides there. */
-    private var indicatorShift = 0f
-    private var indicatorSlide: ValueAnimator? = null
 
     /** Whether a finger is on the row, which holds off [returnToCurrentTab]. */
     private var touched = false
@@ -93,20 +90,15 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     /** The buttons and the other tabs' numbers. */
     private var mutedColor = terminalControlColor(selected = false, backgroundColor = surfaceColor)
 
-    /** The current tab's number and indicator. */
+    /** The current tab's number, paired with its filled primary circle. */
     private val currentColor = terminalControlColor(selected = true)
-    private val indicatorPaint = ExtraKeysView.indicatorPaint(currentColor)
 
     private val marks = TabMarks(context)
 
-    /**
-     * The tabs, with the current one's indicator and the others' marks drawn over them, as the
-     * extra keys draw their indicators.
-     */
+    /** The tabs, with background sessions' progress and status marks drawn over them. */
     private val row = object : LinearLayout(context) {
         override fun dispatchDraw(canvas: Canvas) {
             super.dispatchDraw(canvas)
-            currentTab?.let { ExtraKeysView.drawIndicator(canvas, this, it, indicatorPaint, indicatorShift) }
             if (drawMarks(canvas)) postInvalidateOnAnimation()
         }
     }.apply { orientation = LinearLayout.HORIZONTAL }
@@ -230,9 +222,8 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     }
 
     /**
-     * Shows [sessions], a number each, [current] marked (the indicator sliding to it from the last
-     * current one, [moveIndicator]) and scrolled into view. Called whenever tabs, titles or the
-     * current tab change.
+     * Shows [sessions], a number each, [current] circled and scrolled into view.
+     * Called whenever tabs, titles or the current tab change.
      *
      * Closed tabs shrink and fade out in place, and the tabs after them slide into the places left,
      * keeping their numbers until they are there ([slideTabs]): closing the current tab shows the
@@ -242,7 +233,6 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         this.current = current
         if (slideFrom == null && row.isLaidOut && rowTabs.isNotEmpty()) {
             slideFrom = rowTabs.associateWith { it.view.left - scroll.scrollX }
-            indicatorFrom = currentTab?.let { it.left - scroll.scrollX }
             row.viewTreeObserver.addOnPreDrawListener(slideTabs)
         }
         // Out of the list first, so that they renumber no more. Sessions are added only at the end,
@@ -258,8 +248,8 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         listButton.isEnabled = sessions.isNotEmpty()
         listButton.alpha = if (sessions.isEmpty()) 0.38f else 1f
 
-        // Indicate the current tab (the row draws the indicator), and bring it into view once the
-        // new row is laid out (this runs after the layout pass that changing the tabs requested).
+        // Bring the current tab into view once the new row is laid out (after the layout pass
+        // that changing the tabs requested).
         // Not through returnToCurrentTab: a scroll in that layout (closing tabs can shorten the row)
         // would put it off
         currentTab = rowTabs.getOrNull(sessions.indexOf(current))?.view
@@ -304,43 +294,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
                 // those that slide (a 0 to 0 slide); one still sliding renumbers at its end
                 if (tab in rowTabs && (shift != 0 || tab.stale && tab.view.translationX == 0f)) tab.slide()
             }
-            moveIndicator()
             return true
-        }
-    }
-
-    /**
-     * Moves the indicator to the current tab's new place on screen ([slideTabs]), sliding there
-     * from where it was drawn, whether another tab was shown or tabs closed; a change while it
-     * slides (a held Ctrl+Tab) slides on from where it is. Closing the current tab of a row that
-     * does not scroll leaves its place where it was, so the indicator stays while the next tab
-     * slides in above it; a row scrolled to its end scrolls back as it shortens, and the indicator
-     * slides on to the next tab. With no place to come from (the row's first layout) it is put
-     * there at once.
-     */
-    private fun moveIndicator() {
-        val tab = currentTab
-        val from = indicatorFrom
-        indicatorFrom = null
-        val shift = if (tab == null || from == null) null else from - (tab.left - scroll.scrollX)
-        when (shift) {
-            0 -> {} // the same place: a slide still running goes on
-            null -> {
-                indicatorSlide?.cancel()
-                indicatorShift = 0f
-            }
-            else -> {
-                indicatorSlide?.cancel()
-                indicatorSlide = ValueAnimator.ofFloat(indicatorShift + shift, 0f).apply {
-                    duration = SLIDE_MS
-                    interpolator = STANDARD
-                    addUpdateListener {
-                        indicatorShift = it.animatedValue as Float
-                        row.invalidate()
-                    }
-                    start()
-                }
-            }
         }
     }
 
@@ -382,7 +336,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         row.invalidate()
     }
 
-    /** Background tabs keep their marks separate from the current tab's selection indicator. */
+    /** Background tabs keep their marks separate from the current tab's circular badge. */
     private fun drawMarks(canvas: Canvas): Boolean {
         var moving = false
         for (tab in rowTabs) {
@@ -394,20 +348,15 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     }
 
     /**
-     * A tab in the row: its number (from [i]), the current one in a filled primary container
-     * above the row's indicator ([currentTab]), an ended one faded. Tap shows
-     * it; a long press shows its title.
-     *
-     * The indicator goes by the current tab's place in the row ([moveIndicator]), not by where the
-     * tab is while it slides, and a changing number rolls inside the view ([TabNumber]), whose
-     * opacity the indicator takes, so it leaves the indicator as it is.
+     * A tab in the row: its number (from [i]), the current one in a filled primary circle,
+     * an ended one faded. Tap shows it; a long press shows its title.
      */
     private inner class Tab(val session: VtSession, i: Int) {
         val view = TabNumber(context).apply {
             text = number(i)
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, TAB_NUMBER_DP)
             gravity = Gravity.CENTER
-            background = terminalControlBackground()
+            background = tabBackground()
             setPadding(0, 0, 0, 0)
             setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -473,6 +422,24 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
 
     private fun number(i: Int) = "%d".format(i + 1)
 
+    /** A circular selected badge and ripple inside the full-size tab touch target. */
+    private fun tabBackground(): InsetDrawable {
+        val colors = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_selected), intArrayOf()),
+            intArrayOf(themeColor(com.google.android.material.R.attr.colorPrimaryContainer), Color.TRANSPARENT),
+        )
+        val content = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(colors)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        val ripple = ColorUtils.setAlphaComponent(themeColor(com.google.android.material.R.attr.colorOnSurface), 32)
+        return InsetDrawable(RippleDrawable(ColorStateList.valueOf(ripple), content, mask), dp((ITEM_DP - TAB_BADGE_DP) / 2))
+    }
+
     /** The program's title (`sh` when it set none), marked once the shell has ended. */
     private fun title(session: VtSession): String {
         val text = session.title?.takeIf { it.isNotBlank() } ?: "sh"
@@ -497,6 +464,9 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
 
         /** The size of the tabs' numbers (dp, like [BAR_LABEL_DP]). */
         private const val TAB_NUMBER_DP = 16f
+
+        /** The selected number's circular badge, inside a 48 dp touch target. */
+        private const val TAB_BADGE_DP = 32
 
         /**
          * How far the fade reaches into Close, ending at its icon padding; the rest of

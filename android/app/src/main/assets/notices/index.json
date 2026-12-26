@@ -77,11 +77,11 @@
     "file": "musl.html"
   },
   {
-    "id": "iosevka-term",
-    "name": "Iosevka Term",
-    "version": "34.9.2",
+    "id": "jetbrains-mono",
+    "name": "JetBrains Mono",
+    "version": "2.304",
     "license": "OFL-1.1",
-    "file": "iosevka-term.html"
+    "file": "jetbrains-mono.html"
   },
   {
     "id": "alpine",

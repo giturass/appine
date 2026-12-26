@@ -14,16 +14,16 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * How [VtView] draws its [VtScreen] (the android/vtrender map): with Iosevka Term on a fixed cell
+ * How [VtView] draws its [VtScreen] (the android/vtrender map): with JetBrains Mono on a fixed cell
  * grid, each row a frame brings recorded into a per-row hardware [RenderNode] display list (one per
  * grid row plus the overscan row, with direct software [Canvas] fallback when hardware acceleration
  * is unavailable), and the cursor and the input method's composing text drawn over it.
  *
  * Glyphs are placed cell by cell: runs of ASCII share one draw call (the font size is chosen so
  * their advance is exactly one cell), every other glyph is centred in its one or two cells,
- * at its natural size, or shrunk evenly when it is wider, never enlarged or stretched.
- * Half-em Latin advances leave exactly one em for two-cell CJK fallback glyphs. Box drawing, block elements
- * and the Powerline triangles are drawn as shapes ([VtGlyphs]). Images programs show
+ * with uniform fitting that only shrinks overflow.
+ * Latin is condensed horizontally onto half-em cells; CJK fallback keeps its natural proportions.
+ * Box drawing, block elements and the Powerline triangles are drawn as shapes ([VtGlyphs]). Images programs show
  * ([VtImages]) are painted into the rows they reach, below the backgrounds, below the text or above
  * it as the frame places them.
  */
@@ -33,11 +33,12 @@ internal class VtRenderer(
     private val images: VtImages,
 ) {
     private val paints = arrayOf(
-        textPaint(font("fonts/IosevkaTerm-Regular.ttf")),
-        textPaint(font("fonts/IosevkaTerm-Bold.ttf")),
-        textPaint(font("fonts/IosevkaTerm-Italic.ttf")),
-        textPaint(font("fonts/IosevkaTerm-BoldItalic.ttf")),
+        textPaint(font("fonts/JetBrainsMono.ttf", 400)),
+        textPaint(font("fonts/JetBrainsMono.ttf", 700)),
+        textPaint(font("fonts/JetBrainsMono-Italic.ttf", 400)),
+        textPaint(font("fonts/JetBrainsMono-Italic.ttf", 700)),
     )
+    private val fallbackPaints = Array(paints.size) { Paint(paints[it]) }
     private val fill = Paint()
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val curl = Path()
@@ -61,6 +62,7 @@ internal class VtRenderer(
 
     /** Advances of single codepoints, per paint (unboxed open-addressed cache). */
     private val widths = GlyphWidthCache()
+    private val fallbackWidths = GlyphWidthCache()
 
     /** Per-row hardware display lists (plus the overscan row), null before the first [resize]. */
     private var rowNodes: Array<RenderNode>? = null
@@ -78,7 +80,8 @@ internal class VtRenderer(
     private var runDecor = 0
     private var activeScale = 1f
 
-    private fun font(path: String): Typeface = Typeface.Builder(context.assets, path).build()
+    private fun font(path: String, weight: Int): Typeface =
+        Typeface.Builder(context.assets, path).setFontVariationSettings("'wght' $weight").build()
 
     private fun textPaint(typeface: Typeface) =
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
@@ -88,16 +91,20 @@ internal class VtRenderer(
         }
 
     /**
-     * Cell size for a font of [px] pixels: the width is the font's advance rounded to whole pixels,
-     * and the text size is then adjusted so the advance is exactly that width (ASCII runs stay on
-     * the grid). The half-em font advance naturally pairs with one-em CJK fallback glyphs.
+     * Half-em cells give two-cell CJK one em without enlargement. Condense JetBrains Mono's
+     * 0.6-em advances horizontally, preserving its height and leaving fallback text unscaled.
+     * Snap the size to whole-pixel cells so ASCII runs stay on the grid.
      */
     fun setFont(px: Float) {
-        for (p in paints) p.textSize = px
-        val advance = paints[0].measureText("M")
-        cellWidth = max(1, advance.roundToInt())
-        val size = px * cellWidth / advance
-        for (p in paints) p.textSize = size
+        cellWidth = max(1, (px / 2f).roundToInt())
+        val size = cellWidth * 2f
+        for (i in paints.indices) {
+            val p = paints[i]
+            p.textSize = size
+            p.textScaleX = 1f
+            p.textScaleX = cellWidth / p.measureText("M")
+            fallbackPaints[i].textSize = size
+        }
         val fm = paints[0].fontMetrics
         val height = fm.descent - fm.ascent
         cellHeight = max(1, ceil(height).toInt())
@@ -109,6 +116,7 @@ internal class VtRenderer(
         dashed = DashPathEffect(floatArrayOf(light * 3f, light * 2f), 0f)
         stroke.strokeWidth = light.toFloat()
         widths.clear()
+        fallbackWidths.clear()
         invalidateRows()
     }
 
@@ -368,13 +376,16 @@ internal class VtRenderer(
             return
         }
         if (cluster == null && isBlankCodepoint(code)) return
-        val paint = paints[paintIdx]
+        // Halfwidth CJK characters also keep their natural half-em advances in one cell.
+        val fallback = span > 1 || code in 0xFF61..0xFFDC || code in 0xFFE8..0xFFEE
+        val paint = if (fallback) fallbackPaints[paintIdx] else paints[paintIdx]
+        val cache = if (fallback) fallbackWidths else widths
         var charCount = 0
         val advance = if (cluster != null) {
             paint.measureText(cluster)
         } else {
             charCount = encodeCodepoint(code, glyphChars)
-            widths.getOrPut(paintIdx, code) { paint.measureText(glyphChars, 0, charCount) }
+            cache.getOrPut(paintIdx, code) { paint.measureText(glyphChars, 0, charCount) }
         }
         paint.color = color
         val s = computeGlyphScale(advance, w)
@@ -522,14 +533,14 @@ internal class VtRenderer(
         c.drawPath(shackle, lockPaint)
     }
 
-    /** How wide [text] is in the regular paint (the composing text). */
-    fun advance(text: String): Float = paints[0].measureText(text)
+    /** Composing text is a free-positioned overlay with natural mixed-script shaping. */
+    fun advance(text: String): Float = fallbackPaints[0].measureText(text)
 
     /** The input method's composing [text] at the cursor, underlined. */
     fun drawPreedit(c: Canvas, text: String) {
         val s = screen
         if (text.isEmpty() || s.cursorY >= s.rows) return
-        val p = paints[0]
+        val p = fallbackPaints[0]
         val w = p.measureText(text)
         // Shifted left when it would run past the right edge
         val l = min((s.cursorX * cellWidth).toFloat(), s.cols * cellWidth - w).coerceAtLeast(0f)

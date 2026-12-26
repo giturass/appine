@@ -35,7 +35,7 @@ class LicenseTest {
         for (component in listOf("uucode ", "simdutf ", "Highway", "Wuffs", "translate-c ", "Zig ")) {
             assertTrue(component, text(component).contains("Permission is hereby granted") || text(component).contains("Redistribution and use"))
         }
-        assertTrue(text("Iosevka Term").contains("SIL OPEN FONT LICENSE"))
+        assertTrue(text("JetBrains Mono").contains("SIL OPEN FONT LICENSE"))
         assertFalse(titles.any { it.contains("Termux") })
         val alpine = text("Alpine Linux")
         assertTrue(alpine, Regex("""busybox \S+\s+License: GPL-2.0-only\s+aports: main/busybox at [0-9a-f]{40}""").containsMatchIn(alpine))

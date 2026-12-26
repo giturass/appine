@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 11 claims independently verified — 11 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored square vector controls and tonal tab-list rows with the GUI switcher retained)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: selected session numbers use filled circular badges instead of underlines, with the tab touch targets and number animations retained)
 
 ## Responsibilities
 
@@ -15,7 +15,7 @@
 
 ## Key types
 
-- `TabBarView : FrameLayout` — 48 dp (`BAR_DP`) top bar hosting an optional left vector list control, numbered 48 dp `Tab` touch targets, and end-aligned vector close/add/conditional display/more controls. Exposes `render`, `refreshStatus`, `setTerminalBackgroundColor`, `setDisplayVisible`, `setListOpen`, and `setListVisible`; manages tab slide/leave/indicator animations and 3 s auto-reveal.
+- `TabBarView : FrameLayout` — 48 dp (`BAR_DP`) top bar hosting an optional left vector list control, numbered 48 dp `Tab` touch targets with a 32 dp circular selected badge, and end-aligned vector close/add/conditional display/more controls. Exposes `render`, `refreshStatus`, `setTerminalBackgroundColor`, `setDisplayVisible`, `setListOpen`, and `setListVisible`; manages tab slide/leave animations and 3 s auto-reveal.
 - `TabBarView.Target` — callback interface (`listTabs`, `show`, `closeCurrent`, `newTab`, `openDisplay`, `menu`).
 - `TabNumber : TextView` — draws its digits individually centered between paddings so unchanged digits never shift sub-pixel when sibling digits roll (`RENUMBER_MS = 300 ms`) with vertical translation, fade, and `BlurMaskFilter`.
 - `TabMarks` — shared progress-bar and status-dot drawer (`draw`) and TalkBack status formatter (`describe`) for background tabs in `TabBarView` and all running rows in `TabListView`.
@@ -37,8 +37,8 @@
 - `listButton` uses a vector icon at `Gravity.START`; `setListVisible` adjusts the scroll start margin to 48 dp or zero and reveals the current tab. Empty sessions disable it at 0.38 alpha; `setListOpen` uses the shared filled selected Material container.
 - End close/add/conditional display/more controls are 48 dp squares. Close is `INVISIBLE` with no current session; display is `GONE` until `setDisplayVisible`. End padding is 144 dp without display or 192 dp with it. The 32 dp fade and 12 dp inset into close remain unchanged.
 
-- `setTerminalBackgroundColor` updates the opaque surface, muted tab text and all five icon tints; selected sessions/list controls use the shared filled Material shape/ripple helpers. Ended tabs keep 0.38 alpha. Fixed controls retain vector tooltips, accessibility labels and haptic clicks; `Tab.update` describes the program or stopped shell.
-- `render(sessions, current)` snapshots pre-layout screen positions into `slideFrom`/`indicatorFrom` on `row.viewTreeObserver` (`OnPreDrawListener`), detaches removed tabs into `row.overlay` to shrink/fade (`LEAVE_MS = 150 ms`, `LEAVE_SCALE = 0.6f`, `ACCELERATE`), adds new tabs at the end, slides remaining tabs (`SLIDE_MS = 200 ms`, `STANDARD`) then rolls changed numbers (`TabNumber`), slides the `16 x line()` indicator `4 dp` below baseline, and posts `revealCurrentTab()`.
+- `setTerminalBackgroundColor` updates the opaque surface, muted tab text and all five icon tints. Session numbers use local circular `GradientDrawable` content and ripple masks inset 8 dp into the 48 dp touch targets; selected circles use `colorPrimaryContainer` with `colorOnPrimaryContainer` digits, while unselected circles are transparent. List controls retain the shared filled Material shape/ripple helpers. Ended tabs keep 0.38 alpha. Fixed controls retain vector tooltips, accessibility labels and haptic clicks; `Tab.update` describes the program or stopped shell.
+- `render(sessions, current)` snapshots pre-layout screen positions into `slideFrom` on `row.viewTreeObserver` (`OnPreDrawListener`), detaches removed tabs into `row.overlay` to shrink/fade (`LEAVE_MS = 150 ms`, `LEAVE_SCALE = 0.6f`, `ACCELERATE`), adds new tabs at the end, slides remaining tabs (`SLIDE_MS = 200 ms`, `STANDARD`) then rolls changed numbers (`TabNumber`), updates each tab's selected circle, and posts `revealCurrentTab()`. The selected badge moves with its tab view; there is no separate selection underline or indicator animation.
 - `revealCurrentTab()` scrolls `currentTab` clear of the right fade (or to the row end if less than a fade width remains beyond the padding). Touching `scroll` cancels `returnToCurrentTab`; lifting or non-touch scrolling (`onScrollChanged`) schedules it `3000 ms` later (`RETURN_TO_CURRENT_TAB_MS`). `onLayout` excludes `[scroll.left, 0, width - scroll.paddingRight, height]` from `systemGestureExclusionRects`.
 - `drawMarks` draws progress bars and status dots (`TabMarks`) over non-current running tabs in `row.dispatchDraw`, calling `postInvalidateOnAnimation()` while any sweep animates. `refreshStatus()` updates tab TalkBack descriptions (`R.string.tab_description` / `tab_description_status`) and invalidates `row`.
 
@@ -67,7 +67,7 @@
 
 - `TabBarView.Target` and `TabListView.Target` -> `android/terminal`.
 - `android/vt`: `VtSession` (`id`, `title`, `isRunning`, `progress`, `status`, `describe`).
-- `android/keys`: `ExtraKeysView` (`FADE_DP`, `indicatorPaint`, `drawIndicator`, `indicatorBounds`).
+- `android/keys`: `ExtraKeysView.FADE_DP` for the tab bar; `indicatorBounds` for progress through `TabMarks`.
 - `android/terminal`: `Ui.kt` (`dp`, `themeColor`, `terminalBackground`, `terminalControlColor`, `themeDrawable`, `touchFeedback`) and `R.string.*`.
 - AndroidX `RecyclerView` (`DefaultItemAnimator`, `DiffUtil`, `LinearLayoutManager`).
 
@@ -78,12 +78,13 @@
 - `TabBarView` assumes sessions are only appended at the end and captures pre-draw bounds at the first `render()` before layout (double renders during current-tab close keep initial positions). `row.overlay` lets closed tabs finish shrinking/fading past the shortened row's bounds.
 - `TabNumber` draws digits manually and manages `BlurMaskFilter` in `ValueAnimator` listeners (clearing `paint.maskFilter` after `onDraw`, skipping blur below `0.5 px`) so `onDraw` never allocates and static digits never shift sub-pixel relative to `TextView` layout rounding.
 - Fixed controls use vector icons; showing the graphical display action contributes another 48 dp to scroll end padding.
+- The selected circle is 32 dp, while its number view and clickable target stay 48 dp. Keep the badge palette paired with selected digit colors and leave `TabNumber`'s centered rolling digits intact.
 - Programmatic `TabListView` must assign `verticalScrollbarThumbDrawable = themeDrawable(android.R.attr.scrollbarThumbVertical)` explicitly; enabling the scrollbar alone leaves the thumb unset.
 - `TabListView.close()` clears `adapter`, `rows`, and `recycledViewPool` before reattaching `rows` so closed `VtSession` references cannot linger in pooled `Row` holders.
 
 ## Open questions
 
-- Should background-tab progress use a distinct color from `colorPrimary`, since a nearly full progress bar resembles the current tab's indicator when only number colors differ?
+None.
 
 ## To verify
 

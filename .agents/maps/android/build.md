@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 2 refuted counts corrected, 1 device-test residual)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: replaced JetBrains Mono with licensed Iosevka Term subsets and font provenance)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: restored original JetBrains Mono variable fonts, OFL notice, catalog entry, and font provenance)
 
 ## Responsibilities
 
@@ -41,7 +41,7 @@ Configures and packages the Android APK, `libappine.so` (`cargo-ndk`, Zig `libgh
 
 - `androidResources.noCompress += "tgz"` skips outer APK recompression of `rootfs.tgz`; `jniLibs.useLegacyPackaging = false` stores 16 KiB-aligned `libappine.so` and `libappine_native_guest.so` uncompressed (the latter launched in-place via `/system/bin/linker64 <apk>!/lib/arm64-v8a/libappine_native_guest.so`). `alpineBranch` sets `BuildConfig.ALPINE_BRANCH` (`v3.24`), and `RootfsAssetTask` verifies 17 cached sources and stages 19 assets (`libncursesw` and `ncurses-terminfo-base` copy into both `bash/` and `procps/`).
 - `AndroidManifest.xml` declares permissions (`INTERNET`, `ACCESS_LOCAL_NETWORK`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, `WAKE_LOCK`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `RECORD_AUDIO`, `MANAGE_EXTERNAL_STORAGE`), `<uses-feature android:name="android.hardware.microphone" android:required="false">`, `MainApplication`, `allowBackup="false"`, `localeConfig` (`en`, `zh-CN`, `zh-Hant`, `ko`, `ja`), `MainActivity` (`singleTask`, `adjustResize`), `DisplayActivity` (`singleTop`, `stateAlwaysHidden|adjustResize`, `Theme.Appine.Terminal`), `SettingsActivity`, `LicensesActivity`, `LicenseActivity`, `NotificationActivity`, `Notifications$ReportReceiver`, `DiagnosticProvider`, `Documents` (`MANAGE_DOCUMENTS`, exported), `GpuService` (`process=":venus"`), and `TerminalService` (`foregroundServiceType="specialUse"`).
-- `assets/notices/index.json` lists 52 entries (5 full `license` texts, 32 `crate-*` Rust crates, and 15 components incl. Alpine 3.24.3 with 32 packages, virglrenderer 1.3.0, libghostty-vt 1.1.0, Zig 0.17.0, Iosevka Term 34.9.2, SQLite 3.53.2) paired with 18 license texts and font provenance in `android/licenses/`. `fonts.md` pins the Iosevka release archive and reproducible FontTools subset command. `scripts/release-sources` requires clean tracked git state and archives Appine source, `cargo vendor --locked`, `virglrenderer`, `libghostty-vt` + deps, and Alpine 3.24.3 GPL/LGPL sources (SHA-512 verified against `APKBUILD`).
+- `assets/notices/index.json` lists 52 entries (5 full `license` texts, 32 `crate-*` Rust crates, and 15 components incl. Alpine 3.24.3 with 32 packages, virglrenderer 1.3.0, libghostty-vt 1.1.0, Zig 0.17.0, JetBrains Mono 2.304, SQLite 3.53.2) paired with 18 license texts and font provenance in `android/licenses/`. `fonts.md` records original font hashes and runtime condensation while preserving natural CJK fallback. `scripts/release-sources` requires clean tracked git state and archives Appine source, `cargo vendor --locked`, `virglrenderer`, `libghostty-vt` + deps, and Alpine 3.24.3 GPL/LGPL sources (SHA-512 verified against `APKBUILD`).
 
 ### Signed fork distribution
 

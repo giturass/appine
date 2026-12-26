@@ -1,67 +1,42 @@
 # Terminal fonts
 
-The bundled normal-width Iosevka Term 34.9.2 fonts are Unicode-preserving subsets
-of the [official release](https://github.com/be5invis/Iosevka/releases/tag/v34.9.2).
-[IosevkaTerm-OFL.txt](IosevkaTerm-OFL.txt) copies the release's OFL 1.1 license;
-the copyright notice declares no Reserved Font Name. Font names remain unchanged.
-
-Source archive:
-`https://github.com/be5invis/Iosevka/releases/download/v34.9.2/PkgTTF-IosevkaTerm-34.9.2.zip`
-
-Archive SHA-256:
-`5a11f4194706b48545d4cf65bd0a44607a052bacb6bb7320cbb4311b9051de08`
-
-| Original font | Bytes | SHA-256 |
-| --- | ---: | --- |
-| `IosevkaTerm-Regular.ttf` | 11,735,360 | `e053b942c17495a8776ea9260085c282f29e4717e32ca153f7ae3eb817c01607` |
-| `IosevkaTerm-Bold.ttf` | 11,804,780 | `97e5ddf86914c0ce8c2815f16b9645873bf70305a9bde8c5a578a1fb2a2509e7` |
-| `IosevkaTerm-Italic.ttf` | 12,294,032 | `e180a4601dd1f36e7ff0a03d811f02c4f1c3f4a2f6a0f904253e30d98f9e7172` |
-| `IosevkaTerm-BoldItalic.ttf` | 12,362,088 | `bddc88a290747af1ae1bae80243c06d0a510f3a746aa677ebb848f2d887caf77` |
+The bundled upright and italic variable fonts are JetBrains Mono 2.304 from the
+[JetBrains Mono project](https://github.com/JetBrains/JetBrainsMono).
+[JetBrainsMono-OFL.txt](JetBrainsMono-OFL.txt) preserves its OFL 1.1 license and
+copyright notice. The font binaries are unchanged from the original Appine assets.
 
 | Bundled font in `app/src/main/assets/fonts/` | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `IosevkaTerm-Regular.ttf` | 1,374,760 | `715d1e1352048b8bf06c940b9492bd60b1d20e4df53f44e73feea854cbbe464e` |
-| `IosevkaTerm-Bold.ttf` | 1,382,096 | `2a9ea9b4be0b090979015d53aa51b43058085a6071a6fa41121d9540eb46e367` |
-| `IosevkaTerm-Italic.ttf` | 1,457,312 | `34028af4712c5f3e3e8515aa748c2b94a78ed832c2c6bc1fedc044ef306094dc` |
-| `IosevkaTerm-BoldItalic.ttf` | 1,461,516 | `bf6326f6034bdb68511fefbb7023d6011198eaab73c97cf0c54c5175cc22f261` |
+| `JetBrainsMono.ttf` | 303,144 | `662a196d58f1183bf2d77428b6d5283fe3f45161ab021bea4036bc98e5cac016` |
+| `JetBrainsMono-Italic.ttf` | 308,888 | `f115aaa12113718c02ce72864fe6823b87241bc23d3e44cf1220155f861063f2` |
 
 ## Reproduction
 
-Run from the repository root with Python 3, curl and unzip. FontTools 4.69.1
-removes unused stylistic alternates and optional ligatures while retaining all
-Unicode codepoints, variation mappings, hinting, composition and mark positioning.
-`--notdef-outline` also preserves encoded glyphs that reference `.notdef`.
+The exact binaries and license are preserved in Appine commit
+`b38d29cc0cbe94af3afcce309cc90184eaa08eec`. Run from the repository root:
 
 ```sh
-font_work=$(mktemp -d)
-python3 -m venv "$font_work/venv"
-"$font_work/venv/bin/pip" install fonttools==4.69.1
-curl -fL 'https://github.com/be5invis/Iosevka/releases/download/v34.9.2/PkgTTF-IosevkaTerm-34.9.2.zip' -o "$font_work/source.zip"
-(cd "$font_work" && sha256sum -c -) <<'SHA256'
-5a11f4194706b48545d4cf65bd0a44607a052bacb6bb7320cbb4311b9051de08  source.zip
-SHA256
-unzip -j "$font_work/source.zip" 'IosevkaTerm-Regular.ttf' 'IosevkaTerm-Bold.ttf' 'IosevkaTerm-Italic.ttf' 'IosevkaTerm-BoldItalic.ttf' -d "$font_work"
-for style in Regular Bold Italic BoldItalic; do
-    "$font_work/venv/bin/pyftsubset" "$font_work/IosevkaTerm-$style.ttf" \
-        --unicodes='*' --notdef-outline --hinting \
-        --layout-features=ccmp,locl,mark,mkmk,kern,rlig \
-        --name-IDs='*' --name-languages='*' --no-recalc-timestamp \
-        --output-file="android/app/src/main/assets/fonts/IosevkaTerm-$style.ttf"
-done
+git show b38d29cc0cbe94af3afcce309cc90184eaa08eec:android/app/src/main/assets/fonts/JetBrainsMono.ttf > android/app/src/main/assets/fonts/JetBrainsMono.ttf
+git show b38d29cc0cbe94af3afcce309cc90184eaa08eec:android/app/src/main/assets/fonts/JetBrainsMono-Italic.ttf > android/app/src/main/assets/fonts/JetBrainsMono-Italic.ttf
+git show b38d29cc0cbe94af3afcce309cc90184eaa08eec:android/licenses/JetBrainsMono-OFL.txt > android/licenses/JetBrainsMono-OFL.txt
+sha256sum android/app/src/main/assets/fonts/JetBrainsMono*.ttf
 ```
 
-## Verification and metrics
+## Metrics and rendering
 
-Each font retains all 7,762 base Unicode codepoints and the U+0030/U+FE00 variation
-mapping. Every encoded glyph's outline, hinting and advance matches the original.
-The remaining layout features are GSUB `ccmp`/`locl` and GPOS `mark`/`mkmk`.
-All 95 printable ASCII codepoints advance 500 units in a 1,000-unit em; no `fvar`
-table is present. Iosevka supplies Latin/Greek/Cyrillic and symbols; Android supplies
-CJK fallback glyphs.
+Both fonts encode 1,363 Unicode codepoints and use a 1,000-unit em. All 95
+printable ASCII codepoints advance 600 units. Their `wght` axis ranges from 100
+to 800, with a default weight of 400; the renderer selects 400 and 700 for normal
+and bold. Their hhea ascent/descent are 1.020/-0.300 em, with no line gap.
+Android supplies the CJK fallback glyphs.
 
-The source hhea ascent/descent are 0.965/-0.215 em (0.070 em line gap), and OS/2
-Typo ascent/descent are 0.965/-0.285 em. FreeType inspection of Android Noto Sans
-CJK JP found U+6C34 at 1.000 em advance with ink from -0.081 to 0.838 em; the
-local OEM SC fallback advances 0.994 em, with ink from -0.113 to 0.798 em for
-U+6C49. These fit the primary baseline without glyph enlargement. This measurement
-does not verify Android rasterization, device fallback selection or pixel rounding.
+JetBrains Mono's natural 0.6-em cells leave 1.2 em for a two-cell CJK glyph whose
+natural advance is one em. The renderer instead uses half-em cells and condenses
+single-cell JetBrains Mono text horizontally to 5/6 of its natural width. The
+vertical outlines and text size remain unchanged. CJK fallback text uses an
+unscaled paint at the same text size, preserving its natural width and height.
+Glyph fitting only shrinks overflow; it never enlarges glyphs to fill cells.
+
+This is a rendering adjustment, so the original outlines, font tables, coverage,
+variation data and license remain intact. Small-size rasterization and vendor CJK
+fallback selection still require device verification.
