@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 2 external-verification residuals)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `Settings.tier` adds Tier 3 native execution gated by `Settings.isTier3Supported()` via `Native.isNativeSupported()`)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: removed the obsolete CJK enlargement preference and service getter/setter)
 
 ## Responsibilities
 
@@ -27,7 +27,7 @@ Root: `TerminalService.kt`, `BrowserBridge.kt`, `LanAddresses.kt`, `Settings.kt`
 | `BackgroundImageTrim`, `PeriodicSaveGate` | LRU queue (`MAX_RETAINED = 2`, `DELAY_MS = 60s`) of left started tabs + trimmed set; minute save deferral (`DEFER_MS = 5s`, max `30s`, while visible tab output `< 1s`). |
 | `BrowserBridge` | Per-kernel `127.0.0.1` `ServerSocket` (backlog 4, UUID token, `/etc/appine/browser`, 8192 B URL cap) serving one client at a time on `appine-browser`. |
 | `LanAddresses` | `ConnectivityManager` non-VPN Wi-Fi/Ethernet sequence (`lanAddresses`, `isUsableLanAddress`, `firstUsableLanIp`): active network first, IPv4 before IPv6, zone stripped. |
-| `Settings`, `Tabs` | Private `"settings"` `SharedPreferences` facade (19 keys) and `files/tabs/` recovery store (`Tab`, `Saved`, `Killed`). |
+| `Settings`, `Tabs` | Private `"settings"` `SharedPreferences` facade (18 keys) and `files/tabs/` recovery store (`Tab`, `Saved`, `Killed`). |
 
 The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, and store reset; start, boot, download, backup, and browser I/O use dedicated threads.
 
@@ -46,7 +46,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 | `login` | `auto` (or `root`/named). `setLogin` updates new tabs, refreshes Files roots, notifies listeners; `clearLogin` clears on replace/import. |
 | `run_policy`, `idle_policy`, `keep_awake` | `sleep`/`busy`/`always` (absent falls back to legacy `keep_awake`: `true -> ALWAYS`, else `SLEEP`). Policy writes clear `keep_awake`; non-`ALWAYS` updates `idle_policy`. |
 | `privacy_mode`, `file_access` | Both off (legacy `system_documents` ignored). Enabling privacy clears `file_access`; `setFileAccess(true)` no-ops while privacy is on. Toggling `file_access` (or `privacyChanged`) revokes grants, clears `Native.setTrackChangedDirs(m, false)` on disable, refreshes roots, and notifies listeners. |
-| `terminal_theme`, `fill_wide`, `cursor_style`, `cursor_blink` | `system`/`dark`/`light`, `false`, `block`/`bar`/`underline`, `true`. `setTerminalTheme`/`onConfigurationChanged` re-theme every session; `setCursorStyle`/`setCursorBlink` update defaults on all sessions. |
+| `terminal_theme`, `cursor_style`, `cursor_blink` | `system`/`dark`/`light`, `block`/`bar`/`underline`, `true`. `setTerminalTheme`/`onConfigurationChanged` re-theme every session; `setCursorStyle`/`setCursorBlink` update defaults on all sessions. |
 | `volume_keys_switch_tabs`, `show_tab_list`, `english_keyboard` | `true`, `true`, `false`. Persisted via setters with `settingsChanged()`. |
 | `display_direct_touch`, `display_scale` | `false`, `0f` (`Auto`; presets `0f, 1.0f, 1.25f, 1.5f, 2.0f`). Written directly by `DisplayActivity`, bypassing `TerminalService`. |
 

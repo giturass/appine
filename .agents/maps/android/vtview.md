@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 2 partial corrected, 1 device-test residual)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored frame background callbacks while retaining renderer and resize guards)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: removed CJK enlargement state and setter and uses the renderer’s natural font sizing)
 
 ## Responsibilities
 
@@ -13,14 +13,14 @@ Owns `VtKeys` and the non-gesture/non-scrolling lifecycle, grid sizing, frame ap
 
 ## Key types
 
-- `VtView` (`VtView.kt`) — terminal `View` holding `VtScreen`, `VtImages`, `VtRenderer`, `session`/`tab`, `fontPx` (default 12 dp, clamped 6–32 dp), `fillWide`, `englishKeyboard`, `full`/`hasFrame`, `ResizePreview.{Hardware,Software}` (`resizePreviewUntil`), timers (`blinkTick`, `passwordCheck`, `animationTick`, `lastBell`), `Connection`/`imeConnection`/`preedit`/`monitorCursor`/`cursorAnchorTick`, `windowFocused`/`focusedSession`, `pasteQuestion`, and search/match-mark state.
+- `VtView` (`VtView.kt`) — terminal `View` holding `VtScreen`, `VtImages`, `VtRenderer`, `session`/`tab`, `fontPx` (default 12 dp, clamped 6–32 dp), `englishKeyboard`, `full`/`hasFrame`, `ResizePreview.{Hardware,Software}` (`resizePreviewUntil`), timers (`blinkTick`, `passwordCheck`, `animationTick`, `lastBell`), `Connection`/`imeConnection`/`preedit`/`monitorCursor`/`cursorAnchorTick`, `windowFocused`/`focusedSession`, `pasteQuestion`, and search/match-mark state.
 - `VtView.Host` — activity bridge: `onGrid`, `onInput`, `onFocus` (defaults to `onInput`), `onZoom`, `ctrl`/`alt`/`shift`, `modifiersUsed`, `onLink` (`android/vtgestures`), `onSearchCount`.
 - `VtView.Connection` — `BaseInputConnection` maintaining `sent` (`StringBuilder` mirroring committed `editable` prefix before composing span), `pendingDeletes`, and `batchDepth`.
 - `VtKeys` (`VtKeys.kt`) — stateless Android `KeyEvent.KEYCODE_*` -> `GhosttyKey` (`of`, returning 0 unmapped), `ACTION_*`, `MOD_*`, `isModifier`, `mods`.
 
 ## Public entry points
 
-- Kotlin: `VtView(context, host)`, `session`, `altScreen`, `attach`, `onStarted`, `setFontSize`, `setFillWide`, `setEnglishKeyboard`, `press`, `type`, `search`, `searchStep`, `endSearch`, `jumpToPrompt`, `bell`, standard `View` overrides (`onSizeChanged`, `onDraw`, `computeVerticalScroll*`, focus/visibility/key/IME overrides), and `VtKeys`.
+- Kotlin: `VtView(context, host)`, `session`, `altScreen`, `attach`, `onStarted`, `setFontSize`, `setEnglishKeyboard`, `press`, `type`, `search`, `searchStep`, `endSearch`, `jumpToPrompt`, `bell`, standard `View` overrides (`onSizeChanged`, `onDraw`, `computeVerticalScroll*`, focus/visibility/key/IME overrides), and `VtKeys`.
 - C (`hosts/android/src/vt.c` via `vt.rs`/`VtNative`): `appine_vt_key`, `appine_vt_paste`, `appine_vt_focus`, `appine_vt_search`, `appine_vt_search_select`, `appine_vt_search_rows`, `appine_vt_search_end`.
 
 ## Data flow / lifecycle

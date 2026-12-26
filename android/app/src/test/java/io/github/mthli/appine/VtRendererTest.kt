@@ -60,7 +60,7 @@ class VtRendererTest {
         assertEquals(0f, cache.getOrPut(0, 0x200B) { zeroMeasures++; 99f }, 0f)
         assertEquals(1, zeroMeasures)
 
-        // Clearing invalidates all entries (used on font / wide-scale changes).
+        // Clearing invalidates all entries on font changes.
         cache.clear()
         assertEquals(0, cache.size)
         val remeasured = cache.getOrPut(2, 0x6C34) {
@@ -145,16 +145,19 @@ class VtRendererTest {
     }
 
     @Test
-    fun computeGlyphScaleEnlargesWideAndShrinksOverflow() {
-        assertEquals(1f, VtRenderer.computeGlyphScale(10f, span = 1, w = 10, wideScale = 1.2f), 0f)
-        assertEquals(1.2f, VtRenderer.computeGlyphScale(16f, span = 2, w = 20, wideScale = 1.2f), 0f)
+    fun glyphsKeepNaturalSizeAndOnlyShrinkOverflow() {
+        // Narrow characters, CJK fallback, and short emoji clusters are never enlarged.
+        for (advance in floatArrayOf(0f, 8f, 16f, 20f, 20.5f)) {
+            assertEquals(1f, VtRenderer.computeGlyphScale(advance, w = 20), 0f)
+        }
         // Overflow past w + 0.5f shrinks evenly to w / advance.
-        assertEquals(20f / 25f, VtRenderer.computeGlyphScale(25f, span = 2, w = 20, wideScale = 1.2f), 1e-6f)
-        assertEquals(10f / 14f, VtRenderer.computeGlyphScale(14f, span = 1, w = 10, wideScale = 1.2f), 1e-6f)
+        assertEquals(20f / 20.51f, VtRenderer.computeGlyphScale(20.51f, w = 20), 1e-6f)
+        assertEquals(20f / 25f, VtRenderer.computeGlyphScale(25f, w = 20), 1e-6f)
+        assertEquals(10f / 14f, VtRenderer.computeGlyphScale(14f, w = 10), 1e-6f)
 
         // Batched canvas scale around (0, midY) with x = l / s maps every point identically to
         // per-glyph scale around (l, midY) with x = l.
-        val s = 1.2f
+        val s = 0.8f
         val l = 137.5f
         val dx = 11.25f
         val perGlyphX = l + s * ((l + dx) - l)

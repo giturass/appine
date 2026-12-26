@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 17 claims independently verified — 14 confirmed, 3 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored Material controls and frame-colored chrome while retaining themes, GUI and backup flows)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: removed activity propagation of the obsolete CJK enlargement preference)
 
 ## Responsibilities
 
@@ -39,7 +39,7 @@ Owned Kotlin sources under `android/app/src/main/java/io/github/mthli/appine/`: 
 - `onConfigurationChanged`, `onStart`, `onResume`, and `onSettingsChanged` check `Settings.needsThemeRecreation` (recreating only when the stored theme choice changes or `THEME_SYSTEM` observes a flipped night bit). Locale, density, and font scale use normal recreation.
 - `onCreate` applies `DynamicColors.applyToActivityIfAvailable` before `super.onCreate`, records `appliedTheme` and `appliedLight`, registers the Back callbacks, initializes notification permission and `keepScreenOn`, migrates integer `font_size` pixels to float `font_size_dp` at current density (default `12f`), and builds `TerminalLayout`. After `setContentView`, `updateTerminalBackground(terminalBackground())` initializes the root and control backgrounds and status/navigation icon contrast; `VtView.Host.onBackgroundColor` follows accepted frame background changes. Transparent system bars show that root background. Theme/configuration guards and service binding remain independent.
 - `EXTRA_TAB` is read only when `savedInstanceState == null` and `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` is clear; `onNewIntent` replaces the intent, updates `requestedTab`, and calls `showRequestedTab()`.
-- `onStart` checks theme recreation first (returning before binding so `bound` guards `unbindService`), runs `onSettingsChanged()` (`fillWide`, `englishKeyboard` on both `VtView` and `SearchBarView`, `showTabList`), calls `startForegroundService`, and binds `TerminalService` with `BIND_AUTO_CREATE`.
+- `onStart` checks theme recreation first (returning before binding so `bound` guards `unbindService`), runs `onSettingsChanged()` (`englishKeyboard` on both `VtView` and `SearchBarView`, `showTabList`), calls `startForegroundService`, and binds `TerminalService` with `BIND_AUTO_CREATE`.
 - `onServiceConnected` records `service`, registers the listener, replays `onMachineReady` (if `machine != 0` or `startError != null`) or `onProgress`, sets `tabBar.setDisplayVisible(s.displayWindowCount > 0)`, and runs `onNotice()`. Progress and start errors hide `VtView` and show `statusBox`; readiness shows `VtView` and selects a session. Unlocked `onNotice` displays a long toast when `notice.toast` is true or a `showPrivate` alert dialog otherwise.
 - `onResume` refreshes prompts and posts `deliverClipboardRead()`. `onPause` clears `shortcutKeys`, closes the tab list, and in privacy mode cancels `toast` and denies any open clipboard question. `onStop` dismisses `portMappingsDialog` and any clipboard question, unregisters, unbinds if `bound`, and clears `service`. `onDestroy` detaches `layout.screen.attach(null)`.
 

@@ -110,7 +110,7 @@ class TerminalResizeTest {
 
     @Test fun queuedFullFrameStillPreservesPaintedContent() = withView {
         val before = draw()
-        view.setFillWide(false)
+        VtView::class.java.getDeclaredField("full").apply { isAccessible = true }.setBoolean(view, true)
         view.layout(0, 0, 480, 400)
         assertTrue("A full-frame request must not discard the painted preview", previewMatches(before))
     }

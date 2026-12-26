@@ -9,7 +9,8 @@ The Gradle project for the Android shell. For deeper architecture details, see t
   foreground service that owns the guest kernel, terminal sessions, and optional Wayland display
   session. `MainActivity` presents terminal tabs with Material 3 controls, search, and extra keys,
   rendering via `VtView` (`libghostty-vt` linked into `libappine.so` through `hosts/android/src/vt.c`
-  and `vt.rs`) and the bundled JetBrains Mono font. When **Settings → Debugging → Graphical display**
+  and `vt.rs`) and bundled Iosevka Term fonts with natural half-em Latin advances for CJK alignment.
+  When **Settings → Debugging → Graphical display**
   is enabled, `DisplayActivity` hosts guest Wayland and rootful `Xwayland` (`appine-x11`)
   windows on a fullscreen `SurfaceView` with virtual touchpad/direct touch, hardware mouse/keyboard,
   dual-track IME (`zwp_text_input_v3` + keyboard fallback), foreground clipboard sync, multi-window
@@ -193,7 +194,7 @@ Keep notices in the same change as dependency updates:
 
 - **Appine**: includes the repository's `LICENSE`, copyright, warranty, and source link.
 - **Upstream component notices**: Fuchsia, virglrenderer, libghostty-vt and its linked components,
-  musl (guest browser launcher), and JetBrains Mono retain their original notices; `licenses/`
+  musl (guest browser launcher), and Iosevka Term retain their original notices; `licenses/`
   keeps the upstream source copies for comparison.
 - **Rust crates and SQLite**: cover the normal dependencies reachable from `appine-android` on
   `aarch64-linux-android`, excluding workspace members, build dependencies, and proc-macros. Record

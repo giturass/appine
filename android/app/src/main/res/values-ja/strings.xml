@@ -229,9 +229,6 @@
     <string name="theme_dark">ダーク</string>
     <string name="theme_light">ライト</string>
 
-    <string name="settings_fill_wide">CJK文字を拡大</string>
-    <string name="fill_wide_on">縦横比を保って2セル幅に拡大</string>
-    <string name="fill_wide_off">元のサイズで2セル内の中央に表示</string>
 
     <string name="settings_cursor_style">カーソルの形</string>
     <string name="cursor_block">ブロック</string>

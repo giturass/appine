@@ -33,7 +33,6 @@ internal object Settings {
     private const val KEY_IDLE_POLICY = "idle_policy"
     private const val KEY_FILE_ACCESS = "file_access"
     private const val KEY_PRIVACY_MODE = "privacy_mode"
-    private const val KEY_FILL_WIDE = "fill_wide"
     private const val KEY_CURSOR_STYLE = "cursor_style"
     private const val KEY_CURSOR_BLINK = "cursor_blink"
     private const val KEY_VOLUME_KEYS_SWITCH_TABS = "volume_keys_switch_tabs"
@@ -207,14 +206,6 @@ internal object Settings {
     }
 
     fun setFileAccess(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_FILE_ACCESS, on) }
-
-    /**
-     * Whether the terminal enlarges CJK characters to fill their two cells (a switch in Settings,
-     * off by default, the android/vtview map); [MainActivity] reads it whenever it starts.
-     */
-    fun fillWide(context: Context): Boolean = prefs(context).getBoolean(KEY_FILL_WIDE, false)
-
-    fun setFillWide(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_FILL_WIDE, on) }
 
     /**
      * The cursor's default shape, as Ghostty's cursor-style (a choice in Settings): a block by

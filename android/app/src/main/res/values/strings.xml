@@ -232,9 +232,6 @@
     <string name="theme_dark">Dark</string>
     <string name="theme_light">Light</string>
 
-    <string name="settings_fill_wide">Enlarge CJK characters</string>
-    <string name="fill_wide_on">Scale proportionally to fill two cells</string>
-    <string name="fill_wide_off">Original size, centred in two cells</string>
 
     <string name="settings_cursor_style">Cursor shape</string>
     <string name="cursor_block">Block</string>

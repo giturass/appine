@@ -229,9 +229,6 @@
     <string name="theme_dark">어둡게</string>
     <string name="theme_light">밝게</string>
 
-    <string name="settings_fill_wide">한중일 문자 확대</string>
-    <string name="fill_wide_on">비율을 유지하며 두 칸 너비로 확대</string>
-    <string name="fill_wide_off">원래 크기로 두 칸 가운데에 표시</string>
 
     <string name="settings_cursor_style">커서 모양</string>
     <string name="cursor_block">블록</string>

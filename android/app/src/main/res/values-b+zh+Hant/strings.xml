@@ -229,9 +229,6 @@
     <string name="theme_dark">深色</string>
     <string name="theme_light">淺色</string>
 
-    <string name="settings_fill_wide">放大中日韓文字</string>
-    <string name="fill_wide_on">等比例放大至兩格寬</string>
-    <string name="fill_wide_off">原始大小，置中於兩格內</string>
 
     <string name="settings_cursor_style">游標形狀</string>
     <string name="cursor_block">方塊</string>

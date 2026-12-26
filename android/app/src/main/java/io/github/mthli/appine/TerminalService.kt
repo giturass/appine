@@ -1657,8 +1657,6 @@ class TerminalService : Service() {
         settingsChanged()
     }
 
-    val fillWide: Boolean get() = Settings.fillWide(this)
-
     val terminalTheme: String get() = Settings.terminalTheme(this)
 
     /** The terminal theme was changed in Settings: record it and give every tab the new mode. */
@@ -1668,11 +1666,6 @@ class TerminalService : Service() {
         Settings.setTerminalTheme(this, next)
         val light = lightTheme()
         sessions.forEach { it.setTheme(light) }
-        settingsChanged()
-    }
-
-    fun setFillWide(on: Boolean) {
-        Settings.setFillWide(this, on)
         settingsChanged()
     }
 

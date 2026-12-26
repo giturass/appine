@@ -163,7 +163,6 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private lateinit var runPolicy: ListPreference
     private lateinit var fileAccess: SwitchPreferenceCompat
     private lateinit var privacy: SwitchPreferenceCompat
-    private lateinit var fillWide: SwitchPreferenceCompat
     private lateinit var terminalTheme: ListPreference
     private lateinit var cursorStyle: ListPreference
     private lateinit var cursorBlink: SwitchPreferenceCompat
@@ -265,7 +264,6 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
                 false
             }
         }
-        fillWide = toggle(R.string.settings_fill_wide, TerminalService::setFillWide)
         terminalTheme = choice(R.string.settings_theme) { s, value -> s.setTerminalTheme(value) }.apply {
             entries = THEME_LABELS.map { getString(it) }.toTypedArray()
             entryValues = THEME_VALUES
@@ -292,7 +290,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
         group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
         group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, sharedStorage, fileAccess)
-        group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
+        group(R.string.settings_group_terminal, terminalTheme, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
         group(R.string.settings_group_debug, tier, gui, gpu, gpuDmabuf, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
         render()
@@ -483,7 +481,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             R.string.settings_run_policy -> R.drawable.ic_settings_run
             R.string.settings_privacy, R.string.settings_privacy_policy -> R.drawable.ic_lock
             R.string.settings_shared_storage, R.string.settings_file_access -> R.drawable.ic_settings_storage
-            R.string.settings_theme, R.string.settings_fill_wide, R.string.settings_english_keyboard -> R.drawable.ic_notification
+            R.string.settings_theme, R.string.settings_english_keyboard -> R.drawable.ic_notification
             R.string.settings_cursor_style, R.string.settings_cursor_blink -> R.drawable.ic_settings_cursor
             R.string.settings_show_tab_list -> R.drawable.ic_settings_tabs
             R.string.settings_volume_keys -> R.drawable.ic_settings_volume
@@ -645,7 +643,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         val s = service
         if (s == null) {
             for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, gpuDmabuf, gui, runPolicy, fileAccess, privacy,
-                terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
+                terminalTheme, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
             return
         }
         val running = s.machine != 0L
@@ -690,7 +688,6 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         val privacyEnabled = Settings.privacyMode(requireContext())
         privacy.set(getString(R.string.privacy_summary), true, privacyEnabled)
         fileAccess.set(getString(if (privacyEnabled) R.string.privacy_file_access else R.string.file_access_summary), !privacyEnabled, s.fileAccess)
-        fillWide.set(getString(if (s.fillWide) R.string.fill_wide_on else R.string.fill_wide_off), true, s.fillWide)
         terminalTheme.value = s.terminalTheme
         terminalTheme.set(getString(THEME_LABELS[THEME_VALUES.indexOf(s.terminalTheme).coerceAtLeast(0)]), true)
         cursorStyle.value = s.cursorStyle.toString()

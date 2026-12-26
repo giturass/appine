@@ -56,7 +56,7 @@ import kotlin.math.roundToInt
 /**
  * The terminal view on libghostty-vt (the android/vtview map; gestures, scrolling, selection and
  * links in the android/vtgestures map): draws the [VtSession] attached to
- * it with JetBrains Mono on a fixed cell grid. Sessions belong to [TerminalService] and keep
+ * it with the terminal font on a fixed cell grid. Sessions belong to [TerminalService] and keep
  * parsing output while no view shows them; [attach] switches the view to another tab.
  *
  * Each frame ([VtNative.frame], read as a [VtFrame]) takes the rows that changed into a mirror of
@@ -146,9 +146,6 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
 
     /** The font size in pixels; [MainActivity] keeps it across starts. */
     private var fontPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 12f, resources.displayMetrics)
-
-    /** Whether glyphs in wide cells are enlarged to fill them ([setFillWide]). */
-    private var fillWide = true
 
     // The grid and the size of its cells
     private val cols: Int get() = screen.cols
@@ -432,7 +429,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         isVerticalScrollBarEnabled = true
         isScrollbarFadingEnabled = true
         verticalScrollbarThumbDrawable = context.themeDrawable(android.R.attr.scrollbarThumbVertical)
-        renderer.setFont(fontPx, fillWide)
+        renderer.setFont(fontPx)
         // Before a frame arrives, the screen's defaults match the theme's terminal colours
         screen.defaultFg = context.getColor(R.color.terminal_foreground)
         screen.defaultBg = context.getColor(R.color.terminal_background)
@@ -659,18 +656,8 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         if (size == fontPx) return
         clearResizePreview()
         fontPx = size
-        renderer.setFont(fontPx, fillWide)
+        renderer.setFont(fontPx)
         regrid()
-    }
-
-    /** Enlarges glyphs in wide cells to fill them, or draws them at their size (the setting). */
-    fun setFillWide(on: Boolean) {
-        if (on == fillWide) return
-        clearResizePreview()
-        fillWide = on
-        renderer.setFont(fontPx, fillWide)
-        full = true
-        invalidate()
     }
 
     private fun zoom(step: Int) {

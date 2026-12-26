@@ -402,7 +402,6 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     /** Settings changed while this activity is visible too (split screen). */
     override fun onSettingsChanged() {
         if (recreateIfThemeChanged()) return
-        layout.screen.setFillWide(Settings.fillWide(this))
         val englishKeyboard = Settings.englishKeyboard(this)
         layout.screen.setEnglishKeyboard(englishKeyboard)
         layout.searchBar.setEnglishKeyboard(englishKeyboard)

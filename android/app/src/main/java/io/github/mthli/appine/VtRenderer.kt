@@ -14,15 +14,15 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * How [VtView] draws its [VtScreen] (the android/vtrender map): with JetBrains Mono on a fixed cell
+ * How [VtView] draws its [VtScreen] (the android/vtrender map): with Iosevka Term on a fixed cell
  * grid, each row a frame brings recorded into a per-row hardware [RenderNode] display list (one per
  * grid row plus the overscan row, with direct software [Canvas] fallback when hardware acceleration
  * is unavailable), and the cursor and the input method's composing text drawn over it.
  *
  * Glyphs are placed cell by cell: runs of ASCII share one draw call (the font size is chosen so
  * their advance is exactly one cell), every other glyph is centred in its one or two cells,
- * enlarged evenly to fill two cells when it is wide (the setting, for CJK fallback glyphs narrower
- * than two cells) or shrunk evenly when it is wider, never stretched. Box drawing, block elements
+ * at its natural size, or shrunk evenly when it is wider, never enlarged or stretched.
+ * Half-em Latin advances leave exactly one em for two-cell CJK fallback glyphs. Box drawing, block elements
  * and the Powerline triangles are drawn as shapes ([VtGlyphs]). Images programs show
  * ([VtImages]) are painted into the rows they reach, below the backgrounds, below the text or above
  * it as the frame places them.
@@ -33,10 +33,10 @@ internal class VtRenderer(
     private val images: VtImages,
 ) {
     private val paints = arrayOf(
-        textPaint(font("fonts/JetBrainsMono.ttf", 400)),
-        textPaint(font("fonts/JetBrainsMono.ttf", 700)),
-        textPaint(font("fonts/JetBrainsMono-Italic.ttf", 400)),
-        textPaint(font("fonts/JetBrainsMono-Italic.ttf", 700)),
+        textPaint(font("fonts/IosevkaTerm-Regular.ttf")),
+        textPaint(font("fonts/IosevkaTerm-Bold.ttf")),
+        textPaint(font("fonts/IosevkaTerm-Italic.ttf")),
+        textPaint(font("fonts/IosevkaTerm-BoldItalic.ttf")),
     )
     private val fill = Paint()
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -59,14 +59,6 @@ internal class VtRenderer(
     private var dotted = DashPathEffect(floatArrayOf(1f, 1f), 0f)
     private var dashed = DashPathEffect(floatArrayOf(3f, 2f), 0f)
 
-    /**
-     * How much glyphs in wide cells are enlarged: so that an ideograph's advance fills two cells
-     * when the setting asks for it ([setFont]), else 1. The system's CJK fallback draws ideographs
-     * one em wide, short of two cells of JetBrains Mono (1.2 em), which leaves wide gaps between
-     * them; measured, so a font with its own ideographs two cells wide gets 1.
-     */
-    private var wideScale = 1f
-
     /** Advances of single codepoints, per paint (unboxed open-addressed cache). */
     private val widths = GlyphWidthCache()
 
@@ -86,8 +78,7 @@ internal class VtRenderer(
     private var runDecor = 0
     private var activeScale = 1f
 
-    private fun font(path: String, weight: Int): Typeface =
-        Typeface.Builder(context.assets, path).setFontVariationSettings("'wght' $weight").build()
+    private fun font(path: String): Typeface = Typeface.Builder(context.assets, path).build()
 
     private fun textPaint(typeface: Typeface) =
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
@@ -99,9 +90,9 @@ internal class VtRenderer(
     /**
      * Cell size for a font of [px] pixels: the width is the font's advance rounded to whole pixels,
      * and the text size is then adjusted so the advance is exactly that width (ASCII runs stay on
-     * the grid). With [fillWide], glyphs in wide cells are enlarged to fill them.
+     * the grid). The half-em font advance naturally pairs with one-em CJK fallback glyphs.
      */
-    fun setFont(px: Float, fillWide: Boolean) {
+    fun setFont(px: Float) {
         for (p in paints) p.textSize = px
         val advance = paints[0].measureText("M")
         cellWidth = max(1, advance.roundToInt())
@@ -117,9 +108,8 @@ internal class VtRenderer(
         dotted = DashPathEffect(floatArrayOf(light.toFloat(), light.toFloat()), 0f)
         dashed = DashPathEffect(floatArrayOf(light * 3f, light * 2f), 0f)
         stroke.strokeWidth = light.toFloat()
-        val ideograph = paints[0].measureText("水")
-        wideScale = if (fillWide && ideograph > 0f) max(1f, 2 * cellWidth / ideograph) else 1f
         widths.clear()
+        invalidateRows()
     }
 
     /**
@@ -361,8 +351,8 @@ internal class VtRenderer(
     }
 
     /**
-     * One cell's glyph, centred in its [span] cells: a wide one enlarged by [wideScale], and any
-     * shrunk evenly to fit them. May leave a batched canvas scale active in [activeScale]; callers
+     * One cell's glyph, centred in its [span] cells at natural size, shrinking only overflow.
+     * May leave a batched canvas scale active in [activeScale]; callers
      * must call [endScale] before unscaled drawing or leaving the row/clip.
      */
     private fun drawGlyph(c: Canvas, i: Int, x: Int, span: Int, top: Int, color: Int, paintIdx: Int) {
@@ -387,7 +377,7 @@ internal class VtRenderer(
             widths.getOrPut(paintIdx, code) { paint.measureText(glyphChars, 0, charCount) }
         }
         paint.color = color
-        val s = computeGlyphScale(advance, span, w, wideScale)
+        val s = computeGlyphScale(advance, w)
         val l = left + (w - advance * s) / 2f
         val baselineY = (top + baseline).toFloat()
         setScale(c, s, top + cellHeight / 2f)
@@ -579,14 +569,10 @@ internal class VtRenderer(
 
         /**
          * Uniform scale factor for a glyph of measured [advance] in a cell span of [w] pixels:
-         * wide cells enlarge by [wideScale], and any glyph wider than [w] + 0.5 px shrinks evenly
-         * to fit.
+         * preserve its natural size, shrinking only advances wider than [w] + 0.5 px.
          */
-        fun computeGlyphScale(advance: Float, span: Int, w: Int, wideScale: Float): Float {
-            var s = if (span == 2) wideScale else 1f
-            if (advance * s > w + 0.5f) s = w / advance
-            return s
-        }
+        fun computeGlyphScale(advance: Float, w: Int): Float =
+            if (advance > w + 0.5f) w / advance else 1f
 
         /**
          * Encodes [codepoint] into [dst] without allocating a [String], returning the UTF-16
