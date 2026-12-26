@@ -12,22 +12,31 @@
 //!   `wl_shm` buffers stay alive for instant redraw on reattach or rotation.
 //! - [`DisplayBackend::shutdown`] stops the render thread and shuts down the compositor completely
 //!   off the kernel BKL.
+//! - `wp_presentation_feedback` is answered after `eglSwapBuffers` of the VSync frame that contains
+//!   the committed content (`presented`, host `CLOCK_MONOTONIC`), and `discarded` whenever no surface
+//!   is attached (display hidden, in the background or locked).
+//! - Guest dma-buf layers exist only with the GPU's dma-buf switch on; [`import`] shows them.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use appine_kernel::display::{DisplayBackend, DisplayConnection};
 use appine_kernel::errno::Errno;
 use appine_wayland::{
-    Compositor, DisplaySink, FRect, OutputConfig, Rect, SceneLayer, SceneSnapshot, ShmError,
-    WindowSummary,
+    Compositor, DisplaySink, DmabufPlatform, FRect, OutputConfig, PresentTime, Rect, SceneLayer,
+    SceneSnapshot, ShmError, SurfaceBuffer, WindowSummary,
 };
 use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
+
+mod import;
+mod surface_reattach;
+mod vsync_phase;
 
 // ---- NDK ANativeWindow, EGL 1.4, and GLES 3.0 FFI ----
 
@@ -186,6 +195,7 @@ unsafe extern "C" {
     fn glDeleteShader(shader: GLuint);
     fn glCreateProgram() -> GLuint;
     fn glAttachShader(program: GLuint, shader: GLuint);
+    fn glBindAttribLocation(program: GLuint, index: GLuint, name: *const GLchar);
     fn glLinkProgram(program: GLuint);
     fn glGetProgramiv(program: GLuint, pname: GLenum, params: *mut GLint);
     fn glGetProgramInfoLog(
@@ -313,12 +323,29 @@ pub fn compute_output_config(
 
 // ---- Shared state & DisplaySink bridge ----
 
+fn normalize_refresh_mhz(refresh_mhz: i32) -> Option<u32> {
+    (refresh_mhz > 0).then(|| (refresh_mhz as u32).clamp(1_000, 1_000_000))
+}
+
 #[derive(Clone, Copy)]
 struct SurfaceMetrics {
     width_px: i32,
     height_px: i32,
     density: f32,
     scale_override: f32,
+    refresh_mhz: u32,
+}
+
+impl SurfaceMetrics {
+    fn output_config(self) -> OutputConfig {
+        compute_output_config(
+            self.width_px,
+            self.height_px,
+            self.density,
+            self.scale_override,
+        )
+        .with_refresh_mhz(self.refresh_mhz)
+    }
 }
 
 impl Default for SurfaceMetrics {
@@ -328,6 +355,7 @@ impl Default for SurfaceMetrics {
             height_px: 1920,
             density: 2.0,
             scale_override: 0.0,
+            refresh_mhz: OutputConfig::default().refresh_mhz,
         }
     }
 }
@@ -338,19 +366,41 @@ struct PendingAttach {
     height_px: u32,
 }
 
+#[derive(Clone, Copy)]
+struct PendingVsync {
+    timestamp_ms: u32,
+    frame_time_ns: i64,
+    dispatched_at: Instant,
+}
+
 #[derive(Default)]
 struct RenderState {
     pending_attach: Option<PendingAttach>,
-    pending_vsync_ms: Option<u32>,
+    pending_vsync: Option<PendingVsync>,
+    vsync_phase: vsync_phase::VsyncPhaseTracker,
     dirty: bool,
+    pending_activity: bool,
     surface_attached: bool,
     stop: bool,
 }
 
+/// What the render thread does beyond the `wl_shm` path, fixed at machine start.
+#[derive(Clone, Copy)]
+struct RenderOptions {
+    /// The GPU's dma-buf switch is on and a GPU renderer exists: import dma-buf layers.
+    dmabuf: bool,
+    /// Log the frame-path counters: with `dmabuf`, or `debug.appine.display.stats` = 1.
+    stats: bool,
+}
+
 struct DisplayShared {
     vm: Option<JavaVM>,
+    options: RenderOptions,
     listener: Mutex<Option<GlobalRef>>,
     frame_requested: AtomicBool,
+    render_pending: AtomicBool,
+    last_work_duration_ns: AtomicI64,
+    gles_tid: AtomicI32,
     metrics: Mutex<SurfaceMetrics>,
     render: Mutex<RenderState>,
     render_cv: Condvar,
@@ -443,6 +493,7 @@ impl DisplaySink for AndroidDisplaySink {
         let attached = {
             let mut st = lock_unpoisoned(&self.shared.render);
             st.dirty = true;
+            st.pending_activity = true;
             if st.surface_attached && !st.stop {
                 // Wake `appine-gles` immediately so dirty `wl_shm` textures upload before the
                 // next Choreographer VSync instead of stalling post-VSync.
@@ -454,7 +505,11 @@ impl DisplaySink for AndroidDisplaySink {
     }
 
     fn request_vsync(&self) {
-        let attached = lock_unpoisoned(&self.shared.render).surface_attached;
+        let attached = {
+            let mut st = lock_unpoisoned(&self.shared.render);
+            st.pending_activity = true;
+            st.surface_attached
+        };
         self.schedule_vsync(attached);
     }
 
@@ -482,13 +537,31 @@ pub struct AndroidDisplay {
     render_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Whether the Android system property `name` is "1".
+fn property_is_one(name: &CStr) -> bool {
+    let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: the name is NUL-terminated and value holds PROP_VALUE_MAX bytes.
+    let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+    len == 1 && value[0] == b'1' as libc::c_char
+}
+
 impl AndroidDisplay {
-    pub fn new(env: &JNIEnv<'_>) -> Arc<Self> {
+    /// `dmabuf`: the GPU's dma-buf switch is on and the machine has a GPU renderer; then the
+    /// compositor offers `zwp_linux_dmabuf_v1` and the renderer imports its buffers.
+    pub fn new(env: &JNIEnv<'_>, dmabuf: bool) -> Arc<Self> {
         let vm = env.get_java_vm().ok();
+        let options = RenderOptions {
+            dmabuf,
+            stats: dmabuf || property_is_one(c"debug.appine.display.stats"),
+        };
         let shared = Arc::new(DisplayShared {
             vm,
+            options,
             listener: Mutex::new(None),
             frame_requested: AtomicBool::new(false),
+            render_pending: AtomicBool::new(false),
+            last_work_duration_ns: AtomicI64::new(0),
+            gles_tid: AtomicI32::new(0),
             metrics: Mutex::new(SurfaceMetrics::default()),
             render: Mutex::new(RenderState::default()),
             render_cv: Condvar::new(),
@@ -496,7 +569,8 @@ impl AndroidDisplay {
         let sink: Arc<dyn DisplaySink> = Arc::new(AndroidDisplaySink {
             shared: Arc::clone(&shared),
         });
-        let compositor = Compositor::new(OutputConfig::default(), sink);
+        let platform = dmabuf.then(|| Arc::new(import::AhbPlatform) as Arc<dyn DmabufPlatform>);
+        let compositor = Compositor::new_with_dmabuf(OutputConfig::default(), sink, platform);
         Arc::new(Self {
             compositor,
             shared,
@@ -517,6 +591,7 @@ impl AndroidDisplay {
 
     /// Attaches or resizes the Android `Surface`, lazily spawning `appine-gles` on demand and
     /// updating Wayland `wl_output` / `wp_fractional_scale_v1` / `xdg_toplevel.configure`.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_surface(
         &self,
         env: &JNIEnv<'_>,
@@ -525,21 +600,26 @@ impl AndroidDisplay {
         height_px: i32,
         density: f32,
         scale_override: f32,
+        refresh_mhz: i32,
     ) {
         let Some(window) = NativeWindowHandle::from_surface(env, surface) else {
             return;
         };
         let w = width_px.max(1);
         let h = height_px.max(1);
-        {
+        let cfg = {
             let mut m = lock_unpoisoned(&self.shared.metrics);
             m.width_px = w;
             m.height_px = h;
             m.density = density;
             m.scale_override = scale_override;
-        }
-        let cfg = compute_output_config(w, h, density, scale_override);
+            if let Some(mhz) = normalize_refresh_mhz(refresh_mhz) {
+                m.refresh_mhz = mhz;
+            }
+            m.output_config()
+        };
         self.compositor.set_output(cfg);
+        self.compositor.set_presenting(true);
 
         let mut thread_slot = lock_unpoisoned(&self.render_thread);
         {
@@ -550,6 +630,7 @@ impl AndroidDisplay {
                 height_px: h as u32,
             });
             st.dirty = true;
+            st.pending_activity = true;
             st.surface_attached = true;
             st.stop = false;
             self.shared.render_cv.notify_one();
@@ -566,7 +647,10 @@ impl AndroidDisplay {
                     eprintln!("appine-gles: failed to spawn render thread: {e}");
                     let mut st = lock_unpoisoned(&self.shared.render);
                     st.pending_attach = None;
+                    st.pending_activity = false;
                     st.surface_attached = false;
+                    drop(st);
+                    self.compositor.set_presenting(false);
                 }
             }
         }
@@ -581,23 +665,86 @@ impl AndroidDisplay {
     /// Called by Android's `Choreographer.FrameCallback` on each scheduled VSync tick while
     /// `DisplayActivity` is visible and unlocked. Non-blocking.
     pub fn on_vsync(&self, timestamp_ms: i64) {
-        self.shared.frame_requested.store(false, Ordering::Release);
+        let _ = self.on_vsync_inner(timestamp_ms.saturating_mul(1_000_000), false);
+    }
+
+    /// Called by Android's `Choreographer` with exact `CLOCK_MONOTONIC` nanosecond `frame_time_ns`.
+    /// Returns `true` when Choreographer should stay armed directly for the next VSync.
+    pub fn on_vsync_ns(&self, frame_time_ns: i64) -> bool {
+        self.on_vsync_inner(frame_time_ns, true)
+    }
+
+    fn on_vsync_inner(&self, frame_time_ns: i64, allow_keepalive: bool) -> bool {
+        let has_wayland_work = allow_keepalive && self.compositor.has_vsync_work();
         let mut st = lock_unpoisoned(&self.shared.render);
-        if st.surface_attached && !st.stop {
-            st.pending_vsync_ms = Some((timestamp_ms as u64) as u32);
-            self.shared.render_cv.notify_one();
+        if !st.surface_attached || st.stop {
+            st.pending_activity = false;
+            st.vsync_phase.reset_keepalive();
+            self.shared.frame_requested.store(false, Ordering::Release);
+            return false;
         }
+        st.vsync_phase.record_vsync();
+        let had_activity = std::mem::take(&mut st.pending_activity);
+        let render_pending = self.shared.render_pending.load(Ordering::Acquire);
+        let keep_armed = if allow_keepalive {
+            let active = st.dirty || had_activity || render_pending || has_wayland_work;
+            st.vsync_phase.should_keep_armed(active)
+        } else {
+            st.vsync_phase.reset_keepalive();
+            false
+        };
+        self.shared
+            .frame_requested
+            .store(keep_armed, Ordering::Release);
+        st.pending_vsync = Some(PendingVsync {
+            timestamp_ms: ((frame_time_ns.max(0) as u64) / 1_000_000) as u32,
+            frame_time_ns,
+            dispatched_at: Instant::now(),
+        });
+        self.shared.render_cv.notify_one();
+        keep_armed
+    }
+
+    /// Returns the Linux thread IDs (`gettid`) of `appine-gles` and `appine-wayland` for Android
+    /// ADPF `PerformanceHintManager.Session` registration.
+    pub fn perf_thread_ids(&self) -> Vec<i32> {
+        let mut tids = Vec::with_capacity(2);
+        let gles = self.shared.gles_tid.load(Ordering::Acquire);
+        if gles > 0 {
+            tids.push(gles);
+        }
+        if let Some(wl) = self.compositor.worker_tid()
+            && !tids.contains(&wl)
+        {
+            tids.push(wl);
+        }
+        tids
+    }
+
+    /// Drains and returns the latest completed render frame work duration in nanoseconds (`0` when
+    /// no frame completed since the previous query), for Android ADPF reporting.
+    pub fn take_work_duration_ns(&self) -> i64 {
+        self.shared.last_work_duration_ns.swap(0, Ordering::AcqRel)
     }
 
     /// Updates manual scale override (`<= 0.0` = Auto) and reconfigures output & toplevels.
     pub fn set_scale(&self, scale_override: f32) {
-        let m = {
-            let mut guard = lock_unpoisoned(&self.shared.metrics);
-            guard.scale_override = scale_override;
-            *guard
+        let cfg = {
+            let mut m = lock_unpoisoned(&self.shared.metrics);
+            m.scale_override = scale_override;
+            m.output_config()
         };
-        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override);
         self.compositor.set_output(cfg);
+    }
+
+    /// Updates the reported display refresh rate in millihertz (ignoring `<= 0`) and notifies
+    /// connected Wayland clients via `wl_output.mode` + `wl_output.done`.
+    pub fn set_refresh_rate(&self, refresh_mhz: i32) {
+        let Some(mhz) = normalize_refresh_mhz(refresh_mhz) else {
+            return;
+        };
+        lock_unpoisoned(&self.shared.metrics).refresh_mhz = mhz;
+        self.compositor.set_output_refresh_mhz(mhz);
     }
 
     pub fn windows(&self) -> Vec<WindowSummary> {
@@ -613,8 +760,7 @@ impl AndroidDisplay {
     }
 
     fn px_to_logical(&self, x_px: f32, y_px: f32) -> (f64, f64) {
-        let m = *lock_unpoisoned(&self.shared.metrics);
-        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override);
+        let cfg = lock_unpoisoned(&self.shared.metrics).output_config();
         let sx = cfg.logical_width() as f64 / cfg.physical_width.max(1) as f64;
         let sy = cfg.logical_height() as f64 / cfg.physical_height.max(1) as f64;
         (f64::from(x_px) * sx, f64::from(y_px) * sy)
@@ -726,7 +872,9 @@ impl AndroidDisplay {
                 let mut st = lock_unpoisoned(&self.shared.render);
                 st.surface_attached = false;
                 st.stop = true;
-                st.pending_vsync_ms = None;
+                st.pending_vsync = None;
+                st.pending_activity = false;
+                st.vsync_phase.reset_keepalive();
                 st.pending_attach = None;
                 self.shared.render_cv.notify_all();
             }
@@ -736,6 +884,12 @@ impl AndroidDisplay {
         if let Some(h) = handle {
             let _ = h.join();
         }
+        self.shared.render_pending.store(false, Ordering::Release);
+        self.shared
+            .last_work_duration_ns
+            .store(0, Ordering::Release);
+        // Nothing reaches the screen until the next attach.
+        self.compositor.set_presenting(false);
     }
 }
 
@@ -827,6 +981,10 @@ struct GlRenderer {
     scratch: Vec<u8>,
     needs_present: bool,
     last_presented: Option<PresentedScene>,
+    /// Only with [`RenderOptions::dmabuf`].
+    import: Option<import::DmabufImport>,
+    /// Only with [`RenderOptions::stats`].
+    stats: Option<import::FrameStats>,
 }
 
 const VERTEX_SHADER_SRC: &str = "#version 300 es\n\
@@ -852,7 +1010,7 @@ void main() {\n\
 }\n\0";
 
 impl GlRenderer {
-    fn create(attach: PendingAttach) -> Option<Self> {
+    fn create(attach: PendingAttach, options: RenderOptions) -> Option<Self> {
         unsafe {
             let display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
             if display == EGL_NO_DISPLAY {
@@ -967,6 +1125,7 @@ impl GlRenderer {
             glBindVertexArray(0);
 
             let cursor_tex = create_fallback_cursor_texture();
+            let import = options.dmabuf.then(|| import::DmabufImport::new(display));
 
             Some(Self {
                 display,
@@ -985,8 +1144,14 @@ impl GlRenderer {
                 scratch: Vec::new(),
                 needs_present: true,
                 last_presented: None,
+                import,
+                stats: options.stats.then(import::FrameStats::new),
             })
         }
+    }
+
+    pub(super) fn has_current_context(&self) -> bool {
+        self.surface != EGL_NO_SURFACE
     }
 
     fn update_window(&mut self, attach: PendingAttach) -> bool {
@@ -994,45 +1159,26 @@ impl GlRenderer {
         self.viewport_h = attach.height_px as i32;
         self.last_presented = None;
         self.needs_present = true;
-        let same_window = self
-            .window
-            .as_ref()
-            .is_some_and(|w| w.raw == attach.window.raw);
-        if same_window {
-            // `attach.window` drops here, releasing the extra ANativeWindow refcount.
-            return true;
+
+        let mut ops = EglWindow {
+            display: self.display,
+            config: self.config,
+            context: self.context,
+        };
+        let mut current = self.has_current_context().then_some(self.surface);
+        let ok = surface_reattach::reattach_window_surface(
+            &mut ops,
+            &mut current,
+            attach.window.raw as EGLNativeWindowType,
+        );
+        self.surface = current.unwrap_or(EGL_NO_SURFACE);
+        if !ok {
+            return false;
         }
-        unsafe {
-            let new_surface = eglCreateWindowSurface(
-                self.display,
-                self.config,
-                attach.window.raw as EGLNativeWindowType,
-                ptr::null(),
-            );
-            if new_surface == EGL_NO_SURFACE {
-                eprintln!(
-                    "appine-gles: eglCreateWindowSurface (reattach) failed: 0x{:x}",
-                    eglGetError()
-                );
-                return false;
-            }
-            if eglMakeCurrent(self.display, new_surface, new_surface, self.context) == EGL_FALSE {
-                eprintln!(
-                    "appine-gles: eglMakeCurrent (reattach) failed: 0x{:x}",
-                    eglGetError()
-                );
-                eglDestroySurface(self.display, new_surface);
-                return false;
-            }
-            if self.surface != EGL_NO_SURFACE {
-                eglDestroySurface(self.display, self.surface);
-            }
-            self.surface = new_surface;
-            self.window = Some(attach.window);
-            for tex in self.textures.values_mut() {
-                tex.last_drawn_slot = None;
-            }
-            eglSwapInterval(self.display, 0);
+        // Release the previous ANativeWindow only after its EGLSurface has been destroyed.
+        self.window = Some(attach.window);
+        for tex in self.textures.values_mut() {
+            tex.last_drawn_slot = None;
         }
         true
     }
@@ -1046,10 +1192,20 @@ impl GlRenderer {
         let mut live_uids = HashSet::with_capacity(snapshot.layers.len());
         let mut uploaded: Vec<(u64, u64, appine_wayland::BufferReleaseToken)> =
             Vec::with_capacity(snapshot.layers.len());
+        // dma-buf layers copied on the GPU in this pass, released once a fence signals.
+        let mut copied = Vec::new();
+        if self.import.is_some() {
+            self.begin_import_pass();
+            uploaded.extend(self.poll_inflight());
+        }
 
         // 1. Upload dirty wl_shm rectangles into per-surface GL textures.
         for layer in &snapshot.layers {
             live_uids.insert(layer.surface_uid);
+            if let SurfaceBuffer::DmaBuf(buf) = &layer.buffer {
+                self.upload_dmabuf_layer(layer, buf, &mut uploaded, &mut copied);
+                continue;
+            }
             match self.upload_layer(layer) {
                 Ok(did_upload) => {
                     if did_upload || !layer.buffer.release_token().is_released() {
@@ -1073,6 +1229,10 @@ impl GlRenderer {
             }
         }
 
+        if !copied.is_empty() {
+            self.fence_copies(copied, &mut uploaded);
+        }
+
         // Release uploaded wl_shm buffers and (when presenting on VSync) fire visible
         // wl_surface.frame callbacks before glDrawArrays/eglSwapBuffers so guest software
         // rendering overlaps host GPU compositing and swap.
@@ -1089,6 +1249,9 @@ impl GlRenderer {
                 false
             }
         });
+        if self.import.is_some() {
+            self.prune_imports(&live_uids);
+        }
     }
 
     fn prepare_snapshot(&mut self, compositor: &Compositor, snapshot: &SceneSnapshot) {
@@ -1157,13 +1320,15 @@ impl GlRenderer {
         }
     }
 
+    /// Uploads, composites and swaps `snapshot`; returns whether its content is on screen
+    /// afterwards (swapped, or identical to the last presented frame).
     fn render_snapshot(
         &mut self,
         compositor: &Compositor,
         snapshot: &SceneSnapshot,
         vsync_ms: Option<u32>,
         force_present: bool,
-    ) {
+    ) -> bool {
         self.upload_snapshot(compositor, snapshot, vsync_ms);
         self.needs_present = false;
 
@@ -1182,7 +1347,7 @@ impl GlRenderer {
         // Skip redundant GL draw and eglSwapBuffers when nothing visible changed since the last
         // presented frame (unless a surface attach/reattach requires an immediate present).
         if !force_present && self.last_presented.as_ref() == Some(&scene) {
-            return;
+            return true;
         }
 
         let out_w = scene.out_w as f32;
@@ -1246,17 +1411,57 @@ impl GlRenderer {
             if eglSwapBuffers(self.display, self.surface) == EGL_FALSE {
                 eprintln!("appine-gles: eglSwapBuffers failed: 0x{:x}", eglGetError());
                 self.last_presented = None;
+                false
             } else {
                 self.last_presented = Some(scene);
+                if let Some(stats) = &mut self.stats {
+                    stats.presented();
+                }
+                true
             }
         }
     }
 
+    fn commit_surface_tex(
+        &mut self,
+        layer: &SceneLayer,
+        size_changed: bool,
+        slot: usize,
+        tex_id: GLuint,
+    ) {
+        let uid = layer.surface_uid;
+        if size_changed {
+            let prev_serial = if let Some(old) = self.textures.remove(&uid) {
+                unsafe { old.delete_all() };
+                old.content_serial
+            } else {
+                0
+            };
+            self.textures.insert(
+                uid,
+                SurfaceTex {
+                    slots: [tex_id, 0],
+                    active: 0,
+                    last_drawn_slot: None,
+                    width: layer.buffer.width(),
+                    height: layer.buffer.height(),
+                    generation: layer.buffer_generation,
+                    content_serial: prev_serial.wrapping_add(1),
+                },
+            );
+        } else if let Some(tex) = self.textures.get_mut(&uid) {
+            tex.slots[slot] = tex_id;
+            tex.active = slot;
+            tex.generation = layer.buffer_generation;
+            tex.content_serial = tex.content_serial.wrapping_add(1);
+        }
+    }
+
     fn upload_layer(&mut self, layer: &SceneLayer) -> Result<bool, ShmError> {
-        let shm = layer.buffer.as_shm();
-        let buf_w = shm.width();
-        let buf_h = shm.height();
-        let stride = shm.stride();
+        // Guest dma-bufs are dispatched to `upload_dmabuf_layer` in `upload_snapshot`.
+        debug_assert!(layer.buffer.as_dmabuf().is_none());
+        let buf_w = layer.buffer.width();
+        let buf_h = layer.buffer.height();
 
         let size_changed = match self.textures.get(&layer.surface_uid) {
             Some(existing) => existing.width != buf_w || existing.height != buf_h,
@@ -1309,21 +1514,24 @@ impl GlRenderer {
         };
 
         // Upload directly from the safely mapped pool (host F_SEAL_SHRINK or kernel ShmGuard)
-        // when available; otherwise fall back to SIGBUS-proof pread into `self.scratch`.
+        // when available; otherwise fall back to SIGBUS-proof pread into `self.scratch` (buffers
+        // that are not `wl_shm`, such as single-pixel buffers, always take this path).
         let mut uploaded_mapped = false;
         let scratch = &mut self.scratch;
-        if let Some(res) = shm.try_with_mapped_bytes(|bytes| unsafe {
-            upload_rgba_rects_mapped(
-                tex_id,
-                buf_w,
-                buf_h,
-                stride,
-                &upload_rects,
-                needs_alloc,
-                bytes,
-                scratch,
-            );
-        }) {
+        if let Some(shm) = layer.buffer.as_shm()
+            && let Some(res) = shm.try_with_mapped_bytes(|bytes| unsafe {
+                upload_rgba_rects_mapped(
+                    tex_id,
+                    buf_w,
+                    buf_h,
+                    shm.stride(),
+                    &upload_rects,
+                    needs_alloc,
+                    bytes,
+                    scratch,
+                );
+            })
+        {
             match res {
                 Ok(()) => uploaded_mapped = true,
                 Err(err) => {
@@ -1335,7 +1543,7 @@ impl GlRenderer {
 
         if !uploaded_mapped {
             for (idx, &rect) in upload_rects.iter().enumerate() {
-                if let Err(err) = shm.read_rect_bgra(rect, &mut self.scratch) {
+                if let Err(err) = layer.buffer.read_rect_bgra(rect, &mut self.scratch) {
                     cleanup_new_tex();
                     return Err(err);
                 }
@@ -1352,30 +1560,15 @@ impl GlRenderer {
             }
         }
 
-        if size_changed {
-            let prev_serial = if let Some(old) = self.textures.remove(&layer.surface_uid) {
-                unsafe { old.delete_all() };
-                old.content_serial
+        self.commit_surface_tex(layer, size_changed, target_slot, tex_id);
+        if let Some(stats) = &mut self.stats {
+            let frame = stats.frame();
+            frame.copy_layers += 1;
+            frame.upload_bytes += if needs_alloc {
+                (buf_w as u64) * (buf_h as u64) * 4
             } else {
-                0
+                upload_rects.iter().map(|r| r.area() * 4).sum()
             };
-            self.textures.insert(
-                layer.surface_uid,
-                SurfaceTex {
-                    slots: [tex_id, 0],
-                    active: 0,
-                    last_drawn_slot: None,
-                    width: buf_w,
-                    height: buf_h,
-                    generation: layer.buffer_generation,
-                    content_serial: prev_serial.wrapping_add(1),
-                },
-            );
-        } else if let Some(tex) = self.textures.get_mut(&layer.surface_uid) {
-            tex.slots[target_slot] = tex_id;
-            tex.active = target_slot;
-            tex.generation = layer.buffer_generation;
-            tex.content_serial = tex.content_serial.wrapping_add(1);
         }
         Ok(true)
     }
@@ -1454,27 +1647,87 @@ impl GlRenderer {
 
 impl Drop for GlRenderer {
     fn drop(&mut self) {
+        let has_current = self.has_current_context();
         unsafe {
-            for tex in self.textures.values() {
-                tex.delete_all();
+            if let Some(mut import) = self.import.take() {
+                import.destroy(self.display, has_current);
+            }
+            if has_current {
+                for tex in self.textures.values() {
+                    tex.delete_all();
+                }
+                if self.cursor_tex != 0 {
+                    glDeleteTextures(1, &self.cursor_tex);
+                }
+                if self.vbo != 0 {
+                    glDeleteBuffers(1, &self.vbo);
+                }
+                if self.vao != 0 {
+                    glDeleteVertexArrays(1, &self.vao);
+                }
+                if self.program != 0 {
+                    glDeleteProgram(self.program);
+                }
             }
             self.textures.clear();
-            if self.cursor_tex != 0 {
-                glDeleteTextures(1, &self.cursor_tex);
-            }
-            if self.vbo != 0 {
-                glDeleteBuffers(1, &self.vbo);
-            }
-            if self.vao != 0 {
-                glDeleteVertexArrays(1, &self.vao);
-            }
-            if self.program != 0 {
-                glDeleteProgram(self.program);
-            }
             destroy_egl(self.display, self.context, self.surface);
         }
         // Release `ANativeWindow` only after `eglDestroySurface`.
         self.window = None;
+    }
+}
+
+struct EglWindow {
+    display: EGLDisplay,
+    config: EGLConfig,
+    context: EGLContext,
+}
+
+impl surface_reattach::EglWindowOps for EglWindow {
+    type Surface = EGLSurface;
+    type Window = EGLNativeWindowType;
+
+    fn release_current(&mut self) {
+        unsafe {
+            eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        }
+    }
+
+    fn destroy_surface(&mut self, surface: EGLSurface) {
+        unsafe {
+            eglDestroySurface(self.display, surface);
+        }
+    }
+
+    fn create_surface(&mut self, window: EGLNativeWindowType) -> Option<EGLSurface> {
+        let s = unsafe { eglCreateWindowSurface(self.display, self.config, window, ptr::null()) };
+        if s == EGL_NO_SURFACE {
+            eprintln!(
+                "appine-gles: eglCreateWindowSurface (reattach) failed: 0x{:x}",
+                unsafe { eglGetError() }
+            );
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    fn make_current(&mut self, surface: EGLSurface) -> bool {
+        if unsafe { eglMakeCurrent(self.display, surface, surface, self.context) } == EGL_FALSE {
+            eprintln!(
+                "appine-gles: eglMakeCurrent (reattach) failed: 0x{:x}",
+                unsafe { eglGetError() }
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn set_swap_interval(&mut self, interval: i32) {
+        unsafe {
+            eglSwapInterval(self.display, interval);
+        }
     }
 }
 
@@ -1635,16 +1888,24 @@ unsafe fn compile_shader(shader_type: GLenum, src: &str) -> Option<GLuint> {
     }
 }
 
-unsafe fn build_shader_program() -> Option<(GLuint, GLint)> {
+unsafe fn link_shader_program(
+    vs_src: &str,
+    fs_src: &str,
+    attribs: &[(GLuint, &CStr)],
+    sampler: &CStr,
+) -> Option<GLuint> {
     unsafe {
-        let vs = compile_shader(GL_VERTEX_SHADER, VERTEX_SHADER_SRC)?;
-        let Some(fs) = compile_shader(GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC) else {
+        let vs = compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let Some(fs) = compile_shader(GL_FRAGMENT_SHADER, fs_src) else {
             glDeleteShader(vs);
             return None;
         };
         let prog = glCreateProgram();
         glAttachShader(prog, vs);
         glAttachShader(prog, fs);
+        for &(index, name) in attribs {
+            glBindAttribLocation(prog, index, name.as_ptr());
+        }
         glLinkProgram(prog);
         glDeleteShader(vs);
         glDeleteShader(fs);
@@ -1666,10 +1927,17 @@ unsafe fn build_shader_program() -> Option<(GLuint, GLint)> {
             return None;
         }
         glUseProgram(prog);
-        let u_tex = glGetUniformLocation(prog, c"u_tex".as_ptr());
-        if u_tex >= 0 {
-            glUniform1i(u_tex, 0);
+        let loc = glGetUniformLocation(prog, sampler.as_ptr());
+        if loc >= 0 {
+            glUniform1i(loc, 0);
         }
+        Some(prog)
+    }
+}
+
+unsafe fn build_shader_program() -> Option<(GLuint, GLint)> {
+    unsafe {
+        let prog = link_shader_program(VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC, &[], c"u_tex")?;
         let u_opaque = glGetUniformLocation(prog, c"u_opaque".as_ptr());
         Some((prog, u_opaque))
     }
@@ -1730,17 +1998,79 @@ unsafe fn create_fallback_cursor_texture() -> GLuint {
     tex
 }
 
+#[derive(Default)]
+struct PreVsyncWork {
+    accum_ns: u64,
+    last_end: Option<Instant>,
+}
+
+impl PreVsyncWork {
+    // Cap accumulated pre-VSync upload work so repeated commits while paused cannot overflow.
+    const MAX_NS: u64 = 1_000_000_000;
+
+    fn record(&mut self, start: Instant) {
+        let now = Instant::now();
+        let elapsed = now
+            .saturating_duration_since(start)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.accum_ns = self.accum_ns.saturating_add(elapsed).min(Self::MAX_NS);
+        self.last_end = Some(now);
+    }
+
+    fn frame_start(&self, vsync: Option<PendingVsync>) -> Instant {
+        match vsync {
+            // Clamp against `last_end` so VSync arriving mid-upload does not double-count work.
+            Some(v) => self
+                .last_end
+                .map_or(v.dispatched_at, |end| v.dispatched_at.max(end)),
+            None => Instant::now(),
+        }
+    }
+
+    fn take_frame_work_ns(&mut self, frame_start: Instant) -> i64 {
+        let frame_ns = frame_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let total = self.accum_ns.saturating_add(frame_ns).min(i64::MAX as u64) as i64;
+        self.reset();
+        total
+    }
+
+    fn reset(&mut self) {
+        self.accum_ns = 0;
+        self.last_end = None;
+    }
+}
+
 fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
+    // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread ID.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    if tid > 0 {
+        shared.gles_tid.store(tid, Ordering::Release);
+    }
     let mut renderer: Option<GlRenderer> = None;
+    let mut pre_vsync = PreVsyncWork::default();
 
     loop {
-        let (attach, vsync_ms, dirty, stop) = {
+        // Pending dma-buf fences or copies: wake on our own to release or retry them.
+        let poll = renderer.as_ref().is_some_and(GlRenderer::imports_pending);
+        let (attach, vsync, dirty, stop) = {
             let mut st = lock_unpoisoned(&shared.render);
             while !st.stop
                 && st.pending_attach.is_none()
-                && st.pending_vsync_ms.is_none()
+                && st.pending_vsync.is_none()
                 && !(st.dirty && renderer.is_some())
             {
+                if poll {
+                    let (guard, wait) = shared
+                        .render_cv
+                        .wait_timeout(st, import::IMPORT_POLL)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st = guard;
+                    if wait.timed_out() {
+                        break;
+                    }
+                    continue;
+                }
                 st = shared
                     .render_cv
                     .wait(st)
@@ -1750,7 +2080,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
                 (None, None, false, true)
             } else {
                 let attach = st.pending_attach.take();
-                let vsync = st.pending_vsync_ms.take();
+                let vsync = st.pending_vsync.take();
                 let dirty = st.dirty;
                 st.dirty = false;
                 (attach, vsync, dirty, false)
@@ -1766,40 +2096,94 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             match &mut renderer {
                 Some(r) => {
                     if !r.update_window(a) {
+                        r.finish_imports(&compositor);
                         renderer = None;
                     }
                 }
                 None => {
-                    renderer = GlRenderer::create(a);
+                    renderer = GlRenderer::create(a, shared.options);
                 }
             }
         }
 
+        let vsync_ms = vsync.map(|v| v.timestamp_ms);
         let Some(r) = &mut renderer else {
+            pre_vsync.reset();
+            shared.render_pending.store(false, Ordering::Release);
             if let Some(ts) = vsync_ms {
                 compositor.on_vsync(ts);
             }
+            // Without EGL nothing reaches the screen.
+            compositor.frame_presented(u64::MAX, None);
             continue;
         };
 
         if force_present || vsync_ms.is_some() {
-            if force_present || dirty || r.needs_present {
+            // Content waiting for wp_presentation_feedback needs a composed frame even when no
+            // layer is dirty (an unchanged scene counts as shown without a swap).
+            if force_present
+                || dirty
+                || r.needs_present
+                || r.imports_retrying()
+                || compositor.presentation_pending()
+            {
+                let frame_start = pre_vsync.frame_start(vsync);
                 let snapshot = compositor.snapshot();
-                r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
+                let shown = r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
+                if !r.imports_retrying() && compositor.presentation_pending() {
+                    let present_time = shown.then(|| {
+                        let candidate_ns = vsync
+                            .map(|v| v.frame_time_ns)
+                            .filter(|&ns| ns > 0)
+                            .unwrap_or_else(|| PresentTime::now().as_nanos());
+                        let (ns, seq) = lock_unpoisoned(&shared.render)
+                            .vsync_phase
+                            .next_presentation(candidate_ns);
+                        PresentTime::from_nanos(ns, seq)
+                    });
+                    compositor.frame_presented(snapshot.commit_seq, present_time);
+                }
+                let work_ns = pre_vsync.take_frame_work_ns(frame_start);
+                if work_ns > 0 {
+                    shared
+                        .last_work_duration_ns
+                        .fetch_max(work_ns, Ordering::AcqRel);
+                }
             } else if let Some(ts) = vsync_ms {
-                // Pure callback-only VSync with no visual changes: skip snapshot, GL draw, and
-                // eglSwapBuffers completely.
-                compositor.on_vsync(ts);
+                // Pure callback-only VSync with no visual changes: flush any completed copy acks
+                // and skip snapshot, GL draw, and eglSwapBuffers completely.
+                let acks = r.poll_inflight();
+                if !acks.is_empty() {
+                    compositor.finish_frame_upload(&acks, Some(ts));
+                } else {
+                    compositor.on_vsync(ts);
+                }
             }
         } else if dirty {
             // Eager pre-VSync upload: transfer dirty wl_shm rects into GL textures and release
             // wl_buffers while waiting for Choreographer VSync to composite and swap.
+            let start = Instant::now();
             let snapshot = compositor.snapshot();
             r.prepare_snapshot(&compositor, &snapshot);
+            pre_vsync.record(start);
+        } else if poll {
+            let start = Instant::now();
+            r.service_imports(&compositor, &shared);
+            if r.needs_present || r.imports_retrying() {
+                pre_vsync.record(start);
+            }
         }
+        shared
+            .render_pending
+            .store(r.needs_present || r.imports_retrying(), Ordering::Release);
     }
 
+    if let Some(r) = &mut renderer {
+        r.finish_imports(&compositor);
+    }
     drop(renderer);
+    shared.render_pending.store(false, Ordering::Release);
+    shared.gles_tid.store(0, Ordering::Release);
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

@@ -1,16 +1,19 @@
 //! Window stack focus management, virtual output reconfiguration, VSync frame callbacks,
-//! buffer upload acknowledgement, scene snapshot assembly, and hit-testing.
+//! `wp_presentation_feedback` resolution, buffer upload acknowledgement, scene snapshot assembly,
+//! and hit-testing.
 
-use std::sync::Arc;
+use std::ops::ControlFlow;
 
 use crate::protocol::{wl_callback, wl_keyboard, wl_shm, wp_fractional_scale_v1, xdg_toplevel};
-use crate::scene::{LayerKind, OutputConfig, Rect, SceneLayer, SceneSnapshot, WindowSummary};
-use crate::shm::{BufferReleaseToken, SurfaceBuffer};
+use crate::scene::{
+    LayerKind, OutputConfig, PresentTime, Rect, SceneLayer, SceneSnapshot, WindowSummary,
+};
+use crate::shm::BufferReleaseToken;
 use crate::wire::WireEncoder;
 
 use super::{
     ClientState, CompositorEffects, CompositorState, MAX_POPUP_DEPTH, MAX_SUBSURFACE_DEPTH,
-    SurfaceKey, SurfaceRole, WindowEntry,
+    SurfaceKey, SurfaceRole, SurfaceState, WindowEntry,
 };
 
 impl CompositorState {
@@ -70,6 +73,7 @@ impl CompositorState {
         for (cid, tl_id) in toplevels {
             self.send_toplevel_configure(cid, tl_id);
         }
+        self.update_pointer_constraint();
         effects.request_frame = true;
     }
 
@@ -101,9 +105,17 @@ impl CompositorState {
         }
     }
 
-    pub(crate) fn set_output(&mut self, output: OutputConfig) -> CompositorEffects {
+    pub(crate) fn set_output(&mut self, mut output: OutputConfig) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
+        output.refresh_mhz = self.output.with_refresh_mhz(output.refresh_mhz).refresh_mhz;
         if output == self.output {
+            return effects;
+        }
+        if output.physical_width == self.output.physical_width
+            && output.physical_height == self.output.physical_height
+            && output.scale_120 == self.output.scale_120
+        {
+            self.set_output_refresh_mhz(output.refresh_mhz);
             return effects;
         }
         self.output = output;
@@ -148,6 +160,19 @@ impl CompositorState {
         effects
     }
 
+    pub(crate) fn set_output_refresh_mhz(&mut self, refresh_mhz: u32) {
+        let next = self.output.with_refresh_mhz(refresh_mhz);
+        if next.refresh_mhz == self.output.refresh_mhz {
+            return;
+        }
+        self.output = next;
+        for client in self.clients.values() {
+            for &(oid, ver) in &client.outputs {
+                client.send_output_mode(oid, ver, self.output);
+            }
+        }
+    }
+
     pub(crate) fn activate_window(&mut self, window_id: u64) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
         if let Some(pos) = self
@@ -173,66 +198,82 @@ impl CompositorState {
         }
     }
 
-    fn collect_surface_tree_keys(
+    fn visit_surface_tree<F>(
         client: &ClientState,
         surface_id: u32,
-        out: &mut Vec<SurfaceKey>,
         depth: usize,
-    ) {
+        visit: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(&ClientState, u32, &SurfaceState) -> ControlFlow<()>,
+    {
         if depth > MAX_SUBSURFACE_DEPTH {
-            return;
+            return ControlFlow::Continue(());
         }
         let Some(surf) = client.surfaces.get(&surface_id) else {
-            return;
+            return ControlFlow::Continue(());
         };
         for &child_id in &surf.subsurfaces_below {
-            Self::collect_surface_tree_keys(client, child_id, out, depth + 1);
+            Self::visit_surface_tree(client, child_id, depth + 1, visit)?;
         }
         if surf.is_mapped() {
-            out.push(SurfaceKey {
-                client_id: client.id,
-                surface_id,
-            });
+            visit(client, surface_id, surf)?;
         }
         for &child_id in &surf.subsurfaces_above {
-            Self::collect_surface_tree_keys(client, child_id, out, depth + 1);
+            Self::visit_surface_tree(client, child_id, depth + 1, visit)?;
         }
+        ControlFlow::Continue(())
     }
 
-    fn collect_popup_keys(
+    fn visit_popup_tree<const SORT_POPUPS: bool, F>(
         client: &ClientState,
         parent_xdg_id: u32,
-        out: &mut Vec<SurfaceKey>,
         depth: usize,
-    ) {
+        visit: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(&ClientState, u32, &SurfaceState) -> ControlFlow<()>,
+    {
         if depth > MAX_POPUP_DEPTH {
-            return;
+            return ControlFlow::Continue(());
         }
-        let mut child_popups: Vec<u32> = client
-            .popups
-            .iter()
-            .filter_map(|(&pid, p)| {
-                (p.mapped && p.parent_xdg_surface_id == parent_xdg_id).then_some(pid)
-            })
-            .collect();
-        child_popups.sort_unstable();
+        if SORT_POPUPS {
+            let mut child_popups: Vec<u32> = client
+                .popups
+                .iter()
+                .filter_map(|(&pid, p)| {
+                    (p.mapped && p.parent_xdg_surface_id == parent_xdg_id).then_some(pid)
+                })
+                .collect();
+            child_popups.sort_unstable();
 
-        for pid in child_popups {
-            let p = &client.popups[&pid];
-            Self::collect_surface_tree_keys(client, p.surface_id, out, 0);
-            Self::collect_popup_keys(client, p.xdg_surface_id, out, depth + 1);
+            for pid in child_popups {
+                let p = &client.popups[&pid];
+                Self::visit_surface_tree(client, p.surface_id, 0, visit)?;
+                Self::visit_popup_tree::<true, _>(client, p.xdg_surface_id, depth + 1, visit)?;
+            }
+        } else {
+            for p in client.popups.values() {
+                if p.mapped && p.parent_xdg_surface_id == parent_xdg_id {
+                    Self::visit_surface_tree(client, p.surface_id, 0, visit)?;
+                    Self::visit_popup_tree::<false, _>(client, p.xdg_surface_id, depth + 1, visit)?;
+                }
+            }
         }
+        ControlFlow::Continue(())
     }
 
-    fn visible_surface_keys(&self) -> Vec<SurfaceKey> {
-        let mut out = Vec::new();
+    fn visit_visible_surfaces<const SORT_POPUPS: bool, F>(&self, visit: &mut F) -> ControlFlow<()>
+    where
+        F: FnMut(&ClientState, u32, &SurfaceState) -> ControlFlow<()>,
+    {
         let Some(root) = self.active_root_window() else {
-            return out;
+            return ControlFlow::Continue(());
         };
 
         if let Some(client) = self.clients.get(&root.client_id) {
-            Self::collect_surface_tree_keys(client, root.surface_id, &mut out, 0);
-            Self::collect_popup_keys(client, root.xdg_surface_id, &mut out, 0);
+            Self::visit_surface_tree(client, root.surface_id, 0, visit)?;
+            Self::visit_popup_tree::<SORT_POPUPS, _>(client, root.xdg_surface_id, 0, visit)?;
         }
 
         for &w in &self.window_stack {
@@ -245,8 +286,8 @@ impl CompositorState {
             if !is_dialog_of(client, w.toplevel_id, root.toplevel_id) {
                 continue;
             }
-            Self::collect_surface_tree_keys(client, w.surface_id, &mut out, 0);
-            Self::collect_popup_keys(client, w.xdg_surface_id, &mut out, 0);
+            Self::visit_surface_tree(client, w.surface_id, 0, visit)?;
+            Self::visit_popup_tree::<SORT_POPUPS, _>(client, w.xdg_surface_id, 0, visit)?;
         }
 
         if self.cursor_visible
@@ -257,9 +298,21 @@ impl CompositorState {
                 .get(&cur.surface_id)
                 .is_some_and(|s| s.is_mapped())
         {
-            Self::collect_surface_tree_keys(client, cur.surface_id, &mut out, 0);
+            Self::visit_surface_tree(client, cur.surface_id, 0, visit)?;
         }
 
+        ControlFlow::Continue(())
+    }
+
+    fn visible_surface_keys(&self) -> Vec<SurfaceKey> {
+        let mut out = Vec::new();
+        let _ = self.visit_visible_surfaces::<true, _>(&mut |client, surface_id, _| {
+            out.push(SurfaceKey {
+                client_id: client.id,
+                surface_id,
+            });
+            ControlFlow::Continue(())
+        });
         out
     }
 
@@ -285,6 +338,81 @@ impl CompositorState {
                 client.destroy_object(cb_id);
             }
         }
+    }
+
+    /// Resolves the `wp_presentation_feedback` of every content update committed up to
+    /// `commit_seq` (see [`crate::Compositor::frame_presented`]): per surface, the newest such update
+    /// is `presented` at `time` when the frame reached the screen and the surface is visible, and
+    /// all others are `discarded` (superseded, hidden, or the frame was dropped).
+    pub(crate) fn frame_presented(&mut self, commit_seq: u64, time: Option<PresentTime>) {
+        if !self.presentation_pending() {
+            return;
+        }
+        let visible = if time.is_some() {
+            self.visible_surface_keys()
+        } else {
+            Vec::new()
+        };
+        let refresh_ns = match self.output.refresh_mhz {
+            0 => 0,
+            mhz => (1_000_000_000_000u64 / u64::from(mhz)).min(u64::from(u32::MAX)) as u32,
+        };
+        for client in self.clients.values_mut() {
+            // (commit seq, feedback, presented), answered in commit order across surfaces.
+            let mut due: Vec<(u64, u32, bool)> = Vec::new();
+            for (&surface_id, surf) in &mut client.surfaces {
+                let queue = &mut surf.committed.presentation_feedbacks;
+                if queue.is_empty() {
+                    continue;
+                }
+                let shown = time.is_some()
+                    && visible.contains(&SurfaceKey {
+                        client_id: client.id,
+                        surface_id,
+                    });
+                queue.retain(|fb| {
+                    if fb.commit_seq > commit_seq {
+                        return true;
+                    }
+                    let superseded = fb.superseded_at.is_some_and(|s| s <= commit_seq);
+                    due.push((fb.commit_seq, fb.id, shown && !superseded));
+                    false
+                });
+            }
+            due.sort_by_key(|&(seq, ..)| seq);
+            for (_, fb_id, presented) in due {
+                let presented = time.filter(|_| presented).map(|t| (t, refresh_ns));
+                client.send_presentation_feedback(fb_id, presented);
+            }
+        }
+    }
+
+    /// Enables or disables presentation (see [`crate::Compositor::set_presenting`]); disabling
+    /// discards every queued `wp_presentation_feedback`.
+    pub(crate) fn set_presenting(&mut self, presenting: bool) {
+        self.presenting = presenting;
+        if !presenting {
+            self.frame_presented(u64::MAX, None);
+        }
+    }
+
+    pub(crate) fn presentation_pending(&self) -> bool {
+        self.clients.values().any(|c| {
+            c.surfaces
+                .values()
+                .any(|s| !s.committed.presentation_feedbacks.is_empty())
+        })
+    }
+
+    pub(crate) fn has_pending_frame_callbacks(&self) -> bool {
+        self.visit_visible_surfaces::<false, _>(&mut |_, _, surf| {
+            if !surf.committed.frame_callbacks.is_empty() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
     }
 
     pub(crate) fn report_shm_error(
@@ -448,7 +576,7 @@ impl CompositorState {
                     src_rect: surf.committed.src_rect_buf,
                     buffer_scale: surf.committed.buffer_scale,
                     buffer_transform: surf.committed.buffer_transform,
-                    buffer: SurfaceBuffer::Shm(Arc::clone(buf)),
+                    buffer: buf.clone(),
                     buffer_generation: surf.committed.generation,
                     damage_buffer: surf.committed.damage_buffer.clone(),
                     opaque: surf.is_opaque(),
@@ -599,6 +727,7 @@ impl CompositorState {
             layers: pairs.into_iter().map(|(_, l)| l).collect(),
             cursor_pos: self.cursor_visible.then_some(self.pointer_pos),
             has_client_cursor,
+            commit_seq: self.commit_seq,
         }
     }
 

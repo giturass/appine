@@ -10,6 +10,13 @@
 //! - Fractional Scale v1: `wp_fractional_scale_manager_v1`, `wp_fractional_scale_v1`
 //! - Data Device v3: `wl_data_device_manager`, `wl_data_device`, `wl_data_source`, `wl_data_offer`
 //! - Text Input v3: `zwp_text_input_manager_v3`, `zwp_text_input_v3`
+//! - Single-pixel Buffer v1: `wp_single_pixel_buffer_manager_v1`
+//! - Presentation Time v2: `wp_presentation`, `wp_presentation_feedback`
+//! - Pointer Constraints v1: `zwp_pointer_constraints_v1`, `zwp_locked_pointer_v1`,
+//!   `zwp_confined_pointer_v1`
+//! - Relative Pointer v1: `zwp_relative_pointer_manager_v1`, `zwp_relative_pointer_v1`
+//! - Linux DMA-BUF v4, only with the GPU's dma-buf switch on ([`DMABUF_GLOBAL`]):
+//!   `zwp_linux_dmabuf_v1`, `zwp_linux_buffer_params_v1`, `zwp_linux_dmabuf_feedback_v1`
 
 /// Reserved object ID of `wl_display`.
 pub const WL_DISPLAY_ID: u32 = 1;
@@ -34,6 +41,12 @@ pub enum GlobalName {
     FractionalScaleManager = 9,
     DataDeviceManager = 10,
     TextInputManagerV3 = 11,
+    SinglePixelBufferManager = 12,
+    Presentation = 13,
+    PointerConstraints = 14,
+    RelativePointerManager = 15,
+    /// [`DMABUF_GLOBAL`], never in [`GLOBALS`].
+    LinuxDmabuf = 16,
 }
 
 /// Metadata for each advertised global.
@@ -99,7 +112,35 @@ pub const GLOBALS: &[GlobalDef] = &[
         interface: "zwp_text_input_manager_v3",
         version: 1,
     },
+    GlobalDef {
+        name: GlobalName::SinglePixelBufferManager,
+        interface: "wp_single_pixel_buffer_manager_v1",
+        version: 1,
+    },
+    GlobalDef {
+        name: GlobalName::Presentation,
+        interface: "wp_presentation",
+        version: 2,
+    },
+    GlobalDef {
+        name: GlobalName::PointerConstraints,
+        interface: "zwp_pointer_constraints_v1",
+        version: 1,
+    },
+    GlobalDef {
+        name: GlobalName::RelativePointerManager,
+        interface: "zwp_relative_pointer_manager_v1",
+        version: 1,
+    },
 ];
+
+/// Advertised after [`GLOBALS`] only by a compositor made with a dma-buf platform
+/// (`Compositor::new_with_dmabuf`): with the GPU's dma-buf switch off, no client sees it.
+pub const DMABUF_GLOBAL: GlobalDef = GlobalDef {
+    name: GlobalName::LinuxDmabuf,
+    interface: "zwp_linux_dmabuf_v1",
+    version: 4,
+};
 
 // ---- wl_display ----
 pub mod wl_display {
@@ -536,4 +577,119 @@ pub mod zwp_text_input_v3 {
     pub const EVT_COMMIT_STRING: u16 = 3;
     pub const EVT_DELETE_SURROUNDING_TEXT: u16 = 4;
     pub const EVT_DONE: u16 = 5;
+}
+
+// ---- wp_single_pixel_buffer_manager_v1 ----
+pub mod wp_single_pixel_buffer_manager_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_CREATE_U32_RGBA_BUFFER: u16 = 1;
+}
+
+// ---- wp_presentation / wp_presentation_feedback ----
+pub mod wp_presentation {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_FEEDBACK: u16 = 1;
+
+    pub const EVT_CLOCK_ID: u16 = 0;
+
+    pub const ERR_INVALID_TIMESTAMP: u32 = 0;
+    pub const ERR_INVALID_FLAG: u32 = 1;
+}
+
+pub mod wp_presentation_feedback {
+    pub const EVT_SYNC_OUTPUT: u16 = 0;
+    pub const EVT_PRESENTED: u16 = 1;
+    pub const EVT_DISCARDED: u16 = 2;
+
+    pub const KIND_VSYNC: u32 = 0x1;
+    pub const KIND_HW_CLOCK: u32 = 0x2;
+    pub const KIND_HW_COMPLETION: u32 = 0x4;
+    pub const KIND_ZERO_COPY: u32 = 0x8;
+}
+
+// ---- zwp_pointer_constraints_v1 / zwp_locked_pointer_v1 / zwp_confined_pointer_v1 ----
+pub mod zwp_pointer_constraints_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_LOCK_POINTER: u16 = 1;
+    pub const REQ_CONFINE_POINTER: u16 = 2;
+
+    pub const ERR_ALREADY_CONSTRAINED: u32 = 1;
+
+    pub const LIFETIME_ONESHOT: u32 = 1;
+    pub const LIFETIME_PERSISTENT: u32 = 2;
+}
+
+pub mod zwp_locked_pointer_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_SET_CURSOR_POSITION_HINT: u16 = 1;
+    pub const REQ_SET_REGION: u16 = 2;
+
+    pub const EVT_LOCKED: u16 = 0;
+    pub const EVT_UNLOCKED: u16 = 1;
+}
+
+pub mod zwp_confined_pointer_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_SET_REGION: u16 = 1;
+
+    pub const EVT_CONFINED: u16 = 0;
+    pub const EVT_UNCONFINED: u16 = 1;
+}
+
+// ---- zwp_relative_pointer_manager_v1 / zwp_relative_pointer_v1 ----
+pub mod zwp_relative_pointer_manager_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_GET_RELATIVE_POINTER: u16 = 1;
+}
+
+pub mod zwp_relative_pointer_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+
+    pub const EVT_RELATIVE_MOTION: u16 = 0;
+}
+
+// ---- zwp_linux_dmabuf_v1 / zwp_linux_buffer_params_v1 / zwp_linux_dmabuf_feedback_v1 ----
+pub mod zwp_linux_dmabuf_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_CREATE_PARAMS: u16 = 1;
+    pub const REQ_GET_DEFAULT_FEEDBACK: u16 = 2;
+    pub const REQ_GET_SURFACE_FEEDBACK: u16 = 3;
+
+    pub const EVT_FORMAT: u16 = 0;
+    pub const EVT_MODIFIER: u16 = 1;
+
+    pub const CREATE_IMMED_SINCE_VERSION: u32 = 2;
+    pub const MODIFIER_SINCE_VERSION: u32 = 3;
+    pub const FEEDBACK_SINCE_VERSION: u32 = 4;
+}
+
+pub mod zwp_linux_buffer_params_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_ADD: u16 = 1;
+    pub const REQ_CREATE: u16 = 2;
+    pub const REQ_CREATE_IMMED: u16 = 3;
+
+    pub const EVT_CREATED: u16 = 0;
+    pub const EVT_FAILED: u16 = 1;
+
+    pub const ERR_ALREADY_USED: u32 = 0;
+    pub const ERR_PLANE_IDX: u32 = 1;
+    pub const ERR_PLANE_SET: u32 = 2;
+    pub const ERR_INCOMPLETE: u32 = 3;
+    pub const ERR_INVALID_FORMAT: u32 = 4;
+    pub const ERR_INVALID_DIMENSIONS: u32 = 5;
+    pub const ERR_OUT_OF_BOUNDS: u32 = 6;
+    pub const ERR_INVALID_WL_BUFFER: u32 = 7;
+}
+
+pub mod zwp_linux_dmabuf_feedback_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+
+    pub const EVT_DONE: u16 = 0;
+    pub const EVT_FORMAT_TABLE: u16 = 1;
+    pub const EVT_MAIN_DEVICE: u16 = 2;
+    pub const EVT_TRANCHE_DONE: u16 = 3;
+    pub const EVT_TRANCHE_TARGET_DEVICE: u16 = 4;
+    pub const EVT_TRANCHE_FORMATS: u16 = 5;
+    pub const EVT_TRANCHE_FLAGS: u16 = 6;
 }

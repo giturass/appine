@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-22 (HEAD = 61dc0202)
 >
 > Decisions on engine/dbt made before it was split from engine keep their `engine` tags and live in `.agents/decisions/engine.md`: D6–D10, D13–D16, D18, D23, D25, D27–D29, and the Tier 1 halves of D2, D5, D17, D20, D22 and D24.
 
@@ -152,6 +152,22 @@
 - **Tradeoffs**: Adds one FFI entry point and one extra `nhost` parameter to internal `dbt_table_insert` in exchange for pool-safe startup-window closure without heuristic false positives.
 - **Watch out**: All `DbtSpace` pool reuses must continue passing through `appine_dbt_new` so `startup_sealed` and `startup_shared_words` never carry stale state across processes.
 - **Source**: 0881a88b
+
+### D53: CodeGroup invalidation passes caller `t->tag` into `dbt_invalidate_locked`
+
+- **What**: `appine_dbt_invalidate` (for non-`private_only` callers) and `dbt_code_changed` pass `t->tag` into `dbt_invalidate_locked`, backed by two-member CodeGroup regression tests covering `ic ivau`, small-range, large private-only, and shared-range invalidations.
+- **Why**: Omitting `t->tag` erased caller-member identity during shared CodeGroup invalidations and prevented isolating one member's private translations from sibling members.
+- **Tradeoffs**: Retains `invalidate_private_only_locked` as a separate path so `private_only` relocating-RELRO threads still avoid tainting shared `immutable` and `ro_immutable` tables.
+- **Watch out**: Any future direct caller of `dbt_invalidate_locked` must pass `t->tag` (reserving `0` for whole-space invalidations) so cross-member private invalidation does not regress.
+- **Source**: a29abb26
+
+### D54: `prepare_block` bypasses the anonymous template arena on writable executable guest pages
+
+- **What**: `prepare_block` reads `writable` from `dbt_exec_span_at` for page 0 and `x->src1_writable` via `dbt_extend_page1` for page 1, skipping `dbt_template_fetch` when page 0 is `APPINE_PROT_WRITE` and skipping `dbt_template_store` when page 0 or cross-page page 1 is writable.
+- **Why**: Storing ephemeral `rwxp` V8 JIT blocks across multi-isolate Electron/Node processes into the global 512 MiB `templates.arena` leaked ~161 MiB of `RssAnon` within seconds on warm `.dbt` runs, poisoned `QuiescentTracker`, and added shard-lock and `memcmp` churn.
+- **Tradeoffs**: `rwxp` JIT code and any legacy writable executable ELF segments forego cross-process anonymous template reuse and `.dbt` disk persistence, while W^X JITs that `mprotect` code pages to `r-xp` before execution remain unaffected.
+- **Watch out**: Monitor workloads using non-standard `rwxp` shared-code loaders and check `QuiescentTracker` stability on mixed `r-xp`/W^X JIT workloads such as Firefox SpiderMonkey.
+- **Source**: d1c3c68a
 
 ## Superseded
 

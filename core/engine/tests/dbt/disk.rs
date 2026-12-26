@@ -3434,6 +3434,19 @@ fn bg_prewarm_mapped_budget_eof_ro_collisions_cancel_and_races() {
     trim_dbt_pool();
 }
 
+fn run_isolated_disk_test(exact_name: &str) -> bool {
+    if std::env::var_os("APPINE_TEST_DBT_DISK_CHILD").is_some() {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", exact_name])
+        .env("APPINE_TEST_DBT_DISK_CHILD", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
 #[test]
 fn trim_anon_templates_stats_and_mark_source_from_disk() {
     use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
@@ -3442,19 +3455,9 @@ fn trim_anon_templates_stats_and_mark_source_from_disk() {
         fn appine_dbt_force_capacity_flush_for_test(dbt: *mut core::ffi::c_void);
     }
 
-    if !Dbt::is_supported() {
-        return;
-    }
-    if std::env::var_os("APPINE_TEST_DBT_DISK_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "disk::trim_anon_templates_stats_and_mark_source_from_disk",
-            ])
-            .env("APPINE_TEST_DBT_DISK_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if !Dbt::is_supported()
+        || !run_isolated_disk_test("disk::trim_anon_templates_stats_and_mark_source_from_disk")
+    {
         return;
     }
     appine_engine::install_fault_guard();
@@ -3648,19 +3651,11 @@ fn d4a_cross_half_prewarm_and_bg_prewarm_collision_forwarding() {
         fn appine_dbt_veneer_count_for_test(dbt: *const core::ffi::c_void) -> usize;
     }
 
-    if !Dbt::is_supported() {
-        return;
-    }
-    if std::env::var_os("APPINE_TEST_DBT_DISK_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "disk::d4a_cross_half_prewarm_and_bg_prewarm_collision_forwarding",
-            ])
-            .env("APPINE_TEST_DBT_DISK_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if !Dbt::is_supported()
+        || !run_isolated_disk_test(
+            "disk::d4a_cross_half_prewarm_and_bg_prewarm_collision_forwarding",
+        )
+    {
         return;
     }
     appine_engine::install_fault_guard();
@@ -4880,6 +4875,168 @@ fn seal_startup_closes_startup_tag_window_and_resets_on_pool_reuse() {
         .filter(|&&(pc, f)| pc >= BASE + 12 * 8 && (f & RECORD_FLAG_STARTUP) != 0)
         .count();
     assert_eq!(new_startup, 4);
+
+    trim_dbt_pool();
+}
+
+#[test]
+fn has_blocks_tracks_live_and_capacity_flushed_blocks() {
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut core::ffi::c_void);
+    }
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _pool = lock_pool();
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const BASE: u64 = 0x1000_0000;
+    const BASE2: u64 = BASE + PAGE_SIZE;
+    let mut page = Box::new(Page([0; 4096]));
+    for i in 0..4usize {
+        let off = i * 8;
+        page.0[off..off + 4].copy_from_slice(&movz_x0(10 + i as u16).to_le_bytes());
+        page.0[off + 4..off + 8].copy_from_slice(&SVC.to_le_bytes());
+    }
+    let mut page2 = Box::new(Page([0; 4096]));
+    page2.0[0..4].copy_from_slice(&movz_x0(77).to_le_bytes());
+    page2.0[4..8].copy_from_slice(&SVC.to_le_bytes());
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            BASE2,
+            NonNull::from(&mut *page2).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+
+    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    assert!(!space.has_blocks());
+    assert_eq!(space.block_count(), 0);
+
+    let mut dbt = Dbt::attach(&space, 0).unwrap();
+    let mut cpu = unsafe { Cpu::new(&mmu) };
+    for i in 0..4u64 {
+        cpu.state_mut().pc = BASE + i * 8;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 10 + i);
+    }
+    assert!(space.has_blocks());
+    assert_eq!(space.block_count(), 4);
+
+    // Trigger a real capacity flush by running a fresh block on BASE2: the 4 blocks on BASE
+    // move into flushed_items (flushed_live == 4) while BASE2 is the sole live block.
+    unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+    cpu.state_mut().pc = BASE2;
+    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 77);
+    assert!(space.has_blocks());
+    assert_eq!(space.block_count(), 5);
+
+    // Retiring the sole live block on BASE2 leaves live == 0, flushed_live == 4.
+    page2.0[0..4].copy_from_slice(&movz_x0(88).to_le_bytes());
+    dbt.invalidate(&cpu, BASE2, PAGE_SIZE);
+    assert!(space.has_blocks());
+    assert_eq!(space.block_count(), 4);
+
+    // Invalidating BASE clears flushed_live back to 0.
+    for i in 0..4usize {
+        let off = i * 8;
+        page.0[off..off + 4].copy_from_slice(&movz_x0(99).to_le_bytes());
+    }
+    dbt.invalidate(&cpu, BASE, PAGE_SIZE);
+    assert!(!space.has_blocks());
+    assert_eq!(space.block_count(), 0);
+
+    trim_dbt_pool();
+}
+
+#[test]
+fn writable_exec_pages_skip_anon_template_arena() {
+    if !Dbt::is_supported()
+        || !run_isolated_disk_test("disk::writable_exec_pages_skip_anon_template_arena")
+    {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const PAGE0: u64 = 0x78_0000; // rwxp
+    const PAGE1: u64 = 0x78_1000; // r-xp
+    const PAGE2: u64 = 0x78_2000; // rwxp
+    const ADD_X0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    const RWX: u32 = prot::READ | prot::WRITE | prot::EXEC;
+    const RX: u32 = prot::READ | prot::EXEC;
+
+    let mut p0 = Box::new(Page([0; 4096]));
+    let mut p1 = Box::new(Page([0; 4096]));
+    let mut p2 = Box::new(Page([0; 4096]));
+    // Pure rwxp block on PAGE0.
+    write_page_words(&mut p0, 0x000, &[movz_x0(11), ADD_X0_1, SVC]);
+    // Pure r-xp block on PAGE1.
+    write_page_words(&mut p1, 0x100, &[movz_x0(22), ADD_X0_1, SVC]);
+    // Cross-page block: starts at PAGE1 + 0xffc (r-xp), falls straight through into PAGE2 (rwxp).
+    write_page_words(&mut p1, 0xffc, &[movz_x0(33)]);
+    write_page_words(&mut p2, 0x000, &[ADD_X0_1, SVC]);
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        for (va, page, perms) in [
+            (PAGE0, &mut p0, RWX),
+            (PAGE1, &mut p1, RX),
+            (PAGE2, &mut p2, RWX),
+        ] {
+            mmu.map(va, NonNull::from(&mut **page).cast(), PAGE_SIZE, perms)
+                .unwrap();
+        }
+    }
+
+    assert_eq!(appine_engine::dbt_template_stats(), (0, 0));
+
+    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    let mut dbt = Dbt::attach(&space, 0).unwrap();
+    let mut cpu = unsafe { Cpu::new(&mmu) };
+
+    // 1. Pure rwxp block executes normally without touching templates.arena.
+    cpu.state_mut().pc = PAGE0;
+    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 12);
+    assert_eq!(appine_engine::dbt_template_stats(), (0, 0));
+
+    // 2. Cross-page r-xp -> rwxp block executes normally without storing into templates.arena.
+    cpu.state_mut().pc = PAGE1 + 0xffc;
+    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 34);
+    assert_eq!(appine_engine::dbt_template_stats(), (0, 0));
+
+    // 3. Pure r-xp block still populates templates.arena as before.
+    cpu.state_mut().pc = PAGE1 + 0x100;
+    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 23);
+    let (anon_rx, stores_rx) = appine_engine::dbt_template_stats();
+    assert!(anon_rx > 0);
+    assert_eq!(stores_rx, 1);
+
+    // 4. Making PAGE1 writable translates modified code accurately without storing into
+    // templates.arena.
+    mmu.protect(PAGE1, PAGE_SIZE, RWX).unwrap();
+    write_page_words(&mut p1, 0x100, &[movz_x0(44), ADD_X0_1, SVC]);
+    let space2 = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+    cpu.state_mut().pc = PAGE1 + 0x100;
+    assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 45);
+    assert_eq!(appine_engine::dbt_template_stats(), (anon_rx, stores_rx));
 
     trim_dbt_pool();
 }

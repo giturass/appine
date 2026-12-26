@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/inotify.md` for the paired decision history.
 >
 > Verified: 2026-12-20 (full refresh: 3 research concerns, 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
+>
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: `Opened::drop` notes released inodes via `tl_sweep::note_inode_released` for edge-triggered `evict_unlinked_tmpfs_for_released` sweeps)
 
 ## Responsibilities
 
@@ -50,7 +52,7 @@ Outside the module: VFS stores, tmpfs, overlay, and FUSE node lifetimes (`kernel
 
 - `Opened` holds `(Weak<RefCell<Registry>>, slot)` indexing `Registry::records` (`assert!(records.len() < u32::MAX)`). `Opened::new` allocates from `free` or appends, prepends `slot` onto `opened[ino]`'s intrusive doubly-linked list (`NO_SLOT = u32::MAX`), pre-reserves `name` capacity (`NAME_MAX.max(len)` / `fuse::NAME_MAX.max(len)` when `parent` is `Some`), and registers `slot` in `doomed[ino]` if `ino` is already doomed.
 - `O_PATH` opens set `close = 0`. Non-`O_PATH` `/proc/<pid>/fd/<n>` memfd reopens see `source.pseudo == true` and stay `unlinked = false` on the first reopen.
-- On last `Opened::drop`, the record unlinks from `opened[ino]`. If `opened[ino]` becomes empty and `store::is_ephemeral_ino(ino)` (`[1 << 61, 1 << 62)`), `ino` is pushed to `Registry::closed_ephemeral` and `tl_sweep::EPHEMERAL_CLOSED` is flagged so `post_syscall_sweeps` -> `evict_unlinked_tmpfs` reclaims orphaned tmpfs files. If `close != 0`, `notify_open` emits the close event; `Watches::closed` pops `slot` from `doomed[ino]` and fires `IN_DELETE_SELF` (+ `IN_IGNORED`) once the last doomed open closes. `record.name.clear()` preserves buffer capacity on `free`.
+- On last `Opened::drop`, the record unlinks from `opened[ino]`. When `opened[ino]` becomes empty, it calls `tl_sweep::note_inode_released(ino)` (recording `ino` for edge-triggered eviction when `EVICTABLE_INODES > 0`), and if `store::is_ephemeral_ino(ino)` (`[1 << 61, 1 << 62)`), also pushes `ino` to `Registry::closed_ephemeral` and flags `tl_sweep::EPHEMERAL_CLOSED` so `post_syscall_sweeps` -> `collect_released` -> `evict_unlinked_tmpfs_for_released` reclaims orphaned tmpfs/store files. If `close != 0`, `notify_open` emits the close event; `Watches::closed` pops `slot` from `doomed[ino]` and fires `IN_DELETE_SELF` (+ `IN_IGNORED`) once the last doomed open closes. `record.name.clear()` preserves buffer capacity on `free`.
 - `ExecOpens` wraps execution/interpreter opens across `FUSE_RETRY` restarts in `execve`/`execveat` (`expect_fuse`, `fuse_opened`, `retry`, `accessed`, `take_last`, `close`), ensuring FUSE files open once without duplicate `IN_OPEN`/`IN_ACCESS`/`IN_CLOSE` records.
 - `NsPin` (`pin_ns`, `OpenFile::pin_ns`, `Mount::ns_pin`) deduplicates active `ns_id` instances in `Registry::ns_stashed`. Dropping the last `NsPin` uses `try_borrow_mut()` to erase `ns_id` from `ns_stashed` without removing existing watches from `by_ino`.
 
@@ -68,11 +70,11 @@ Outside the module: VFS stores, tmpfs, overlay, and FUSE node lifetimes (`kernel
 
 ### Inbound
 
-- `kernel/fileio` (open, close/drop via `OpenFile`, read/write/getdents/fallocate/truncate/chmod/chown/utimensat/mkdir/mknod/symlink/link/unlink/rename, `evict_unlinked_tmpfs`, `host_unshared`), `kernel/overlay` (`overlay_copy_up_events`, `unlink_overlay`, `link_overlay`, `rename_overlay`, `sweep_overlays`), `kernel/xattr` (`attrib`), `kernel/unix` (`created_events` on `bind`), `kernel/fuse` (`make`/`remove`/`rename_locked`, `in_use`), `kernel/process` (`ExecOpens` in `execve`/`execveat`), `kernel/ns` (`pin_ns` / `OpenFile::pin_ns` / `Mount::ns_pin`), `kernel/poll` (`ready`, `queued`, `wake::of`), `kernel/procfs` (`fdinfo`, `describe`, `/proc/sys/fs/inotify/*`), `kernel/cgroup` (`flush_changes`, `Observed::is_watched`, controller enablement), `kernel/boot` (`machine::store_changed` from `lib::browse_changing`).
+- `kernel/fileio` (open, close/drop via `OpenFile`, read/write/getdents/fallocate/truncate/chmod/chown/utimensat/mkdir/mknod/symlink/link/unlink/rename, `evict_unlinked_tmpfs{,_for_released}`, `host_unshared`), `kernel/overlay` (`overlay_copy_up_events`, `unlink_overlay`, `link_overlay`, `rename_overlay`, `sweep_overlays`), `kernel/xattr` (`attrib`), `kernel/unix` (`created_events` on `bind`), `kernel/fuse` (`make`/`remove`/`rename_locked`, `in_use`), `kernel/process` (`ExecOpens` in `execve`/`execveat`), `kernel/ns` (`pin_ns` / `OpenFile::pin_ns` / `Mount::ns_pin`), `kernel/poll` (`ready`, `queued`, `wake::of`), `kernel/procfs` (`fdinfo`, `describe`, `/proc/sys/fs/inotify/*`), `kernel/cgroup` (`flush_changes`, `Observed::is_watched`, controller enablement), `kernel/boot` (`machine::store_changed` from `lib::browse_changing`).
 
 ### Outbound
 
-- `kernel/vfs` (`Vfs`, `Store::is_ephemeral_ino`), `kernel/overlay` (`overlay::key`, `of_key`), `kernel/fuse` (`fuse::key`, `id_of`, `NAME_MAX`, `cached_attr`), `kernel/cgroup` (`key`, `is_key`, `observe`, `observe_all`), `kernel/procfs` (`PseudoNode`, `node_ino`), `kernel/fileio` (`lookup_at`, `exe_file`, `host_unshared`), `kernel/syscall` (`tl_sweep::EPHEMERAL_CLOSED`), `kernel/process` (`request_wake_object`, `wake`).
+- `kernel/vfs` (`Vfs`, `Store::is_ephemeral_ino`), `kernel/overlay` (`overlay::key`, `of_key`), `kernel/fuse` (`fuse::key`, `id_of`, `NAME_MAX`, `cached_attr`), `kernel/cgroup` (`key`, `is_key`, `observe`, `observe_all`), `kernel/procfs` (`PseudoNode`, `node_ino`), `kernel/fileio` (`lookup_at`, `exe_file`, `host_unshared`), `kernel/syscall` (`tl_sweep::{EPHEMERAL_CLOSED, note_inode_released}`), `kernel/process` (`request_wake_object`, `wake`).
 
 ## Invariants and gotchas
 

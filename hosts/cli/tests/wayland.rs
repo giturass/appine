@@ -179,6 +179,7 @@ fn wayland_shm_guest_end_to_end() {
 
         let options = MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.path().to_path_buf()),
             memory_limit: None,
             low_port_offset: None,
@@ -203,14 +204,17 @@ fn wayland_shm_guest_end_to_end() {
         let snap1 = comp.snapshot();
         assert_eq!(snap1.layers.len(), 1);
         assert!(
-            snap1.layers[0].buffer.as_shm().is_zero_copy(),
+            snap1.layers[0]
+                .buffer
+                .as_shm()
+                .is_some_and(|shm| shm.is_zero_copy()),
             "tier {tier:?}: guest memfd wl_shm pool must use kernel-guarded zero-copy MAP_SHARED"
         );
         assert_eq!(
             snap1.layers[0]
                 .buffer
                 .as_shm()
-                .try_with_mapped_bytes(|b| b.len()),
+                .and_then(|shm| shm.try_with_mapped_bytes(|b| b.len())),
             Some(Ok(120 * 80 * 4)),
             "tier {tier:?}: try_with_mapped_bytes must expose full mapped buffer slice"
         );

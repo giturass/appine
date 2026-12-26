@@ -28,7 +28,7 @@ const MAP_VALIDATE_KNOWN: u32 = flags::MAP_TYPE
     | flags::MAP_FIXED
     | flags::MAP_ANONYMOUS
     | 0x0100 // MAP_GROWSDOWN
-    | 0x0800 // MAP_DENYWRITE
+    | flags::MAP_DENYWRITE
     | 0x1000 // MAP_EXECUTABLE
     | 0x2000 // MAP_LOCKED
     | 0x4000 // MAP_NORESERVE
@@ -63,6 +63,54 @@ const MCL_CURRENT: u32 = 1;
 const MCL_FUTURE: u32 = 2;
 const MCL_ONFAULT: u32 = 4;
 
+/// Matches glibc `ld-linux-aarch64`'s aligned segment reservation
+/// `mmap(NULL, span + p_align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE, -1, 0)`
+/// issued right after opening and inspecting a shared library via `openat`/`openat2`.
+fn canonical_reserve_key(
+    cx: &Cx<'_>,
+    addr: u64,
+    len: u64,
+    prot: u32,
+    flags: u32,
+    kind: u32,
+) -> Option<u64> {
+    if addr != 0
+        || prot != 0
+        || kind != flags::MAP_PRIVATE
+        || flags & (flags::MAP_ANONYMOUS | flags::MAP_DENYWRITE)
+            != (flags::MAP_ANONYMOUS | flags::MAP_DENYWRITE)
+        || flags & (flags::MAP_FIXED | flags::MAP_FIXED_NOREPLACE) != 0
+    {
+        return None;
+    }
+    let aligned_len = len
+        .checked_next_multiple_of(PAGE_SIZE)
+        .filter(|&l| l != 0)?;
+    let (fd, expected_ino) = cx.task.last_ro_regular_fd.take()?;
+    let file = cx.fds().get(fd).ok()?;
+    let f = file.borrow();
+    if f.pseudo || !f.readable() || f.writable() || on_noexec(cx, &f) {
+        return None;
+    }
+    let FileKind::Regular {
+        file: host, ino, ..
+    } = &f.kind
+    else {
+        return None;
+    };
+    if *ino != expected_ino {
+        return None;
+    }
+    if let Ok(vfs) = cx.vfs()
+        && f.node()
+            .and_then(|n| vfs.mapped_tmpfs_dev(&n, *ino))
+            .is_some()
+    {
+        return None;
+    }
+    Mm::canonical_reserve_key_for_fd(host.as_raw_fd(), aligned_len)
+}
+
 pub(super) fn mmap(
     cx: &mut Cx<'_>,
     addr: u64,
@@ -82,7 +130,12 @@ pub(super) fn mmap(
     let implies_exec = prot & prot::READ != 0
         && read_implies_exec(cx)
         && !(prot & prot::WRITE != 0 && cx.mm().mdwe_refuse_exec_gain());
-    if !offset.is_multiple_of(PAGE_SIZE) {
+    let page_size = if cx.task.native_exec.get() {
+        crate::native::host_page_size()
+    } else {
+        PAGE_SIZE
+    };
+    if !offset.is_multiple_of(page_size) {
         return Err(Errno::EINVAL);
     }
     let kind = match flags & flags::MAP_TYPE {
@@ -254,31 +307,34 @@ pub(super) fn mmap(
                 label = Some((f.path.clone(), st.st_ino));
                 Some((raw, offset, f.writable()))
             }
-            FileKind::Render { ino, file } => {
+            FileKind::Render { .. } | FileKind::DmaBuf(_) | FileKind::AlsaPcm { .. } => {
                 if !f.readable() || (shared_write && !f.writable()) {
                     return Err(Errno::EACCES);
                 }
                 if !shared || prot & prot::EXEC != 0 || growsdown {
                     return Err(Errno::EINVAL);
                 }
-                gpu_mapping = Some(file.mapping(offset, len)?);
-                label = Some((f.path.clone(), *ino));
-                if !f.pseudo {
-                    file_mnt = Some(f.mnt);
-                }
-                deny_write = !f.writable();
-                None
-            }
-            FileKind::AlsaPcm { ino, file } => {
-                if !f.readable() || (shared_write && !f.writable()) {
-                    return Err(Errno::EACCES);
-                }
-                if !shared || prot & prot::EXEC != 0 || growsdown {
-                    return Err(Errno::EINVAL);
-                }
-                gpu_mapping = Some(file.mapping(offset, len)?);
-                label = Some((f.path.clone(), *ino));
-                if !f.pseudo {
+                let (mapping, map_label, set_mnt) = match &f.kind {
+                    FileKind::Render { ino, file } => (
+                        file.mapping(offset, len)?,
+                        (f.path.clone(), *ino),
+                        !f.pseudo,
+                    ),
+                    FileKind::DmaBuf(dmabuf) => (
+                        dmabuf.mapping(offset, len)?,
+                        (Some(dmabuf.path().into()), dmabuf.ino()),
+                        false,
+                    ),
+                    FileKind::AlsaPcm { ino, file } => (
+                        file.mapping(offset, len)?,
+                        (f.path.clone(), *ino),
+                        !f.pseudo,
+                    ),
+                    _ => unreachable!(),
+                };
+                gpu_mapping = Some(mapping);
+                label = Some(map_label);
+                if set_mnt {
                     file_mnt = Some(f.mnt);
                 }
                 deny_write = !f.writable();
@@ -323,7 +379,7 @@ pub(super) fn mmap(
             _ => return Err(Errno::ENODEV),
         }
     };
-    if let Some(aligned) = len.checked_next_multiple_of(PAGE_SIZE).filter(|&l| l != 0) {
+    if let Some(aligned) = len.checked_next_multiple_of(page_size).filter(|&l| l != 0) {
         cx.mm().check_mmap_prot(prot)?;
         let map_locked = flags & flags::MAP_LOCKED != 0;
         if map_locked && cx.memlock_limit() == 0 {
@@ -334,13 +390,102 @@ pub(super) fn mmap(
             check_memlock_future(cx, aligned)?;
         }
     }
+    if cx.task.native_exec.get() {
+        // Unpopulated FUSE fill FDs rely on soft-MMU demand paging and must not be handed raw
+        // to the native helper.
+        if fuse_fill.is_some() {
+            return Err(Errno::ENODEV);
+        }
+        let mut nb = cx.task.native.borrow_mut();
+        if let Some(nt) = nb.as_mut() {
+            let shared_map = kind == flags::MAP_SHARED;
+            let label_owned = label.map(|(name, ino)| (name.map(|n| n.to_vec()), ino));
+            if let Some(mapping) = gpu_mapping {
+                let (host_fd, off) = mapping.backing_fd().ok_or(Errno::ENODEV)?;
+                let readonly_only = shared_map && deny_write;
+                nt.stage_map_fd(
+                    host_fd,
+                    readonly_only,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    off,
+                    label_owned,
+                    Some(mapping),
+                    false,
+                )?;
+            } else if let Some((host_fd, off, may_write)) = file {
+                let readonly_only = shared_map && (!may_write || deny_write);
+                let scan_fast_svc = (prot & prot::EXEC) != 0
+                    && !shared_map
+                    && crate::native::should_scan_fast_svc_lib(
+                        label_owned.as_ref().and_then(|(n, _)| n.as_deref()),
+                    );
+                nt.stage_map_fd(
+                    host_fd,
+                    readonly_only,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    off,
+                    label_owned,
+                    None,
+                    scan_fast_svc,
+                )?;
+            } else if shared_map && deny_write {
+                // Read-only MAP_SHARED of /dev/zero: back with a sparse read-only memfd so
+                // helper-local mprotect(PROT_WRITE) cannot escalate VM_MAYWRITE.
+                let aligned = len
+                    .checked_next_multiple_of(page_size)
+                    .ok_or(Errno::ENOMEM)?;
+                let mfd = appine_hal::memfd(c"appine-native-ro-zero").map_err(Errno)?;
+                libc::off_t::try_from(aligned).map_err(|_| Errno::ENOMEM)?;
+                mfd.set_len(aligned)
+                    .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::ENOMEM)))?;
+                nt.stage_map_fd(
+                    mfd.as_raw_fd(),
+                    true,
+                    addr,
+                    len,
+                    prot,
+                    flags & !flags::MAP_ANONYMOUS,
+                    0,
+                    label_owned,
+                    None,
+                    false,
+                )?;
+            } else {
+                nt.stage_map_anon(addr, len, prot, flags);
+            }
+            drop(nb);
+            drop(mapping_object);
+            if let Some(file) = accessed {
+                super::fs::file_accessed(cx, &file.borrow());
+            }
+            return Ok(0);
+        }
+    }
     let start = if let Some(mapping) = gpu_mapping {
         cx.mm_mut().mmap_gpu(addr, len, prot, flags, mapping)?
     } else if let Some(fill) = &fuse_fill {
         cx.mm_mut()
             .mmap_fill(addr, len, prot, flags, (fill.clone(), offset))?
     } else {
-        cx.mm_mut().map(addr, len, prot, flags, file, file_source)?
+        let reserve_key = file
+            .is_none()
+            .then(|| canonical_reserve_key(cx, addr, len, prot, flags, kind))
+            .flatten();
+        cx.mm_mut().map_with_canonical_key(
+            addr,
+            len,
+            prot,
+            flags,
+            file,
+            file_source,
+            reserve_key,
+        )?
     };
     drop(mapping_object);
     if let Some(file) = accessed {
@@ -551,10 +696,15 @@ pub(super) fn read_implies_exec(cx: &Cx<'_>) -> bool {
     cx.t.group.borrow().personality & crate::process::READ_IMPLIES_EXEC != 0
 }
 
-/// The open file is on a noexec mount (Linux's `path_noexec`): it can never be mapped
-/// executable.
+/// The open file is on a noexec mount (Linux's `path_noexec`) or is a non-executable device/buffer
+/// file (dma-buf, render node, ALSA PCM): it can never be mapped executable, so
+/// `READ_IMPLIES_EXEC` must not inject `PROT_EXEC`.
 fn on_noexec(cx: &Cx<'_>, f: &OpenFile) -> bool {
-    f.node()
+    matches!(
+        f.kind,
+        FileKind::DmaBuf(_) | FileKind::Render { .. } | FileKind::AlsaPcm { .. }
+    ) || f
+        .node()
         .and_then(|n| cx.vfs().ok()?.mount_flags(&n))
         .is_some_and(|m| m & ms::NOEXEC != 0)
 }
@@ -934,6 +1084,13 @@ pub(super) fn mseal(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32) -> SysResu
 }
 
 pub(super) fn munmap(cx: &mut Cx<'_>, addr: u64, len: u64) -> SysResult {
+    if cx.task.native_exec.get() {
+        let aligned = len
+            .checked_next_multiple_of(crate::native::host_page_size())
+            .ok_or(Errno::EINVAL)?;
+        cx.mm_mut().native_unmap(addr, aligned);
+        return Ok(0);
+    }
     cx.mm_mut().munmap(addr, len)?;
     // A segment marked for removal goes with its last attachment, whatever detaches it
     crate::ipc::reap_shm(cx.k());
@@ -1220,6 +1377,99 @@ mod tests {
             assert!(g1.borrow().maxrss_kb >= 64);
             assert!(g2.borrow().maxrss_kb >= 64);
             assert_eq!(g1.borrow().maxrss_kb, g2.borrow().maxrss_kb);
+        });
+    }
+
+    #[test]
+    fn glibc_aligned_library_reserve_places_in_canonical_slot() {
+        use crate::fd::oflags;
+        use crate::mm::{CANONICAL_LIB_END, CANONICAL_LIB_START, LEAF_SPAN};
+        use std::io::Write;
+
+        const AT_FDCWD: i32 = -100;
+        const ALIGN_64K: u64 = 0x1_0000;
+        const GLIBC_RESERVE_FLAGS: u32 =
+            flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_DENYWRITE;
+        const GLIBC_OVERLAY_FLAGS: u32 =
+            flags::MAP_PRIVATE | flags::MAP_FIXED | flags::MAP_DENYWRITE;
+
+        let (so_bytes, so_span) =
+            crate::mm::tests::make_test_so_aligned(Some(&[0x55; 20]), true, true, ALIGN_64K);
+        // Simulate glibc passing an unaligned raw maplength (`allocend`) + p_align.
+        let raw_reserve_len = (so_span - 0x200) + ALIGN_64K;
+
+        let open_store_so = |cx: &mut Cx<'_>, scratch: u64, name: &[u8], open_flags: u32| {
+            let (_, mut f) = cx
+                .vfs()
+                .unwrap()
+                .store()
+                .create_file(crate::vfs::store::ROOT, name, 0o755, 0, 0)
+                .unwrap();
+            f.write_all(&so_bytes).unwrap();
+            let mut path = Vec::with_capacity(name.len() + 2);
+            path.push(b'/');
+            path.extend_from_slice(name);
+            path.push(0);
+            cx.mm_mut().write_kernel(scratch, &path).unwrap();
+            crate::syscall::fs::openat(cx, AT_FDCWD, scratch, open_flags, 0).unwrap() as i32
+        };
+
+        let run_load = |extra_anon_mmaps: usize, close_before_reserve: bool| {
+            let mut result = 0u64;
+            crate::syscall::fs::tests::with_guest(0, |cx, scratch, _| {
+                for _ in 0..extra_anon_mmaps {
+                    mmap(cx, 0, LEAF_SPAN, RW, ANON, -1, 0).unwrap();
+                }
+                let fd = open_store_so(
+                    cx,
+                    scratch,
+                    b"libglibc.so",
+                    oflags::O_RDONLY | oflags::O_CLOEXEC,
+                );
+                // Intervening anonymous RW allocation (as glibc ld.so's internal malloc does
+                // between openat/fstat and _dl_map_segments) must not disturb the hint.
+                mmap(cx, 0, 2 * PAGE_SIZE, RW, ANON, -1, 0).unwrap();
+                if close_before_reserve {
+                    crate::syscall::fs::close(cx, fd).unwrap();
+                }
+                let base = mmap(cx, 0, raw_reserve_len, 0, GLIBC_RESERVE_FLAGS, -1, 0).unwrap();
+                if !close_before_reserve {
+                    assert_eq!(base % LEAF_SPAN, 0);
+                    let mapped = mmap(
+                        cx,
+                        base,
+                        so_span - 0x200,
+                        prot::READ,
+                        GLIBC_OVERLAY_FLAGS,
+                        fd,
+                        0,
+                    )
+                    .unwrap();
+                    assert_eq!(mapped, base);
+                    crate::syscall::fs::close(cx, fd).unwrap();
+                }
+                result = base;
+            });
+            result
+        };
+
+        let base_a = run_load(0, false);
+        let base_b = run_load(5, false);
+        assert_eq!(base_a, base_b);
+        assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&base_a));
+        assert_eq!(base_a % LEAF_SPAN, 0);
+
+        // Closing the library fd before the reservation must NOT hit the canonical window.
+        assert!(run_load(0, true) >= CANONICAL_LIB_END);
+
+        // A second reservation without a fresh openat must NOT reuse the consumed hint.
+        crate::syscall::fs::tests::with_guest(0, |cx, scratch, _| {
+            let fd = open_store_so(cx, scratch, b"libonce.so", oflags::O_RDONLY);
+            let first = mmap(cx, 0, raw_reserve_len, 0, GLIBC_RESERVE_FLAGS, -1, 0).unwrap();
+            let second = mmap(cx, 0, raw_reserve_len, 0, GLIBC_RESERVE_FLAGS, -1, 0).unwrap();
+            assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&first));
+            assert!(second >= CANONICAL_LIB_END);
+            crate::syscall::fs::close(cx, fd).unwrap();
         });
     }
 }

@@ -136,6 +136,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private lateinit var tier: Preference
     private lateinit var gpu: SwitchPreferenceCompat
+    private lateinit var gpuDmabuf: SwitchPreferenceCompat
     private lateinit var gui: SwitchPreferenceCompat
     private lateinit var export: Preference
     private var exporting = false
@@ -206,26 +207,25 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             Toast.makeText(requireContext(), getString(R.string.login_changed, who), Toast.LENGTH_SHORT).show()
         }
         tier = action(R.string.settings_tier) { onTier() }
-        gpu = SwitchPreferenceCompat(requireContext()).configure(R.string.settings_gpu).apply {
-            widgetLayoutResource = R.layout.preference_switch
-            setOnPreferenceChangeListener { _, value ->
-                val s = service ?: return@setOnPreferenceChangeListener false
-                if (s.machine == 0L || s.switching != null) return@setOnPreferenceChangeListener false
-                confirmGpu(value as Boolean)
-                // Only the service's restart changes the saved value and switch state.
-                false
-            }
-        }
-        gui = SwitchPreferenceCompat(requireContext()).configure(R.string.settings_gui).apply {
-            widgetLayoutResource = R.layout.preference_switch
-            setOnPreferenceChangeListener { _, value ->
-                val s = service ?: return@setOnPreferenceChangeListener false
-                if (s.machine == 0L || s.switching != null) return@setOnPreferenceChangeListener false
-                confirmGui(value as Boolean)
-                // Only the service's restart changes the saved value and switch state.
-                false
-            }
-        }
+        gpu = restartToggle(
+            R.string.settings_gpu,
+            R.string.gpu_enable_message,
+            R.string.gpu_disable_message,
+            apply = TerminalService::setGpu,
+        )
+        gpuDmabuf = restartToggle(
+            R.string.settings_gpu_dmabuf,
+            R.string.gpu_dmabuf_enable_message,
+            R.string.gpu_dmabuf_disable_message,
+            canChange = { gpuDmabufEnabled(it.machine != 0L, it.switching != null, it.gpu, it.gpuAvailable) },
+            apply = TerminalService::setGpuDmabuf,
+        )
+        gui = restartToggle(
+            R.string.settings_gui,
+            R.string.gui_enable_message,
+            R.string.gui_disable_message,
+            apply = TerminalService::setGui,
+        )
         export = action(R.string.settings_export_logs) {
             chooseLogExport()
         }.apply {
@@ -293,7 +293,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
         group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, sharedStorage, fileAccess)
         group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
-        group(R.string.settings_group_debug, tier, gui, gpu, export)
+        group(R.string.settings_group_debug, tier, gui, gpu, gpuDmabuf, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
         render()
     }
@@ -524,6 +524,33 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             }
         }
 
+    private fun restartToggle(
+        title: Int,
+        enableMessage: Int,
+        disableMessage: Int,
+        canChange: (TerminalService) -> Boolean = { it.machine != 0L && it.switching == null },
+        apply: (TerminalService, Boolean) -> Unit,
+    ): SwitchPreferenceCompat = SwitchPreferenceCompat(requireContext()).configure(title).apply {
+        widgetLayoutResource = R.layout.preference_switch
+        setOnPreferenceChangeListener { _, value ->
+            val s = service ?: return@setOnPreferenceChangeListener false
+            if (!canChange(s)) return@setOnPreferenceChangeListener false
+            val enabled = value as Boolean
+            confirmRestart(if (enabled) enableMessage else disableMessage) { apply(it, enabled) }
+            // Only the service's restart changes the saved value and switch state.
+            false
+        }
+    }
+
+    private fun confirmRestart(message: Int, apply: (TerminalService) -> Unit) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.restart_title)
+            .setMessage(message)
+            .setPositiveButton(R.string.restart) { _, _ -> service?.let(apply) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
     private fun choice(title: Int, change: (TerminalService, String) -> Unit): ListPreference =
         ListPreference(requireContext()).configure(title).apply {
             widgetLayoutResource = R.layout.settings_navigation
@@ -617,7 +644,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private fun render() {
         val s = service
         if (s == null) {
-            for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, gui, runPolicy, fileAccess, privacy,
+            for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, gpuDmabuf, gui, runPolicy, fileAccess, privacy,
                 terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
             return
         }
@@ -643,9 +670,14 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         exportBackup.set(getString(R.string.export_backup_summary), s.canExport && !backupPending.exportBusy)
         importBackup.set(getString(R.string.import_backup_summary), s.canImport && !backupPending.importBusy)
         reset.set(getString(R.string.reset_summary), s.canSwitch)
-        tier.set(getString(if (s.tier == 0) R.string.tier_0_summary else R.string.tier_1_summary), idle)
+        tier.set(getString(tierSummaryRes(s.tier)), idle)
         val gpuSummary = if (running && s.gpu && !s.gpuAvailable) R.string.gpu_unavailable else R.string.gpu_summary
         gpu.set(getString(gpuSummary), idle, s.gpu)
+        gpuDmabuf.set(
+            getString(gpuDmabufSummary(running, s.gpu, s.gpuAvailable)),
+            gpuDmabufEnabled(running, sw != null, s.gpu, s.gpuAvailable),
+            s.gpuDmabuf,
+        )
         gui.set(getString(R.string.gui_summary), idle, s.gui)
         account.entries = (listOf(getString(R.string.login_auto_choice), ConsolePty.LOGIN_ROOT) + accounts.map { it.name }).toTypedArray()
         account.entryValues = (listOf(ConsolePty.LOGIN_AUTO, ConsolePty.LOGIN_ROOT) + accounts.map { it.name }).toTypedArray()
@@ -927,38 +959,16 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private fun onTier() {
         val s = service ?: return
-        val tiers = intArrayOf(1, 0)
-        val labels = arrayOf(getString(R.string.tier_1), getString(R.string.tier_0))
+        val tiers = tierOptions(Settings.isTier2Supported(), Settings.isTier3Supported())
+        val labels = Array(tiers.size) { getString(tierLabelRes(tiers[it])) }
+        val checked = tiers.indexOf(s.tier).coerceAtLeast(0)
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.settings_tier)
-            .setSingleChoiceItems(labels, tiers.indexOf(s.tier)) { dialog, i ->
+            .setSingleChoiceItems(labels, checked) { dialog, i ->
                 dialog.dismiss()
                 if (tiers[i] == s.tier) return@setSingleChoiceItems
-                MaterialAlertDialogBuilder(requireContext())
-                    .setTitle(R.string.restart_title)
-                    .setMessage(R.string.restart_message)
-                    .setPositiveButton(R.string.restart) { _, _ -> service?.setTier(tiers[i]) }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .showPrivate()
+                confirmRestart(tierRestartMessageRes(tiers[i])) { it.setTier(tiers[i]) }
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .showPrivate()
-    }
-
-    private fun confirmGpu(enabled: Boolean) {
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.restart_title)
-            .setMessage(if (enabled) R.string.gpu_enable_message else R.string.gpu_disable_message)
-            .setPositiveButton(R.string.restart) { _, _ -> service?.setGpu(enabled) }
-            .setNegativeButton(android.R.string.cancel, null)
-            .showPrivate()
-    }
-
-    private fun confirmGui(enabled: Boolean) {
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.restart_title)
-            .setMessage(if (enabled) R.string.gui_enable_message else R.string.gui_disable_message)
-            .setPositiveButton(R.string.restart) { _, _ -> service?.setGui(enabled) }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
     }
@@ -999,6 +1009,53 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             "application/x-compressed-tar",
             "application/octet-stream",
         )
+
+        internal fun tierOptions(
+            tier2Supported: Boolean,
+            tier3Supported: Boolean = true,
+        ): IntArray = buildList {
+            add(1)
+            if (tier2Supported) add(2)
+            if (tier3Supported) add(3)
+            add(0)
+        }.toIntArray()
+
+        internal fun tierLabelRes(tier: Int): Int = when (tier) {
+            0 -> R.string.tier_0
+            2 -> R.string.tier_2
+            3 -> R.string.tier_3
+            else -> R.string.tier_1
+        }
+
+        internal fun tierSummaryRes(tier: Int): Int = when (tier) {
+            0 -> R.string.tier_0_summary
+            2 -> R.string.tier_2_summary
+            3 -> R.string.tier_3_summary
+            else -> R.string.tier_1_summary
+        }
+
+        internal fun tierRestartMessageRes(tier: Int): Int = when (tier) {
+            2 -> R.string.tier_2_enable_message
+            3 -> R.string.tier_3_enable_message
+            else -> R.string.restart_message
+        }
+
+        internal fun gpuDmabufEnabled(
+            running: Boolean,
+            switching: Boolean,
+            gpu: Boolean,
+            gpuAvailable: Boolean,
+        ): Boolean = running && !switching && gpu && gpuAvailable
+
+        internal fun gpuDmabufSummary(
+            running: Boolean,
+            gpu: Boolean,
+            gpuAvailable: Boolean,
+        ): Int = when {
+            !gpu -> R.string.gpu_dmabuf_requires_gpu
+            running && !gpuAvailable -> R.string.gpu_unavailable
+            else -> R.string.gpu_dmabuf_summary
+        }
     }
 }
 

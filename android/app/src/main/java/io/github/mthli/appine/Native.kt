@@ -233,9 +233,16 @@ internal object Native {
     @JvmStatic
     external fun browseWritten(store: String, top: String, path: String)
 
+    /** Whether the current host supports Tier 3 native execution (`libappine_native_guest.so`). */
+    @JvmStatic
+    external fun isNativeSupported(): Boolean
+
     /**
-     * Starts the kernel; [tier] 0 is the interpreter, 1 is the DBT; [gpu] probes the Venus
-     * renderer; [gui] exposes the native Wayland compositor at `/run/appine/wayland-0`.
+     * Starts the kernel; [tier] 0 is the interpreter, 1 is the Tier 1 DBT, 2 is Tier 2
+     * (Direct Arena DBT on 4 KiB-page hosts, falling back to Tier 1 otherwise), and 3 is Tier 3
+     * (ARM64 native execution with Tier 1 DBT fallback); [gpu] probes the
+     * Venus renderer; [gui] exposes the native Wayland compositor at `/run/appine/wayland-0`;
+     * [dmabuf] enables experimental dma-buf emulation and presentation when [gpu] is also on.
      * [sharedStorage] is mounted at /storage/emulated/0 and /sdcard; null disables it for isolated tests.
      */
     @JvmStatic
@@ -246,6 +253,7 @@ internal object Native {
         tier: Int,
         gpu: Boolean = false,
         gui: Boolean = false,
+        dmabuf: Boolean = false,
         sharedStorage: String? = Environment.getExternalStorageDirectory().absolutePath,
     ): Long
 
@@ -270,6 +278,7 @@ internal object Native {
         heightPx: Int,
         density: Float,
         scaleOverride: Float,
+        refreshMhz: Int,
     )
 
     /** Detaches the display [Surface], tearing down EGL/GLES and pausing frame callbacks. */
@@ -280,9 +289,31 @@ internal object Native {
     @JvmStatic
     external fun displayVsync(machine: Long, timestampMs: Long)
 
+    /**
+     * Drives one phase-aligned VSync tick with `CLOCK_MONOTONIC` nanosecond `frameTimeNanos` from
+     * Choreographer; returns `true` when Choreographer should stay self-armed for the next VSync.
+     */
+    @JvmStatic
+    external fun displayVsyncNanos(machine: Long, frameTimeNanos: Long): Boolean
+
+    /** Returns Linux thread IDs (`appine-gles`, `appine-wayland`) for ADPF PerformanceHintSession. */
+    @JvmStatic
+    external fun displayPerfThreadIds(machine: Long): IntArray?
+
+    /**
+     * Drains and returns the latest completed render frame work duration in nanoseconds (`0` when
+     * no frame completed since the last query), for Android ADPF work-duration reporting.
+     */
+    @JvmStatic
+    external fun displayTakeWorkDurationNanos(machine: Long): Long
+
     /** Updates display scaling (`<= 0f` = Auto) and reconfigures outputs and windows. */
     @JvmStatic
     external fun displaySetScale(machine: Long, scaleOverride: Float)
+
+    /** Updates the active display refresh rate in millihertz (e.g. `120_000` for 120 Hz). */
+    @JvmStatic
+    external fun displaySetRefreshRate(machine: Long, refreshMhz: Int)
 
     /** Returns mapped Wayland toplevel summaries as `id\ttitle\tappId\tactive`, or null. */
     @JvmStatic

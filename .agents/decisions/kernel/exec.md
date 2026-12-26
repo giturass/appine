@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/exec"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-22 (HEAD = 61dc0202)
 >
 > Decisions on execve and the ELF loader made before kernel/exec was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D7, D17, D31, D41, D43, D46 and D51.
 
@@ -126,6 +126,14 @@
 - **Tradeoffs**: Forgoes pre-compiling `DT_INIT_ARRAY` static constructors on constructor-heavy libraries like `libLLVM.so.22.1` (running off Firefox Parent's critical path in async `glxtest`).
 - **Watch out**: Revisit only if a critical-path workload emerges whose cold startup is dominated by large `DT_INIT_ARRAY` constructors with a wide pre-execution window.
 - **Source**: e67c9515
+
+### D16: `CanonicalElf` tracks `max_align` for glibc reservation matching and `exec` clears `Task::last_ro_regular_fd`
+
+- **What**: `loader.rs` records power-of-two `PT_LOAD` `max_align` in `CanonicalElf`, factors `canonical_elf` across `canonical_library_key` and `canonical_library_reserve_key` (matching `span + max_align` or `span + max_align - PAGE_SIZE` for `PAGE_SIZE < max_align <= LEAF_SPAN`), and `syscall/proc.rs::exec` clears `Task::last_ro_regular_fd` at the point of no return.
+- **Why**: Matching glibc's aligned anonymous library reservation length against a shared library's ELF layout needs `PT_LOAD` alignment metadata without duplicating ELF parsing or leaking pre-exec open hints into the new image.
+- **Tradeoffs**: Libraries with `max_align > LEAF_SPAN` (over 2 MiB) are excluded so 2 MiB-aligned canonical slots never require upward realignment by glibc.
+- **Watch out**: Non-standard linkers whose alignment slack differs from `+ max_align` or `+ max_align - PAGE_SIZE` miss `canonical_library_reserve_key` and fall back to `find_free`.
+- **Source**: 06556564
 
 ## Superseded
 

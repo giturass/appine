@@ -262,11 +262,17 @@
 
     <string name="settings_tier">Execution mode</string>
     <string name="tier_1">Tier 1: translated (default)</string>
+    <string name="tier_2">Tier 2: direct arena (experimental, faster)</string>
+    <string name="tier_3">Tier 3: native execution (experimental, fastest)</string>
     <string name="tier_0">Tier 0: interpreted (slower, for troubleshooting)</string>
     <string name="tier_1_summary">Translated · Tier 1</string>
+    <string name="tier_2_summary">Direct arena · Tier 2 (experimental)</string>
+    <string name="tier_3_summary">Native execution · Tier 3 (experimental)</string>
     <string name="tier_0_summary">Interpreted · Tier 0 (slower)</string>
     <string name="restart_title">Restart?</string>
     <string name="restart_message">All sessions end and the system restarts with the new execution mode.</string>
+    <string name="tier_2_enable_message">All sessions end and the system restarts with experimental Tier 2 enabled. Compatibility varies by device and may cause errors.</string>
+    <string name="tier_3_enable_message">All sessions end and the system restarts with experimental Tier 3 enabled. Compatibility varies by device and may cause errors.</string>
     <string name="restart">Restart</string>
 
     <string name="settings_gpu" translatable="false">Vulkan GPU</string>
@@ -274,6 +280,12 @@
     <string name="gpu_unavailable">Unavailable on this device</string>
     <string name="gpu_enable_message">All sessions end and the system restarts with experimental Vulkan GPU enabled. Compatibility varies by device and may cause errors.</string>
     <string name="gpu_disable_message">All sessions end and the system restarts with Vulkan GPU disabled.</string>
+
+    <string name="settings_gpu_dmabuf" translatable="false">GPU dma-buf</string>
+    <string name="gpu_dmabuf_summary">Experimental; share GPU buffers directly for display</string>
+    <string name="gpu_dmabuf_requires_gpu">Requires Vulkan GPU</string>
+    <string name="gpu_dmabuf_enable_message">All sessions end and the system restarts with experimental GPU dma-buf enabled. Compatibility varies by device and may cause display errors.</string>
+    <string name="gpu_dmabuf_disable_message">All sessions end and the system restarts with GPU dma-buf disabled.</string>
 
     <string name="settings_gui">Graphical display</string>
     <string name="gui_summary">Experimental; run Wayland apps</string>

@@ -5,13 +5,13 @@
 >
 > Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: restored storage authorization and Material rows while retaining backup and GUI controls)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: Tier 2/3 and GPU dma-buf controls alongside shared-storage authorization and Material rows)
 
 ## Responsibilities
 
 `android/settings` is the app's settings screen:
 
-- displaying service-owned preferences and forwarding changes to `TerminalService` (distribution switch and reset, login account, backup export/import, screen-off running policy, external file access, terminal theme, CJK wide-cell fill, cursor shape and blinking, tab-list button visibility, volume-key tab switching, default English keyboard, execution mode, Wayland graphical display, and Vulkan GPU);
+- displaying service-owned preferences and forwarding changes to `TerminalService` (distribution switch and reset, login account, backup export/import, screen-off running policy, external file access, terminal theme, CJK wide-cell fill, cursor shape and blinking, tab-list button visibility, volume-key tab switching, default English keyboard, execution mode, Wayland graphical display, Vulkan GPU, and GPU dma-buf);
 - reading and updating the package source preset on the running guest, confirming before overwriting custom configurations;
 - exposing Android and debugging controls (conditional notification, battery-usage, and local-network rows, authenticated privacy mode, and authorized diagnostic log export via Save to file or Share);
 - presenting About actions (Telegram, project website, privacy policy, open-source licenses, and version / Google Play link).
@@ -65,10 +65,11 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 - Terminal group rows (enabled whenever bound):
   - Terminal theme (`settings_theme`, `ChoiceDialog`: `THEME_SYSTEM`, `THEME_DARK`, `THEME_LIGHT`), CJK wide-cell fill (`settings_fill_wide`), Cursor shape (`settings_cursor_style`, `ChoiceDialog`: `CURSOR_BLOCK`, `CURSOR_BAR`, `CURSOR_UNDERLINE`), Blinking cursor (`settings_cursor_blink`), Show tab list button (`settings_show_tab_list`), Volume keys switch tabs (`settings_volume_keys`), and Default English keyboard (`settings_english_keyboard`).
 - Debugging group rows (enabled when `running && sw == null` except export):
-  - Execution mode (`settings_tier`): single-choice Tier 1 / Tier 0 dialog followed by restart confirmation calling `s.setTier`.
+  - Execution mode (`settings_tier`): single-choice Tier 1 / Tier 2 (shown only when `Settings.isTier2Supported()`, i.e. 4 KiB host pages) / Tier 3 (shown only when `Settings.isTier3Supported()`) / Tier 0 dialog via `tierOptions(tier2Supported, tier3Supported)` / `tierLabelRes` / `tierSummaryRes` / `tierRestartMessageRes`, followed by restart confirmation (`tier_2_enable_message` for Tier 2, `tier_3_enable_message` for Tier 3, else `restart_message`) calling `s.setTier`.
   - Graphical display (`settings_gui`): placed above Vulkan GPU; toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGui`.
   - Vulkan GPU (`settings_gpu`): toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpu`; summary switches to `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`.
-- When unbound (`service == null`), the 18 service-owned preferences and `privacy` (19 rows total) are disabled; permission rows, diagnostic export, and About rows remain active.
+  - GPU dma-buf (`settings_gpu_dmabuf`): placed below Vulkan GPU; enabled only when `idle && s.gpu && s.gpuAvailable` via shared `gpuDmabufEnabled`/`gpuDmabufSummary` helpers (showing `gpu_dmabuf_requires_gpu` while `Vulkan GPU` is off and `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`, preserving the saved toggle state); the change listener enforces the same guard, and toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpuDmabuf`.
+- When unbound (`service == null`), the 19 service-owned preferences and `privacy` (20 rows total) are disabled; permission rows, diagnostic export, and About rows remain active.
 
 ### Shared-storage authorization
 

@@ -40,6 +40,44 @@ pub(crate) struct TaskSync {
     pub kicker: Kicker,
     /// Why the thread is in the kernel, for `/proc/<pid>/syscall`.
     pub entry: KernelEntry,
+    /// Packed `(host_pid as u32) << 32 | (host_tid as u32)` of the active native helper thread
+    /// (0 when running DBT). Packed into a single atomic to prevent torn `(old_pid, new_tid)` reads.
+    pub native_host_ids: AtomicU64,
+}
+
+impl TaskSync {
+    #[inline]
+    fn pack_native_ids(pid: i32, tid: i32) -> u64 {
+        if pid <= 0 {
+            0
+        } else {
+            ((pid as u32 as u64) << 32) | (tid.max(0) as u32 as u64)
+        }
+    }
+
+    pub(crate) fn set_native_ids(&self, pid: i32, tid: i32) {
+        self.native_host_ids
+            .store(Self::pack_native_ids(pid, tid), Ordering::Release);
+    }
+
+    pub(crate) fn clear_native_ids(&self) {
+        self.native_host_ids.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn native_ids(&self) -> (i32, i32) {
+        let packed = self.native_host_ids.load(Ordering::Acquire);
+        (
+            (packed >> 32) as u32 as i32,
+            (packed & 0xffff_ffff) as u32 as i32,
+        )
+    }
+
+    pub(crate) fn kick_native(&self) {
+        let (pid, tid) = self.native_ids();
+        if pid > 0 && tid > 0 {
+            crate::native::kick_thread(pid, tid);
+        }
+    }
 }
 
 /// What a thread entered the kernel with and has not yet gone back to guest code from, as Linux's
@@ -79,7 +117,7 @@ impl KernelEntry {
     }
 
     /// The thread runs guest code again.
-    fn leave(&self) {
+    pub(crate) fn leave(&self) {
         if self.inside.load(Ordering::Relaxed) {
             self.inside.store(false, Ordering::Relaxed);
         }
@@ -271,6 +309,15 @@ pub(crate) struct Task {
     /// An svc was single-stepped: the next single step executes no instruction and reports again
     /// in place ([`crate::ptrace::syscall_stepped`]).
     pub step_again: AtomicBool,
+    /// Most recent read-only non-pseudo regular file `(fd, ino)` opened by this thread via
+    /// `openat`/`openat2`, used by `syscall::mem::mmap` to associate glibc's anonymous
+    /// `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE` segment reservation with the
+    /// shared library being loaded.
+    pub(crate) last_ro_regular_fd: Cell<Option<(i32, u64)>>,
+    /// True while this thread runs natively via `libappine_native_guest.so`.
+    pub(crate) native_exec: Cell<bool>,
+    /// Per-thread native execution handle (accessed only by the owning thread).
+    pub(crate) native: std::cell::RefCell<Option<crate::native::NativeThread>>,
     /// State accessed only by the thread itself.
     pub state: std::cell::RefCell<TaskState>,
 }
@@ -297,8 +344,9 @@ pub(crate) struct TaskState {
     /// `CLONE_CHILD_CLEARTID`).
     pub clear_child_tid: u64,
     /// A vfork child: set on execve or exit, and wakes the parent directly (its event) so that it
-    /// continues.
-    pub vfork_done: Option<(Rc<Cell<bool>>, Arc<Event>)>,
+    /// continues. Uses `Arc<AtomicBool>` so native `CLONE_VFORK` handoffs (`PendingAction`) stay
+    /// `Send` and never drop an `Rc` outside the BKL.
+    pub vfork_done: Option<(Arc<AtomicBool>, Arc<Event>)>,
     /// What remains of a nanosleep or timed futex wait interrupted by a signal (`restart_syscall`).
     pub restart: Option<crate::syscall::Restart>,
     /// The deadline of a no-BKL sleep or timed futex wait (`syscall::fast`) that was woken before
@@ -311,6 +359,18 @@ pub(crate) struct TaskState {
 }
 
 impl Task {
+    /// Attaches a freshly spawned native helper process as this main thread's execution backend.
+    pub(crate) fn attach_native_main(
+        &self,
+        proc: Arc<crate::native::NativeProc>,
+        host_pid: i32,
+        host_tid: i32,
+    ) {
+        *self.native.borrow_mut() = Some(crate::native::NativeThread::new_main(proc));
+        self.native_exec.set(true);
+        self.sync.set_native_ids(host_pid, host_tid);
+    }
+
     /// Creates a thread for `cpu`, with its thread group's credentials.
     pub fn new(
         tid: Tid,
@@ -359,6 +419,7 @@ impl Task {
                 in_guest: AtomicBool::new(false),
                 kicker: cpu.kicker(),
                 entry: KernelEntry::default(),
+                native_host_ids: AtomicU64::new(0),
             }),
             event: Arc::new(event),
             res: RefCell::new(res),
@@ -379,6 +440,9 @@ impl Task {
             seccomp_allow: [const { AtomicU64::new(0) }; crate::seccomp::CACHE_WORDS],
             stepping: AtomicBool::new(false),
             step_again: AtomicBool::new(false),
+            last_ro_regular_fd: Cell::new(None),
+            native_exec: Cell::new(false),
+            native: std::cell::RefCell::new(None),
             state: std::cell::RefCell::new(state),
         }))
     }
@@ -707,10 +771,17 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
     let space_of = |k: &Kernel| match tier {
         Tier::Interpreter => (None, None),
-        Tier::Dbt => {
+        Tier::Dbt | Tier::DirectArena | Tier::Native => {
             let state = task.state.borrow();
             let mut mm = state.mm.borrow_mut();
-            let space = mm.code_space(&k.code_groups, k.dbt_cache.as_ref());
+            let mut arenas = tier
+                .uses_direct_arena()
+                .then(|| k.direct_arenas.borrow_mut());
+            let space = mm.code_space_with_arenas(
+                &k.code_groups,
+                k.dbt_cache.as_ref(),
+                arenas.as_deref_mut(),
+            );
             (space, mm.take_disk_loads())
         }
     };
@@ -727,7 +798,11 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             d.map(|d| (d, s))
         })
     };
-    let space = space_of(&k);
+    let space = if task.native_exec.get() {
+        (None, None)
+    } else {
+        space_of(&k)
+    };
     let mut fast = Fast::new(shared, &task, &task.state.borrow());
     let load = |g: &Generations| {
         (
@@ -740,7 +815,29 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     drop(k);
     let mut dbt = attach(space);
     let mut in_guest = false;
+    let mut arena_step_once = false;
     loop {
+        if task.native_exec.get() {
+            if in_guest {
+                sync.in_guest.store(false, Ordering::Release);
+                in_guest = false;
+            }
+            drop(dbt.take());
+            match crate::native::run_loop(shared, &task, cpu) {
+                crate::native::NativeExit::Exit => break,
+                crate::native::NativeExit::ToDbt => {
+                    let space = {
+                        let k = shared.lock();
+                        generations = task.state.borrow().mm.borrow().generations();
+                        seen = load(&generations);
+                        fast.refresh(shared, &task, &task.state.borrow());
+                        space_of(&k)
+                    };
+                    dbt = attach(space);
+                    continue;
+                }
+            }
+        }
         if !in_guest {
             // When every thread is waiting, the timer thread's periodic checks stop (crate::oom,
             // crate::loadavg)
@@ -760,7 +857,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             if now.2 != seen.2 {
                 sync.in_guest.store(false, Ordering::Release);
                 in_guest = false;
-                if dbt.take().is_some() {
+                if dbt.take().is_some() && !task.native_exec.get() {
                     let space = space_of(&shared.lock());
                     dbt = attach(space);
                 }
@@ -805,6 +902,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
         // ivau counts too) enter the kernel to report; an svc reports after the syscall
         // completes, and memory faults and brk deliver their own signals (crate::ptrace)
         let (exit, stepped) = if task.stepping.load(Ordering::Relaxed) {
+            arena_step_once = false;
             // This step right after single-stepping an svc executes no instruction
             // (crate::ptrace::syscall_stepped)
             let r = if task.step_again.swap(false, Ordering::Relaxed) {
@@ -815,6 +913,14 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             match r {
                 None => (Exit::Kick, true),
                 Some(e @ Exit::InvalidateCode { .. }) => (e, true),
+                Some(e) => (e, false),
+            }
+        } else if arena_step_once {
+            // Unmirrorable VMA access (e.g. [vvar], gpu::Mapping, FUSE) inside a Direct Arena
+            // process: step one instruction via Tier 0 soft-MMU and resume Tier 1.
+            arena_step_once = false;
+            match cpu.step() {
+                None => continue,
                 Some(e) => (e, false),
             }
         } else {
@@ -884,7 +990,8 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 cpu.state_mut().clear_exclusive();
                 crate::ptrace::step_done(&mut cx, cpu);
             }
-            let flow = handle(&mut cx, cpu, exit);
+            let mut step_once = false;
+            let flow = handle(&mut cx, cpu, exit, &mut step_once);
             if let Flow::Exec = flow {
                 generations = cx.mm().generations();
             }
@@ -905,30 +1012,33 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             } else {
                 None
             };
-            (flow, pending)
+            (flow, pending, step_once)
         });
-        let (flow, pending) = entered.unwrap_or_else(|| {
+        let (flow, pending, step_once) = entered.unwrap_or_else(|| {
             task.sleeping.store(false, Ordering::SeqCst);
             let what = match exit {
                 Exit::Svc { .. } => format!("kernel panic in syscall {}", cpu.state().x[8]),
                 _ => format!("kernel panic while handling {exit:?}"),
             };
             crate::bug::kill(&shared.lock(), &task, pc, format_args!("{what}"));
-            (Flow::Exit, None)
+            (Flow::Exit, None, false)
         });
         if let Some(pending) = pending {
             load_disk(shared, &task, pending);
         }
         match flow {
-            Flow::Continue => {}
+            Flow::Continue => {
+                arena_step_once = step_once;
+            }
             Flow::Exec => {
+                arena_step_once = false;
                 seen = load(&generations);
                 // The address space changed, so switch to its translations. Release the old ones
                 // first: nobody uses the old address space any more, its translations go back to
                 // the pool, and the new address space most likely gets them. The next exec is
                 // most likely the same program (busybox in a shell script), and the kept
                 // translations are checked and reused
-                if dbt.take().is_some() {
+                if dbt.take().is_some() && !task.native_exec.get() {
                     let space = space_of(&shared.lock());
                     dbt = attach(space);
                 }
@@ -953,7 +1063,7 @@ const FSC_PERMISSION_L3: u64 = 0x0f;
 const FSC_ALIGNMENT: u64 = 0x21;
 
 /// Handles one guest exit.
-fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
+fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit, arena_step_once: &mut bool) -> Flow {
     if cx.task.killed.get() {
         return Flow::Exit;
     }
@@ -978,7 +1088,7 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
         }
         _ if ivau != 0 => {
             invalidate_code(cx, &[ivau]);
-            return handle(cx, cpu, exit);
+            return handle(cx, cpu, exit, arena_step_once);
         }
         Exit::Svc { .. } => {
             let flow = syscall::dispatch(cx, cpu);
@@ -1009,15 +1119,21 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
             addr,
             pc: host_pc,
         } => {
-            crate::bug::kill(
-                cx.kr(),
-                cx.task,
-                pc,
-                format_args!(
-                    "host signal {signal} (code {code}) in the engine at {host_pc:#x}, \
-                     address {addr:#x}"
-                ),
+            let what = format_args!(
+                "host signal {signal} (code {code}) in the engine at {host_pc:#x}, \
+                 address {addr:#x}"
             );
+            if !crate::bug::contain() {
+                eprintln!(
+                    "appine: internal error in pid {} ({}), thread {}, last guest pc {pc:#x}: \
+                     {what}, aborting",
+                    cx.task.tgid,
+                    crate::pseudo::comm_str(Some(cx.task), cx.task.tgid),
+                    cx.task.tid.get(),
+                );
+                std::process::abort();
+            }
+            crate::bug::kill(cx.kr(), cx.task, pc, what);
             return Flow::Exit;
         }
         Exit::Fault {
@@ -1025,25 +1141,34 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
             access,
             kind: FaultKind::Page,
         } => {
-            // A copy-on-write page after fork: make it writable and re-execute
-            if access == Access::Write && cx.mm().cow_break(addr) {
-                return signal::deliver(cx, cpu, false);
-            }
-            // The page table may already have been fixed while waiting for the BKL (a borrower
-            // returned a copy-on-write page, another thread's mprotect); re-execute as on Linux.
-            // The engine reports the faulting page (the later page when an access crosses pages)
             let need = match access {
                 Access::Exec => prot::EXEC,
                 Access::Read => prot::READ,
                 Access::Write => prot::WRITE,
             };
+            let resume_arena = |cx: &mut Cx<'_>, cpu: &mut Cpu, step_once: &mut bool| {
+                if access != Access::Exec
+                    && cx.mm().ensure_arena_mirrored(addr, need)
+                        == crate::direct_arena::ArenaMirrorOutcome::Unmirrorable
+                {
+                    *step_once = true;
+                }
+                signal::deliver(cx, cpu, false)
+            };
+            // A copy-on-write page after fork: make it writable and re-execute
+            if access == Access::Write && cx.mm().cow_break(addr) {
+                return resume_arena(cx, cpu, arena_step_once);
+            }
+            // The page table may already have been fixed while waiting for the BKL (a borrower
+            // returned a copy-on-write page, another thread's mprotect); re-execute as on Linux.
+            // The engine reports the faulting page (the later page when an access crosses pages)
             if cx.mm().mmu().translate(addr, need).is_some() {
-                return signal::deliver(cx, cpu, false);
+                return resume_arena(cx, cpu, arena_step_once);
             }
             // Large mappings fill entries on demand: fill them in on first access and re-execute
             let fault = cx.mm().try_fault_in(addr, need);
             if fault == Ok(true) {
-                return signal::deliver(cx, cpu, false);
+                return resume_arena(cx, cpu, arena_step_once);
             }
             // A FUSE file's mapping reads its pages as they are touched (crate::mm::Fill): read
             // this one with the BKL released and re-execute. A signal arriving before the daemon
@@ -1052,7 +1177,8 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
             let wanted = cx.mm().fill_wanted(addr, need);
             let unreadable = match wanted {
                 Some(w) => match crate::syscall::fill(cx, w) {
-                    Ok(()) | Err(Errno::EINTR) => return signal::deliver(cx, cpu, false),
+                    Ok(()) => return resume_arena(cx, cpu, arena_step_once),
+                    Err(Errno::EINTR) => return signal::deliver(cx, cpu, false),
                     Err(_) => true,
                 },
                 None => false,
@@ -1064,12 +1190,12 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit) -> Flow {
             };
             if past_eof == Some(false) {
                 // The file of a shared mapping grew and the new contents are mapped in: re-execute
-                return signal::deliver(cx, cpu, false);
+                return resume_arena(cx, cpu, arena_step_once);
             }
             // A grows-down mapping can recover a missing page, but cannot fix a file read error.
             let backing_error = past_eof == Some(true);
             if !backing_error && cx.grow_stack(addr) {
-                return signal::deliver(cx, cpu, false);
+                return resume_arena(cx, cpu, arena_step_once);
             }
             let (sig, info) = page_fault_signal(&cx.mm(), addr, access, backing_error);
             (sig, info, info.esr, signal::abort_name(info.esr))
@@ -1182,225 +1308,236 @@ fn invalidate_code(cx: &mut Cx<'_>, pages: &[u64]) {
 /// ended and the later steps are still done, so the thread is always deregistered from the kernel
 /// and the process always ends, and its waiting parent and the host do not get stuck.
 fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<DbtStats>) {
-    let pc = state.pc;
-    let mut k = shared.lock();
-    let (tid, tgid) = (task.tid.get(), task.tgid);
-    let group = task.state.borrow().group.clone();
-    let vfs = task.state.borrow().vfs.clone();
-    task.begin_exit(&k, &group, task.exit_status.get());
-    let released = crate::bug::catch(|| {
-        crate::bug::trap(Trap::Exit, tid);
-        // The process is writing a core file: leave the registers (crate::coredump)
-        if let Some(core) = group.borrow_mut().core.as_mut() {
-            core.push(crate::coredump::ThreadCore::of(&task, state));
-        }
-        if let Some(s) = stats {
-            let total = k.dbt_stats.get_or_insert_with(DbtStats::default);
-            add_stats(total, &s);
-        }
-        let cpu = task.cpu_self();
-        k.cpu += cpu;
-        group.borrow_mut().cpu += cpu;
-        // The main thread: procfs goes on showing it as a zombie thread (ThreadGroup::leader_exit)
-        // and its stopped CPU clock stays readable until the process is reaped
-        if tid == tgid {
-            let mut g = group.borrow_mut();
-            g.leader_exit = Some((task.comm.get(), cpu));
-            g.leader_serial = Some(task.serial);
-        }
-        let mut st = task.state.borrow_mut();
-        // The process's last thread: sample the peak resident memory once before exiting
-        if group.borrow().threads.len() == 1 {
-            group.borrow_mut().sample_rss(&st.mm.borrow());
-        }
-        release_mm(shared, &task, &mut st);
-        // A traced thread exited: report it to the tracer (crate::ptrace)
-        let status = task.exit_status.get();
-        crate::ptrace::tracee_exited(&mut k, &task, &mut group.borrow_mut(), status);
-        crate::seccomp::exited(&task, &mut group.borrow_mut());
-    });
-    if released.is_none() {
-        // The stage stopped part way: what it may not have reached must still happen, or a later
-        // shootdown kicks this thread's freed CPU state and a vfork parent waits for good (both
-        // are idempotent)
-        let left = crate::bug::catch(|| {
-            let mut st = task.state.borrow_mut();
-            if let Some((done, parent)) = st.vfork_done.take() {
-                done.set(true);
-                task.vfork.set(false);
-                crate::kernel::signal_later(&parent);
+    // Keep the thread's `NativeThread` outside the BKL scope so any final `NativeProc::drop`
+    // (including `waitpid` on direct helper children) runs only after the BKL is released, while
+    // every BKL-owned `Rc` (`task`, `group`, `vfs`, `CURRENT`) is guaranteed to drop before `k`.
+    let exiting_native;
+    {
+        let pc = state.pc;
+        let mut k = shared.lock();
+        exiting_native = task.native.borrow_mut().take();
+        let (tid, tgid) = (task.tid.get(), task.tgid);
+        let group = task.state.borrow().group.clone();
+        let vfs = task.state.borrow().vfs.clone();
+        task.begin_exit(&k, &group, task.exit_status.get());
+        let released = crate::bug::catch(|| {
+            crate::bug::trap(Trap::Exit, tid);
+            // The process is writing a core file: leave the registers (crate::coredump)
+            if let Some(core) = group.borrow_mut().core.as_mut() {
+                core.push(crate::coredump::ThreadCore::of(&task, state));
             }
-            st.mm.borrow_mut().remove_user(&task.sync);
+            if let Some(s) = stats {
+                let total = k.dbt_stats.get_or_insert_with(DbtStats::default);
+                add_stats(total, &s);
+            }
+            let cpu = task.cpu_self();
+            k.cpu += cpu;
+            group.borrow_mut().cpu += cpu;
+            // The main thread: procfs goes on showing it as a zombie thread (ThreadGroup::leader_exit)
+            // and its stopped CPU clock stays readable until the process is reaped
+            if tid == tgid {
+                let mut g = group.borrow_mut();
+                g.leader_exit = Some((task.comm.get(), cpu));
+                g.leader_serial = Some(task.serial);
+            }
+            let mut st = task.state.borrow_mut();
+            // The process's last thread: sample the peak resident memory once before exiting
+            if group.borrow().threads.len() == 1 {
+                group.borrow_mut().sample_rss(&st.mm.borrow());
+            }
+            release_mm(shared, &task, &mut st);
+            // A traced thread exited: report it to the tracer (crate::ptrace)
+            let status = task.exit_status.get();
+            crate::ptrace::tracee_exited(&mut k, &task, &mut group.borrow_mut(), status);
+            crate::seccomp::exited(&task, &mut group.borrow_mut());
         });
-        if left.is_none() {
-            crate::bug::report(format_args!(
-                "kernel panic while thread {tid} was leaving its address space"
-            ));
-        }
-        let what = format_args!("kernel panic while the thread was exiting");
-        crate::bug::kill(&k, &task, pc, what);
-    }
-    // release_mm can store final robust-futex and clear_child_tid values in a mapped
-    // file. Finish their writeback before a waiting parent observes this thread's exit.
-    if task.res.borrow().mm.borrow().has_fills() {
-        {
-            let mut state = task.state.borrow_mut();
-            let mut cx = Cx::new(shared, k, &task, &mut state);
-            if crate::bug::catch(|| crate::syscall::flush_mappings(&mut cx)).is_none() {
+        if released.is_none() {
+            // The stage stopped part way: what it may not have reached must still happen, or a later
+            // shootdown kicks this thread's freed CPU state and a vfork parent waits for good (both
+            // are idempotent)
+            let left = crate::bug::catch(|| {
+                let mut st = task.state.borrow_mut();
+                if let Some((done, parent)) = st.vfork_done.take() {
+                    done.store(true, Ordering::Release);
+                    task.vfork.set(false);
+                    crate::kernel::signal_later(&parent);
+                }
+                st.mm.borrow_mut().remove_user(&task.sync);
+            });
+            if left.is_none() {
                 crate::bug::report(format_args!(
-                    "kernel panic flushing FUSE mappings for thread {tid}"
+                    "kernel panic while thread {tid} was leaving its address space"
                 ));
             }
+            let what = format_args!("kernel panic while the thread was exiting");
+            crate::bug::kill(&k, &task, pc, what);
         }
-        k = shared.lock();
-    }
-    k.tasks.remove(&tid);
-    k.release_pid(tid);
-    // PI locks this thread held with waiters go to their first waiter (exit_pi_state_list)
-    if crate::bug::catch(|| crate::futex::pi_owners_exited(&k, &mut shared.futexes(), None))
-        .is_none()
-    {
-        crate::bug::report(format_args!(
-            "kernel panic while thread {tid} handed over its PI futexes"
-        ));
-    }
-    // Its address space's attachments no longer count: a segment marked for removal goes with
-    // its last one (Linux's exit_mmap closes them)
-    crate::ipc::reap_shm(&mut k);
-    let (last, cgroup) = {
-        let mut g = group.borrow_mut();
-        g.threads.retain(|&t| t != tid);
-        (g.threads.is_empty(), g.cgroup)
-    };
-    crate::cgroup::task_changed(&k, cgroup);
-    // The child processes this thread created go to a live thread of the process (Linux's
-    // forget_original_parent); the last thread's are reparented by finish_group
-    if !last {
-        let to = crate::process::alive_thread(&k, &group.borrow());
-        let mine: Vec<Tid> = group
-            .borrow()
-            .children
-            .iter()
-            .copied()
-            .filter(|c| {
-                k.groups
-                    .get(c)
-                    .is_some_and(|g| g.borrow().parent_thread == tid)
-            })
-            .collect();
-        let signals = crate::process::pdeath_signals(&k, &mine);
-        crate::process::hand_thread_children(&k, &group, tid, to);
-        let ruid = task.cred.borrow().ruid;
-        crate::process::send_pdeath(&k, signals, tgid, ruid);
-        // Signals sent to the process may have been meant for this thread: wake one that takes
-        // them (Linux's exit_signals)
-        let pending = group.borrow().pending.set();
-        crate::signal::retarget(&k, &group, None, pending);
-        // If a group-stop was waiting for this thread, its exit completes its participation
-        crate::signal::participate_group_stop(&k, &group, &task);
-    }
-    // When a later step fails: if other threads remain, end this process; otherwise it has
-    // already ended, so only report
-    let failed = |k: &Kernel, step: &str| {
-        if last {
+        // release_mm can store final robust-futex and clear_child_tid values in a mapped
+        // file. Finish their writeback before a waiting parent observes this thread's exit.
+        if task.res.borrow().mm.borrow().has_fills() {
+            {
+                let mut state = task.state.borrow_mut();
+                let mut cx = Cx::new(shared, k, &task, &mut state);
+                if crate::bug::catch(|| crate::syscall::flush_mappings(&mut cx)).is_none() {
+                    crate::bug::report(format_args!(
+                        "kernel panic flushing FUSE mappings for thread {tid}"
+                    ));
+                }
+            }
+            k = shared.lock();
+        }
+        k.tasks.remove(&tid);
+        k.release_pid(tid);
+        // PI locks this thread held with waiters go to their first waiter (exit_pi_state_list)
+        if crate::bug::catch(|| crate::futex::pi_owners_exited(&k, &mut shared.futexes(), None))
+            .is_none()
+        {
             crate::bug::report(format_args!(
-                "kernel panic while pid {tgid} was exiting ({step})"
+                "kernel panic while thread {tid} handed over its PI futexes"
             ));
-        } else {
-            let what = format_args!("kernel panic while thread {tid} was exiting ({step})");
-            crate::bug::kill_process(k, tgid, what);
         }
-    };
-    // Take this thread's SysV SEM_UNDO handle; when it is the last sharer (either on group exit or
-    // after unshare(CLONE_SYSVSEM) / clone without CLONE_SYSVSEM), apply its adjustments
-    let sem_undo = crate::bug::catch(|| {
-        std::mem::replace(
-            &mut task.state.borrow_mut().sem_undo,
-            Rc::new(crate::ipc::SemUndo::new()),
-        )
-    });
-    // finish_group contains bugs step by step itself; only the few lines reading process state
-    // are left for this catch
-    if last {
-        if crate::bug::catch(|| crate::process::finish_group(&mut k, &group, sem_undo)).is_none() {
-            failed(&k, "finishing the process");
-        }
-    } else if let Some(undo) = sem_undo
-        && Rc::strong_count(&undo) == 1
-        && crate::bug::catch(|| crate::ipc::exit(&mut k, undo.id, tgid)).is_none()
-    {
-        failed(&k, "releasing SysV IPC");
-    }
-    // The fd table goes with its last thread (each holds two references): its message-queue
-    // registrations end as its descriptors close (Linux's mqueue_flush_file at exit)
-    let mut fds_gone = false;
-    let mq_flush = || {
-        let fds = task.res.borrow().fds.clone();
-        if Rc::strong_count(&fds) <= 3 {
-            fds_gone = true;
-            let t = fds.borrow();
-            let files: Vec<_> = t
-                .open_fds()
-                .into_iter()
-                .filter_map(|fd| t.get(fd).ok())
+        // Its address space's attachments no longer count: a segment marked for removal goes with
+        // its last one (Linux's exit_mmap closes them)
+        crate::ipc::reap_shm(&mut k);
+        let (last, cgroup) = {
+            let mut g = group.borrow_mut();
+            g.threads.retain(|&t| t != tid);
+            (g.threads.is_empty(), g.cgroup)
+        };
+        crate::cgroup::task_changed(&k, cgroup);
+        // The child processes this thread created go to a live thread of the process (Linux's
+        // forget_original_parent); the last thread's are reparented by finish_group
+        if !last {
+            let to = crate::process::alive_thread(&k, &group.borrow());
+            let mine: Vec<Tid> = group
+                .borrow()
+                .children
+                .iter()
+                .copied()
+                .filter(|c| {
+                    k.groups
+                        .get(c)
+                        .is_some_and(|g| g.borrow().parent_thread == tid)
+                })
                 .collect();
-            crate::syscall::mqueue_closed(&group, &files);
+            let signals = crate::process::pdeath_signals(&k, &mine);
+            crate::process::hand_thread_children(&k, &group, tid, to);
+            let ruid = task.cred.borrow().ruid;
+            crate::process::send_pdeath(&k, signals, tgid, ruid);
+            // Signals sent to the process may have been meant for this thread: wake one that takes
+            // them (Linux's exit_signals)
+            let pending = group.borrow().pending.set();
+            crate::signal::retarget(&k, &group, None, pending);
+            // If a group-stop was waiting for this thread, its exit completes its participation
+            crate::signal::participate_group_stop(&k, &group, &task);
         }
-    };
-    if crate::bug::catch(mq_flush).is_none() {
-        failed(&k, "closing message queues");
-    }
-    // Release the thread's resources while holding the BKL: the address space, the fd table
-    // (closing pipes wakes the other end)... The thread object may still be held elsewhere, so
-    // release the namespaces first
-    *task.ns.borrow_mut() = k.init_ns.clone();
-    if crate::bug::catch(|| drop((group, task))).is_none() {
-        failed(&k, "releasing its resources");
-    }
-    // FUSE releases that found their connection borrowed: sent while the BKL is held
-    if crate::bug::catch(crate::vfs::fuse::flush_released).is_none() {
-        failed(&k, "releasing FUSE files");
-    }
-    // After the fd table's unix sockets are closed (including a non-last thread that called
-    // unshare(CLONE_FILES)), collect any remaining in-flight cycles
-    if (last || fds_gone || crate::unix::take_deferred())
-        && !k.unix_inflight.is_empty()
-        && crate::bug::catch(|| crate::unix::collect(&mut k)).is_none()
-    {
-        failed(&k, "collecting unix sockets");
-    }
-    // The last thread using a mount namespace exited: take down its mounts (the tmpfs in them
-    // are deleted with them); detached mounts whose last use was its files or directories go too
-    if let Some(vfs) = &vfs
-        && crate::bug::catch(|| crate::syscall::collect_unused(&mut k, vfs)).is_none()
-    {
-        failed(&k, "collecting mount namespaces");
-    }
-    // Any IPC namespace whose last task, fd, or mount (including mounts torn down above) went away
-    if crate::bug::catch(|| k.collect_ipc()).is_none() {
-        failed(&k, "collecting IPC namespaces");
-    }
-    if crate::bug::catch(|| {
-        // Finishing a group can also reap orphaned children and traced zombies.
+        // When a later step fails: if other threads remain, end this process; otherwise it has
+        // already ended, so only report
+        let failed = |k: &Kernel, step: &str| {
+            if last {
+                crate::bug::report(format_args!(
+                    "kernel panic while pid {tgid} was exiting ({step})"
+                ));
+            } else {
+                let what = format_args!("kernel panic while thread {tid} was exiting ({step})");
+                crate::bug::kill_process(k, tgid, what);
+            }
+        };
+        // Take this thread's SysV SEM_UNDO handle; when it is the last sharer (either on group exit or
+        // after unshare(CLONE_SYSVSEM) / clone without CLONE_SYSVSEM), apply its adjustments
+        let sem_undo = crate::bug::catch(|| {
+            std::mem::replace(
+                &mut task.state.borrow_mut().sem_undo,
+                Rc::new(crate::ipc::SemUndo::new()),
+            )
+        });
+        // finish_group contains bugs step by step itself; only the few lines reading process state
+        // are left for this catch
         if last {
-            crate::cgroup::prune_removed(&mut k);
+            if crate::bug::catch(|| crate::process::finish_group(&mut k, &group, sem_undo))
+                .is_none()
+            {
+                failed(&k, "finishing the process");
+            }
+        } else if let Some(undo) = sem_undo
+            && Rc::strong_count(&undo) == 1
+            && crate::bug::catch(|| crate::ipc::exit(&mut k, undo.id, tgid)).is_none()
+        {
+            failed(&k, "releasing SysV IPC");
         }
-        crate::cgroup::notify_changes(&mut k);
-    })
-    .is_none()
-    {
-        failed(&k, "notifying cgroup changes");
+        // The fd table goes with its last thread (each holds two references): its message-queue
+        // registrations end as its descriptors close (Linux's mqueue_flush_file at exit)
+        let mut fds_gone = false;
+        let mq_flush = || {
+            let fds = task.res.borrow().fds.clone();
+            if Rc::strong_count(&fds) <= 3 {
+                fds_gone = true;
+                let t = fds.borrow();
+                let files: Vec<_> = t
+                    .open_fds()
+                    .into_iter()
+                    .filter_map(|fd| t.get(fd).ok())
+                    .collect();
+                crate::syscall::mqueue_closed(&group, &files);
+            }
+        };
+        if crate::bug::catch(mq_flush).is_none() {
+            failed(&k, "closing message queues");
+        }
+        // Release the thread's resources while holding the BKL: the address space, the fd table
+        // (closing pipes wakes the other end)... The thread object may still be held elsewhere, so
+        // release the namespaces first
+        *task.ns.borrow_mut() = k.init_ns.clone();
+        if crate::bug::catch(|| drop((group, task))).is_none() {
+            failed(&k, "releasing its resources");
+        }
+        // FUSE releases that found their connection borrowed: sent while the BKL is held
+        if crate::bug::catch(crate::vfs::fuse::flush_released).is_none() {
+            failed(&k, "releasing FUSE files");
+        }
+        // After the fd table's unix sockets are closed (including a non-last thread that called
+        // unshare(CLONE_FILES)), collect any remaining in-flight cycles
+        if (last || fds_gone || crate::unix::take_deferred())
+            && !k.unix_inflight.is_empty()
+            && crate::bug::catch(|| crate::unix::collect(&mut k)).is_none()
+        {
+            failed(&k, "collecting unix sockets");
+        }
+        // The last thread using a mount namespace exited: take down its mounts (the tmpfs in them
+        // are deleted with them); detached mounts whose last use was its files or directories go too
+        if let Some(vfs) = &vfs
+            && crate::bug::catch(|| crate::syscall::collect_unused(&mut k, vfs)).is_none()
+        {
+            failed(&k, "collecting mount namespaces");
+        }
+        // Any IPC namespace whose last task, fd, or mount (including mounts torn down above) went away
+        if crate::bug::catch(|| k.collect_ipc()).is_none() {
+            failed(&k, "collecting IPC namespaces");
+        }
+        if crate::bug::catch(|| {
+            // Finishing a group can also reap orphaned children and traced zombies.
+            if last {
+                crate::cgroup::prune_removed(&mut k);
+            }
+            crate::cgroup::notify_changes(&mut k);
+        })
+        .is_none()
+        {
+            failed(&k, "notifying cgroup changes");
+        }
+        // Child state changes are requested separately by finish_group (wake::CHILD), the vfork
+        // parent is woken by release_mm, and closed files make their own requests; here only those
+        // waiting for threads to end are woken (execve, shutdown)
+        request_wake_on(wake::EXITED);
+        // The two weak references in the thread-local must also be dropped while holding the BKL:
+        // Rc counts are not atomic, so dropping them after the release would race with a thread
+        // holding the BKL at the same time (a thread just starting in the same process doing
+        // Rc::downgrade) on the same count; a lost update frees it early, and later accesses all
+        // land on freed memory. Because `k` is the first local in this scope, `vfs` and any other
+        // `Rc` locals also drop strictly before `k` releases the BKL.
+        CURRENT.set(None);
     }
-    // Child state changes are requested separately by finish_group (wake::CHILD), the vfork
-    // parent is woken by release_mm, and closed files make their own requests; here only those
-    // waiting for threads to end are woken (execve, shutdown)
-    request_wake_on(wake::EXITED);
-    // The two weak references in the thread-local must also be dropped while holding the BKL:
-    // Rc counts are not atomic, so dropping them after the release would race with a thread
-    // holding the BKL at the same time (a thread just starting in the same process doing
-    // Rc::downgrade) on the same count; a lost update frees it early, and later accesses all
-    // land on freed memory
-    CURRENT.set(None);
+    drop(exiting_native);
 }
 
 fn add_stats(total: &mut DbtStats, s: &DbtStats) {
@@ -1429,29 +1566,31 @@ fn add_stats(total: &mut DbtStats, s: &DbtStats) {
 /// continue, and deregisters it from the users.
 pub(crate) fn release_mm(shared: &Shared, task: &Task, st: &mut TaskState) {
     let (head, _) = task.robust_list.replace((0, 0));
-    // The lock records the tid the thread itself sees (in its pid namespace)
-    let tid = st.group.borrow().pid_ns.vnr(task.tid.get()).unwrap_or(0);
-    let mut futexes = shared.futexes();
-    crate::futex::exit_robust_list(&mut futexes, &st.mm.borrow(), head, tid as u32);
     let addr = std::mem::take(&mut st.clear_child_tid);
-    {
-        let mm = st.mm.borrow();
-        // As in Linux's mm_release, no notification is needed when nobody else uses the address
-        // space
-        if addr != 0
-            && mm.shared_with_others()
-            && mm.write(UserSlice::new(addr, 4), &[0; 4]).is_ok()
-            && let Some(key) = mm.futex_key(addr, false)
+    if !st.mm.borrow().is_native() {
+        // The lock records the tid the thread itself sees (in its pid namespace)
+        let tid = st.group.borrow().pid_ns.vnr(task.tid.get()).unwrap_or(0);
+        let mut futexes = shared.futexes();
+        crate::futex::exit_robust_list(&mut futexes, &st.mm.borrow(), head, tid as u32);
         {
-            futexes.wake(key, 1, u32::MAX);
+            let mm = st.mm.borrow();
+            // As in Linux's mm_release, no notification is needed when nobody else uses the address
+            // space
+            if addr != 0
+                && mm.shared_with_others()
+                && mm.write(UserSlice::new(addr, 4), &[0; 4]).is_ok()
+                && let Some(key) = mm.futex_key(addr, false)
+            {
+                futexes.wake(key, 1, u32::MAX);
+            }
         }
+        drop(futexes);
     }
-    drop(futexes);
     // The parent waits only for the direct notification: this used to wake every waiter, so each
     // posix_spawn (musl and glibc both use CLONE_VFORK) woke every thread reading a pipe and
     // parked in poll
     if let Some((done, parent)) = st.vfork_done.take() {
-        done.set(true);
+        done.store(true, Ordering::Release);
         task.vfork.set(false);
         crate::kernel::signal_later(&parent);
     }
@@ -1548,6 +1687,28 @@ mod tests {
     }
 
     #[test]
+    fn task_sync_packs_native_host_ids_atomically() {
+        let mm = Mm::new();
+        let cpu = unsafe { Cpu::new(mm.mmu()) };
+        let sync = TaskSync {
+            in_guest: AtomicBool::new(false),
+            kicker: cpu.kicker(),
+            entry: KernelEntry::default(),
+            native_host_ids: AtomicU64::new(0),
+        };
+        assert_eq!(sync.native_ids(), (0, 0));
+        sync.set_native_ids(12345, 0);
+        assert_eq!(sync.native_ids(), (12345, 0));
+        sync.set_native_ids(12345, 67890);
+        assert_eq!(sync.native_ids(), (12345, 67890));
+        sync.set_native_ids(-1, 99);
+        assert_eq!(sync.native_ids(), (0, 0));
+        sync.set_native_ids(42, 43);
+        sync.clear_native_ids();
+        assert_eq!(sync.native_ids(), (0, 0));
+    }
+
+    #[test]
     fn fast_syscall_loop_responds_to_quiesce_and_code_invalidation() {
         use std::time::{Duration, Instant};
 
@@ -1638,6 +1799,7 @@ mod tests {
                 in_guest: AtomicBool::new(false),
                 kicker: dummy_cpu.kicker(),
                 entry: KernelEntry::default(),
+                native_host_ids: AtomicU64::new(0),
             });
 
             // 1. Mm::quiesce must kick and stop the fast-syscall loop without starving.

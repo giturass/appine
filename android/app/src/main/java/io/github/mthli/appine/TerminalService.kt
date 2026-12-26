@@ -91,6 +91,9 @@ internal class ServiceLifecycle(private val updateWakeLock: () -> Unit) {
     var booting = false
     var exiting = false
 
+    val isIdle: Boolean
+        get() = !starting && !transitioning && !exiting
+
     fun wantsWakeLock(
         policy: RunPolicy,
         machine: Long,
@@ -425,9 +428,9 @@ class TerminalService : Service() {
         fun onNotice() {}
 
         /**
-         * About to restart: the guest's `reboot`, or the execution tier, Vulkan GPU, or graphical
-         * display setting changed in Settings. All sessions have ended; the kernel shuts down and
-         * starts again (followed by [onMachineReady]).
+         * About to restart: the guest's `reboot`, or the execution tier, Vulkan GPU, GPU dma-buf,
+         * or graphical display setting changed in Settings. All sessions have ended; the kernel
+         * shuts down and starts again (followed by [onMachineReady]).
          */
         fun onRestarting() {}
 
@@ -1008,7 +1011,13 @@ class TerminalService : Service() {
     }
 
     /** Owns the new handle and browser endpoint until both can be handed to the main thread. */
-    private fun startKernel(tier: Int, gpu: Boolean, gui: Boolean, importing: Boolean): StartedKernel {
+    private fun startKernel(
+        tier: Int,
+        gpu: Boolean,
+        gui: Boolean,
+        gpuDmabuf: Boolean,
+        importing: Boolean,
+    ): StartedKernel {
         val store = Rootfs.store(this).path
         val distro = Rootfs.installed(this) ?: Rootfs.Distro.ALPINE
         var openRcDone = false
@@ -1041,7 +1050,9 @@ class TerminalService : Service() {
         var handle = 0L
         try {
             // Exclude DocumentsProvider opens while the kernel opens the store.
-            handle = Rootfs.access.write { Native.start(store, tier, gpu, gui) }
+            handle = Rootfs.access.write {
+                Native.start(store, tier, gpu = gpu, gui = gui, dmabuf = gpuDmabuf)
+            }
             val gpuAvailable = gpu && Native.hasGpu(handle)
             val guiAvailable = gui && Native.hasGui(handle)
             var setupError: String? = null
@@ -1071,6 +1082,7 @@ class TerminalService : Service() {
         if (distro != null) preparing(getString(R.string.preparing, distro.label))
         val tier = tier
         val gpu = gpu
+        val gpuDmabuf = gpu && gpuDmabuf
         val gui = gui
         thread(name = "appine-start") {
             val result = runCatching {
@@ -1080,7 +1092,7 @@ class TerminalService : Service() {
                         main.post { if (!lifecycle.destroyed) preparing(text) }
                     })
                 }
-                startKernel(tier, gpu, gui, importing = distro != null)
+                startKernel(tier, gpu = gpu, gui = gui, gpuDmabuf = gpuDmabuf, importing = distro != null)
             }
             main.post {
                 lifecycle.completeStart(
@@ -1711,8 +1723,8 @@ class TerminalService : Service() {
 
     /** The execution tier was changed in Settings: record it and restart the kernel. */
     fun setTier(value: Int) {
-        if (value == tier) return
-        Settings.setTier(this, value)
+        val normalized = tierChangeTarget(tier, value, Settings.isTier2Supported()) ?: return
+        Settings.setTier(this, normalized)
         restart()
     }
 
@@ -1723,6 +1735,18 @@ class TerminalService : Service() {
         if (on == gpu) return
         Settings.setGpu(this, on)
         restart()
+    }
+
+    val gpuDmabuf: Boolean get() = Settings.gpuDmabuf(this)
+
+    /**
+     * The experimental GPU dma-buf toggle was changed in Settings: record it, and restart the
+     * kernel when Vulkan GPU is enabled.
+     */
+    fun setGpuDmabuf(on: Boolean) {
+        if (on == gpuDmabuf) return
+        Settings.setGpuDmabuf(this, on)
+        if (gpu) restart() else settingsChanged()
     }
 
     val gui: Boolean get() = Settings.gui(this)
@@ -1760,14 +1784,18 @@ class TerminalService : Service() {
     val canSwitch: Boolean
         get() = switching == null && downloader == null && backup == null && (machine != 0L || startError != null)
 
+    /** Whether no kernel is running and no start, restart, replacement, or exit is in progress. */
+    internal val isIdle: Boolean
+        get() = machine == 0L && lifecycle.isIdle
+
     /** Exporting a backup is possible whenever a store exists and no transition or job is active. */
     val canExport: Boolean
         get() = Rootfs.isReady(this) && switching == null && downloader == null && backup == null &&
-            !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+            lifecycle.isIdle
 
     /** Importing a backup is possible under the same conditions as switching/resetting. */
     val canImport: Boolean
-        get() = canSwitch && !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+        get() = canSwitch && lifecycle.isIdle
 
     /**
      * Shuts down the guest cleanly, streams a PAX `.tar.gz` backup to [uri], and restarts the
@@ -2216,6 +2244,15 @@ class TerminalService : Service() {
 
     companion object {
         private const val TAG = "TerminalService"
+
+        /**
+         * Returns the normalized tier to persist and apply, or null when [requested] resolves to
+         * [current] (e.g. requesting Tier 2 on a non-4 KiB device already running Tier 1).
+         */
+        internal fun tierChangeTarget(current: Int, requested: Int, tier2Supported: Boolean): Int? {
+            val normalized = Settings.normalizeTier(requested, tier2Supported)
+            return if (normalized == current) null else normalized
+        }
 
         /**
          * Finds the tab that owned [console] when kill reports were taken at [epoch]; disjoint

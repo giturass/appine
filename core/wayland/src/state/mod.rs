@@ -2,18 +2,22 @@
 //! - [`mod`](self): client/surface state structs, `ProtoError`/`Msg` decode helpers, dispatch loop
 //! - [`core_proto`]: core Wayland globals (`wl_display`, `wl_registry`, `wl_compositor`,
 //!   `wl_surface`, `wl_region`, `wl_subcompositor`, `wl_shm`, `wl_output`, viewporter, fractional
-//!   scale)
+//!   scale, single-pixel buffers, presentation time)
 //! - [`xdg`]: `xdg-shell` (`xdg_wm_base`, `xdg_positioner`, `xdg_surface`, `xdg_toplevel`,
 //!   `xdg_popup`) and `zxdg_decoration_manager_v1`
 //! - [`commit`]: double-buffered surface commits, synchronized subsurface caching, damage mapping
-//! - [`scene_build`]: window stack, focus, output resize, VSync, snapshots, hit-testing
-//! - [`seat`]: `wl_seat` (`wl_pointer`, `wl_keyboard`, `wl_touch`) protocol & host input injection
+//! - [`scene_build`]: window stack, focus, output resize, VSync, presentation feedback, snapshots,
+//!   hit-testing
+//! - [`seat`]: `wl_seat` (`wl_pointer`, `wl_keyboard`, `wl_touch`), pointer constraints and relative
+//!   pointer protocol & host input injection
 //! - [`text_input`]: `zwp_text_input_manager_v3` / `zwp_text_input_v3` IME protocol & fallback
 //! - [`data_device`]: `wl_data_device_manager` clipboard selection & off-lock pipe I/O
+//! - [`linux_dmabuf`]: `zwp_linux_dmabuf_v1` (only with a dma-buf platform), params, feedback
 
 mod commit;
 mod core_proto;
 pub(crate) mod data_device;
+mod linux_dmabuf;
 mod scene_build;
 mod seat;
 mod text_input;
@@ -25,17 +29,20 @@ use std::sync::{Arc, RwLock};
 
 use appine_kernel::display::HostFd;
 
+use crate::dmabuf::DmabufPlatform;
 use crate::protocol::{
     MAX_CLIENT_OBJECT_ID, MIN_SERVER_OBJECT_ID, WL_DISPLAY_ID, wl_buffer, wl_display, wl_output,
+    wp_presentation_feedback,
 };
-use crate::scene::{FRect, OutputConfig, Rect, WindowSummary};
-use crate::shm::{BufferReleaseToken, ShmBuffer, ShmPool};
+use crate::scene::{FRect, OutputConfig, PresentTime, Rect, WindowSummary};
+use crate::shm::{BufferReleaseToken, ShmPool, SurfaceBuffer};
 use crate::transport::ClientTransport;
 use crate::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, WireError, peek_message};
 
 use self::data_device::{
     ClipboardSelection, DataOfferState, DataSourceState, GuestClipboardRead, HostClipboardWrite,
 };
+use self::linux_dmabuf::DmabufParamsState;
 use self::text_input::TextInputState;
 use self::xdg::{PopupState, PositionerState, ToplevelState, XdgSurfaceState};
 
@@ -222,6 +229,17 @@ enum ObjectKind {
     DataOffer,
     TextInputManagerV3,
     TextInputV3,
+    SinglePixelBufferManager,
+    Presentation,
+    PresentationFeedback,
+    PointerConstraints,
+    LockedPointer,
+    ConfinedPointer,
+    RelativePointerManager,
+    RelativePointer,
+    LinuxDmabuf { version: u32 },
+    DmabufParams { version: u32 },
+    DmabufFeedback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +269,7 @@ enum SubsurfaceOrderOp {
 #[derive(Default, Clone)]
 struct SurfacePending {
     /// `None` = no `attach` since last commit; `Some(None)` = detach; `Some(Some(buf))` = attach.
-    buffer: Option<Option<Arc<ShmBuffer>>>,
+    buffer: Option<Option<SurfaceBuffer>>,
     offset: (i32, i32),
     damage_surface: Vec<Rect>,
     damage_buffer: Vec<Rect>,
@@ -260,6 +278,8 @@ struct SurfacePending {
     buffer_scale: Option<i32>,
     buffer_transform: Option<i32>,
     frame_callbacks: Vec<u32>,
+    /// `wp_presentation_feedback` objects requested for this content update.
+    presentation_feedbacks: Vec<u32>,
     viewport_src: Option<Option<FRect>>,
     viewport_dst: Option<Option<(i32, i32)>>,
     xdg_window_geometry: Option<Rect>,
@@ -267,26 +287,43 @@ struct SurfacePending {
 }
 
 impl SurfacePending {
-    fn is_empty_for_cache(&self) -> bool {
-        self.buffer.is_none()
-            && self.offset == (0, 0)
-            && self.damage_surface.is_empty()
-            && self.damage_buffer.is_empty()
-            && self.opaque_region.is_none()
-            && self.input_region.is_none()
-            && self.buffer_scale.is_none()
-            && self.buffer_transform.is_none()
-            && self.frame_callbacks.is_empty()
-            && self.viewport_src.is_none()
-            && self.viewport_dst.is_none()
-            && self.xdg_window_geometry.is_none()
-            && self.subsurface_order.is_empty()
+    /// Returns whether this pending state carries a content update (excluding pure
+    /// `frame_callbacks`, `input_region`, and `offset` updates) that supersedes any earlier
+    /// cached `wp_presentation_feedback`.
+    fn has_content_update(&self) -> bool {
+        self.buffer.is_some()
+            || !self.damage_surface.is_empty()
+            || !self.damage_buffer.is_empty()
+            || self.opaque_region.is_some()
+            || self.buffer_scale.is_some()
+            || self.buffer_transform.is_some()
+            || !self.presentation_feedbacks.is_empty()
+            || self.viewport_src.is_some()
+            || self.viewport_dst.is_some()
+            || self.xdg_window_geometry.is_some()
+            || !self.subsurface_order.is_empty()
     }
+
+    fn is_empty_for_cache(&self) -> bool {
+        !self.has_content_update()
+            && self.offset == (0, 0)
+            && self.input_region.is_none()
+            && self.frame_callbacks.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedPresentationFeedback {
+    id: u32,
+    commit_seq: u64,
+    /// `CompositorState::commit_seq` of the later content update on this surface that replaced
+    /// this commit, if any; frames with `commit_seq >= superseded_at` never displayed it.
+    superseded_at: Option<u64>,
 }
 
 #[derive(Clone)]
 struct SurfaceCommitted {
-    buffer: Option<Arc<ShmBuffer>>,
+    buffer: Option<SurfaceBuffer>,
     buffer_scale: i32,
     buffer_transform: i32,
     opaque_region: Option<Vec<Rect>>,
@@ -294,6 +331,8 @@ struct SurfaceCommitted {
     viewport_src: Option<FRect>,
     viewport_dst: Option<(i32, i32)>,
     frame_callbacks: Vec<u32>,
+    /// Committed `wp_presentation_feedback` objects waiting for a presented frame, in commit order.
+    presentation_feedbacks: Vec<QueuedPresentationFeedback>,
     xdg_window_geometry: Option<Rect>,
     subsurface_pos: (i32, i32),
     logical_size: (i32, i32),
@@ -313,6 +352,7 @@ impl Default for SurfaceCommitted {
             viewport_src: None,
             viewport_dst: None,
             frame_callbacks: Vec::new(),
+            presentation_feedbacks: Vec::new(),
             xdg_window_geometry: None,
             subsurface_pos: (0, 0),
             logical_size: (0, 0),
@@ -380,7 +420,7 @@ impl SurfaceState {
         let Some(buf) = &self.committed.buffer else {
             return false;
         };
-        if buf.format().is_opaque() {
+        if buf.is_opaque_format() {
             return true;
         }
         let Some(rects) = &self.committed.opaque_region else {
@@ -442,6 +482,25 @@ struct SurfaceKey {
     surface_id: u32,
 }
 
+/// A live `zwp_locked_pointer_v1` / `zwp_confined_pointer_v1`. Removed once the object is destroyed
+/// or defunct (its surface destroyed, or a oneshot constraint deactivated); the object then stays
+/// inert until the client destroys it.
+#[derive(Debug, Clone, PartialEq)]
+struct PointerConstraintState {
+    /// `zwp_locked_pointer_v1` when true, else `zwp_confined_pointer_v1`.
+    lock: bool,
+    surface_id: u32,
+    persistent: bool,
+    /// Surface-local region the pointer must be in (`None`: infinite).
+    region: Option<Vec<Rect>>,
+    /// `set_region` waiting for the surface's next `wl_surface.commit`.
+    pending_region: Option<Option<Vec<Rect>>>,
+    /// Surface-local position the cursor is moved to when a lock ends.
+    hint: Option<(f64, f64)>,
+    /// `set_cursor_position_hint` waiting for the surface's next `wl_surface.commit`.
+    pending_hint: Option<(f64, f64)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CursorState {
     client_id: u64,
@@ -460,7 +519,8 @@ struct ClientState {
     surfaces: HashMap<u32, SurfaceState>,
     regions: HashMap<u32, Vec<Rect>>,
     shm_pools: HashMap<u32, Arc<RwLock<ShmPool>>>,
-    buffers: HashMap<u32, Arc<ShmBuffer>>,
+    buffers: HashMap<u32, SurfaceBuffer>,
+    dmabuf_params: HashMap<u32, DmabufParamsState>,
     positioners: HashMap<u32, PositionerState>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevels: HashMap<u32, ToplevelState>,
@@ -473,6 +533,10 @@ struct ClientState {
     data_sources: HashMap<u32, DataSourceState>,
     data_offers: HashMap<u32, DataOfferState>,
     text_inputs: HashMap<u32, TextInputState>,
+    pointer_constraints: HashMap<u32, PointerConstraintState>,
+    /// Live `(zwp_relative_pointer_v1, wl_pointer)` pairs; entries whose `wl_pointer` is released
+    /// are removed so the relative pointer stays inert until destroyed.
+    relative_pointers: Vec<(u32, u32)>,
     failed: bool,
 }
 
@@ -491,6 +555,7 @@ impl ClientState {
             regions: HashMap::new(),
             shm_pools: HashMap::new(),
             buffers: HashMap::new(),
+            dmabuf_params: HashMap::new(),
             positioners: HashMap::new(),
             xdg_surfaces: HashMap::new(),
             toplevels: HashMap::new(),
@@ -503,6 +568,8 @@ impl ClientState {
             data_sources: HashMap::new(),
             data_offers: HashMap::new(),
             text_inputs: HashMap::new(),
+            pointer_constraints: HashMap::new(),
+            relative_pointers: Vec::new(),
             failed: false,
         }
     }
@@ -608,12 +675,7 @@ impl ClientState {
             .i32(wl_output::TRANSFORM_NORMAL);
         self.send(geo);
 
-        let mut mode = WireEncoder::new(output_id, wl_output::EVT_MODE);
-        mode.u32(wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED)
-            .i32(cfg.physical_width as i32)
-            .i32(cfg.physical_height as i32)
-            .i32(cfg.refresh_mhz as i32);
-        self.send(mode);
+        self.send_output_mode_event(output_id, cfg);
 
         if version >= 2 {
             let mut scale = WireEncoder::new(output_id, wl_output::EVT_SCALE);
@@ -634,12 +696,69 @@ impl ClientState {
         }
     }
 
-    fn emit_buffer_release(&self, token: &BufferReleaseToken) {
-        if token.client_id == self.id
-            && token.claim_release()
-            && self.objects.contains_key(&token.object_id)
-        {
+    fn send_output_mode_event(&self, output_id: u32, cfg: OutputConfig) {
+        let mut mode = WireEncoder::new(output_id, wl_output::EVT_MODE);
+        mode.u32(wl_output::MODE_CURRENT | wl_output::MODE_PREFERRED)
+            .i32(cfg.physical_width as i32)
+            .i32(cfg.physical_height as i32)
+            .i32(cfg.refresh_mhz.min(i32::MAX as u32) as i32);
+        self.send(mode);
+    }
+
+    fn send_output_mode(&self, output_id: u32, version: u32, cfg: OutputConfig) {
+        self.send_output_mode_event(output_id, cfg);
+        if version >= 2 {
+            self.send(WireEncoder::new(output_id, wl_output::EVT_DONE));
+        }
+    }
+
+    /// Answers `wp_presentation_feedback` `fb_id` with `sync_output` (one per bound `wl_output`) +
+    /// `presented(time, refresh_ns)` when `presented` is `Some`, else `discarded`, then destroys it.
+    fn send_presentation_feedback(&mut self, fb_id: u32, presented: Option<(PresentTime, u32)>) {
+        if self.objects.get(&fb_id) != Some(&ObjectKind::PresentationFeedback) {
+            return;
+        }
+        if let Some((time, refresh_ns)) = presented {
+            for &(output_id, _) in &self.outputs {
+                let mut sync = WireEncoder::new(fb_id, wp_presentation_feedback::EVT_SYNC_OUTPUT);
+                sync.u32(output_id);
+                self.send(sync);
+            }
+            let mut ev = WireEncoder::new(fb_id, wp_presentation_feedback::EVT_PRESENTED);
+            ev.u32((time.sec >> 32) as u32)
+                .u32(time.sec as u32)
+                .u32(time.nsec)
+                .u32(refresh_ns)
+                .u32((time.seq >> 32) as u32)
+                .u32(time.seq as u32)
+                .u32(wp_presentation_feedback::KIND_VSYNC);
+            self.send(ev);
+        } else {
+            self.send(WireEncoder::new(
+                fb_id,
+                wp_presentation_feedback::EVT_DISCARDED,
+            ));
+        }
+        self.destroy_object(fb_id);
+    }
+
+    fn emit_release_if(&self, token: &BufferReleaseToken, claimed: bool) {
+        if claimed && self.objects.contains_key(&token.object_id) {
             self.send(WireEncoder::new(token.object_id, wl_buffer::EVT_RELEASE));
+        }
+    }
+
+    fn emit_buffer_release(&self, token: &BufferReleaseToken) {
+        if token.client_id == self.id {
+            self.emit_release_if(token, token.claim_release());
+        }
+    }
+
+    /// `wl_buffer.release` for a buffer a commit replaced, unless the host GPU still reads it:
+    /// the renderer's upload ack releases that one ([`BufferReleaseToken::begin_gpu_read`]).
+    fn emit_superseded_release(&self, token: &BufferReleaseToken) {
+        if token.client_id == self.id {
+            self.emit_release_if(token, token.claim_release_unless_reading());
         }
     }
 
@@ -675,10 +794,27 @@ pub(crate) struct CompositorState {
     guest_clipboard_gen: Arc<AtomicU64>,
     last_windows: (Vec<WindowSummary>, Option<u64>),
     last_ime_state: (bool, Option<Rect>),
+    /// Surface states applied so far (`wl_surface.commit` and flushed subsurface caches); tags
+    /// queued `wp_presentation_feedback`s and [`crate::scene::SceneSnapshot::commit_seq`].
+    commit_seq: u64,
+    /// Whether the host can show frames; while false every `wp_presentation_feedback` is
+    /// discarded on commit.
+    presenting: bool,
+    /// Active pointer constraint `(client_id, constraint object)`.
+    active_constraint: Option<(u64, u32)>,
+    /// Last absolute host pointer position, for `zwp_relative_pointer_v1` deltas.
+    host_pointer_pos: Option<(f64, f64)>,
+    /// Set only with the GPU's dma-buf switch on: then `zwp_linux_dmabuf_v1` is advertised.
+    dmabuf: Option<Arc<dyn DmabufPlatform>>,
 }
 
 impl CompositorState {
-    pub(crate) fn new(output: OutputConfig, guest_clipboard_gen: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(
+        mut output: OutputConfig,
+        guest_clipboard_gen: Arc<AtomicU64>,
+        dmabuf: Option<Arc<dyn DmabufPlatform>>,
+    ) -> Self {
+        output.refresh_mhz = output.refresh_mhz.min(i32::MAX as u32);
         Self {
             output,
             next_serial: 1,
@@ -703,6 +839,11 @@ impl CompositorState {
             guest_clipboard_gen,
             last_windows: (Vec::new(), None),
             last_ime_state: (false, None),
+            commit_seq: 0,
+            presenting: false,
+            active_constraint: None,
+            host_pointer_pos: None,
+            dmabuf,
         }
     }
 
@@ -742,6 +883,7 @@ impl CompositorState {
         self.popup_grabs.clear();
         self.cursor = None;
         self.pointer_focus = None;
+        self.active_constraint = None;
         self.keyboard_focus = None;
         self.touch_points.clear();
         self.selection = ClipboardSelection::None;
@@ -820,6 +962,11 @@ impl CompositorState {
         let Some(client) = self.clients.remove(&client_id) else {
             return effects;
         };
+        for surf in client.surfaces.values() {
+            if let Some(buf) = &surf.committed.buffer {
+                let _ = buf.release_token().claim_release_unless_reading();
+            }
+        }
         if !client.failed {
             client.transport.close_from_server(false);
         }
@@ -835,6 +982,12 @@ impl CompositorState {
         }
         if self.pointer_focus.is_some_and(|k| k.client_id == client_id) {
             self.pointer_focus = None;
+        }
+        if self
+            .active_constraint
+            .is_some_and(|(cid, _)| cid == client_id)
+        {
+            self.active_constraint = None;
         }
         if self
             .keyboard_focus
@@ -973,6 +1126,38 @@ impl CompositorState {
             }
             ObjectKind::TextInputV3 => {
                 self.handle_text_input(client_id, object_id, opcode, payload, &mut effects)
+            }
+            ObjectKind::SinglePixelBufferManager => {
+                self.handle_single_pixel_buffer_manager(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::Presentation => {
+                self.handle_presentation(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::PresentationFeedback => Err(ProtoError::new(
+                object_id,
+                wl_display::ERR_INVALID_METHOD,
+                "wp_presentation_feedback has no requests",
+            )),
+            ObjectKind::PointerConstraints => {
+                self.handle_pointer_constraints(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::LockedPointer | ObjectKind::ConfinedPointer => {
+                self.handle_pointer_constraint(client_id, object_id, opcode, payload, &mut effects)
+            }
+            ObjectKind::RelativePointerManager => {
+                self.handle_relative_pointer_manager(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::RelativePointer => {
+                self.handle_relative_pointer(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::LinuxDmabuf { version } => {
+                self.handle_linux_dmabuf(client_id, object_id, version, opcode, payload)
+            }
+            ObjectKind::DmabufParams { version } => {
+                self.handle_dmabuf_params(client_id, object_id, version, opcode, payload)
+            }
+            ObjectKind::DmabufFeedback => {
+                self.handle_dmabuf_feedback(client_id, object_id, opcode, payload)
             }
         };
 

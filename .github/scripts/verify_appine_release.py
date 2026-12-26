@@ -27,7 +27,8 @@ PAGE_SIZE = 16384
 PUBLIC_LIBRARIES = {"libc.so", "libdl.so", "libm.so", "liblog.so", "libandroid.so", "libjnigraphics.so", "libz.so", "libvulkan.so",
                     "libaaudio.so", "libEGL.so", "libGLESv3.so"}
 NATIVE_CLASS = "Lio/github/mthli/appine/Native;"
-SHARED_START_DESCRIPTOR = "(Ljava/lang/String;IZZLjava/lang/String;)J"
+SHARED_START_DESCRIPTOR = "(Ljava/lang/String;IZZZLjava/lang/String;)J"
+NATIVE_ENTRIES = {"lib/arm64-v8a/libappine.so", "lib/arm64-v8a/libappine_native_guest.so"}
 EXPECTED_SIGNER_SHA256 = "223f2f0b741fe49c53d0ff392f860d4430f6f23484e4e3014212abfc4f21faf7"
 
 
@@ -74,6 +75,7 @@ def verify_signature(signature):
 
 
 def elf_headers(data):
+    require(len(data) >= 64, "Truncated ELF64 header")
     require(data[:6] == b"\x7fELF\x02\x01", "Expected ELF64 little endian")
     fields = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
     kind, machine, _, _, phoff, _, _, _, phsize, phcount, *_ = fields
@@ -82,6 +84,62 @@ def elf_headers(data):
     require(phoff + phsize * phcount <= len(data), "ELF program headers exceed file")
     headers = [struct.unpack_from("<IIQQQQQQ", data, phoff + phsize * i) for i in range(phcount)]
     return kind, headers
+
+
+def elf_load_segments(data, headers):
+    loads = []
+    for header in headers:
+        ptype, flags, offset, vaddr, _, filesz, memsz, alignment = header
+        if ptype != 1:
+            continue
+        require(alignment >= PAGE_SIZE, f"PT_LOAD alignment {alignment} is below 16 KB")
+        require(alignment & (alignment - 1) == 0, "PT_LOAD alignment must be a power of two")
+        require(offset % alignment == vaddr % alignment, "PT_LOAD offset/address alignment mismatch")
+        require(filesz <= memsz and offset + filesz <= len(data), "Invalid PT_LOAD file extent")
+        loads.append({"offset": offset, "virtual_address": vaddr, "alignment": alignment, "flags": flags})
+    require(loads, "Native ELF has no PT_LOAD segments")
+    return loads
+
+
+def verify_native_guest(path):
+    data = path.read_bytes()
+    kind, headers = elf_headers(data)
+    require(kind == 3, "Native guest helper must be an ELF static PIE")
+    loads = elf_load_segments(data, headers)
+    require(not any(header[0] == 3 for header in headers), "Native guest helper contains PT_INTERP")
+    dynamics = [header for header in headers if header[0] == 2]
+    require(len(dynamics) == 1, "Native guest helper must have one PT_DYNAMIC segment")
+    _, _, offset, _, _, filesz, memsz, _ = dynamics[0]
+    require(filesz >= 16 and filesz % 16 == 0 and filesz <= memsz and offset + filesz <= len(data),
+            "Invalid native guest PT_DYNAMIC extent")
+    tags = {}
+    for position in range(offset, offset + filesz, 16):
+        tag, value = struct.unpack_from("<qQ", data, position)
+        if tag == 0:
+            break
+        require(tag != 1, "Native guest helper contains DT_NEEDED")
+        require(tag not in (15, 29), "Native guest helper contains RPATH/RUNPATH")
+        require(tag not in tags, f"Duplicate native guest dynamic tag: {tag:#x}")
+        tags[tag] = value
+    else:
+        raise ValueError("Native guest PT_DYNAMIC lacks DT_NULL")
+    flags1 = tags.get(0x6ffffffb, 0)
+    require(flags1 & 0x08000000, "Native guest helper is missing DF_1_PIE")
+    # Relocation pointers require an explicit empty size; counts must also be zero.
+    for name, pointer, size, count in (
+        ("DT_RELA", 7, 8, 0x6ffffff9),
+        ("DT_REL", 17, 18, 0x6ffffffa),
+        ("DT_RELR", 36, 35, None),
+        ("DT_JMPREL", 23, 2, None),
+        ("DT_ANDROID_REL", 0x6000000f, 0x60000010, None),
+        ("DT_ANDROID_RELA", 0x60000011, 0x60000012, None),
+        ("DT_ANDROID_RELR", 0x6fffe000, 0x6fffe001, None),
+    ):
+        require(tags.get(size, 0) == 0 and (pointer not in tags or size in tags)
+                and (count is None or tags.get(count, 0) == 0),
+                f"Native guest helper contains dynamic relocations: {name}")
+    return {"path": str(path), "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "load_segments": loads, "static_pie": True, "needed": [], "dynamic_relocations": 0}
 
 
 def read_uleb(data, offset):
@@ -161,17 +219,7 @@ def verify_native(path):
     data = path.read_bytes()
     kind, headers = elf_headers(data)
     require(kind == 3, "Native library must be an ELF shared object")
-    loads = []
-    for header in headers:
-        ptype, flags, offset, vaddr, _, filesz, memsz, alignment = header
-        if ptype != 1:
-            continue
-        require(alignment >= PAGE_SIZE, f"PT_LOAD alignment {alignment} is below 16 KB")
-        require(alignment & (alignment - 1) == 0, "PT_LOAD alignment must be a power of two")
-        require(offset % alignment == vaddr % alignment, "PT_LOAD offset/address alignment mismatch")
-        require(filesz <= memsz and offset + filesz <= len(data), "Invalid PT_LOAD file extent")
-        loads.append({"offset": offset, "virtual_address": vaddr, "alignment": alignment, "flags": flags})
-    require(loads, "Native library has no PT_LOAD segments")
+    loads = elf_load_segments(data, headers)
     dynamic = command([READELF, "--dynamic", str(path)], "native-dynamic.txt")
     dependencies = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
     require(set(dependencies) <= PUBLIC_LIBRARIES, f"Unexpected native dependencies: {dependencies}")
@@ -236,7 +284,7 @@ def verify_apk(path):
         require(len(shared_start) == 1, "Expected one shared-storage Native.start DEX method")
         require(shared_start[0]["access_flags"] & 0x108 == 0x108 and shared_start[0]["code_offset"] == 0,
                 "Shared-storage Native.start must be static and native in DEX")
-        required = ["assets/rootfs.tgz", "assets/appine-open-url", "assets/doas.apk", "lib/arm64-v8a/libappine.so"]
+        required = ["assets/rootfs.tgz", "assets/appine-open-url", "assets/doas.apk", *sorted(NATIVE_ENTRIES)]
         for name in required:
             require(name in entries and archive.getinfo(name).file_size > 0, f"Missing or empty APK entry: {name}")
         package_counts = {}
@@ -256,7 +304,7 @@ def verify_apk(path):
         for info in archive.infolist():
             if not info.filename.startswith("lib/") or not info.filename.endswith(".so"):
                 continue
-            require(info.filename == "lib/arm64-v8a/libappine.so", f"Unexpected native entry: {info.filename}")
+            require(info.filename in NATIVE_ENTRIES, f"Unexpected native entry: {info.filename}")
             require(info.compress_type == zipfile.ZIP_STORED, f"Native entry is compressed: {info.filename}")
             raw.seek(info.header_offset)
             local = raw.read(30)
@@ -268,12 +316,16 @@ def verify_apk(path):
         native = OUTPUT / "libappine.so"
         native.write_bytes(archive.read("lib/arm64-v8a/libappine.so"))
         native_result = verify_native(native)
+        native_guest = OUTPUT / "libappine_native_guest.so"
+        native_guest.write_bytes(archive.read("lib/arm64-v8a/libappine_native_guest.so"))
+        native_guest_result = verify_native_guest(native_guest)
 
     return {"apk": str(path), "size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "package": package[1], "version_code": package[2], "version_name": package[3], "min_sdk": 30,
             "target_sdk": 37, "debuggable": False, "all_files_permission": True,
             "signer": signer["dn"], "signer_sha256": signer["sha256"], "verified_signature_schemes": signer["verified_schemes"],
-            "native_zip_entries": native_entries, "native": native_result, "bundled_packages": package_counts,
+            "native_zip_entries": native_entries, "native": native_result, "native_guest": native_guest_result,
+            "bundled_packages": package_counts,
             "source_assets_checked": checked_assets,
             "shared_storage_jni_descriptor": SHARED_START_DESCRIPTOR,
             "browser_static": True, "rootfs_present": True,

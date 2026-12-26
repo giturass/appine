@@ -1,14 +1,22 @@
 //! Android Hardware Buffer mapping and private Venus worker connections.
+use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, mpsc};
 
 use appine_kernel::errno::Errno;
-use appine_kernel::gpu::{Context, Mapping, Renderer};
+use appine_kernel::gpu::{
+    BLOB_MAPPABLE, BLOB_SHAREABLE, Blob, Context, Mapping, Renderer, Resource, SharedBuffer,
+    valid_backing_fd,
+};
 use jni::objects::{GlobalRef, JClass, JValue};
 use jni::{JNIEnv, JavaVM};
+
+unsafe fn owned_fd_opt(raw: RawFd) -> Option<OwnedFd> {
+    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
+}
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -21,7 +29,7 @@ struct GpuRoute {
 unsafe extern "C" {
     fn appine_gpu_capset(caps: *mut u8) -> usize;
     fn appine_venus_worker(fd: i32);
-    fn appine_gpu_open(fd: i32, probe: i32, route: *mut GpuRoute) -> i32;
+    fn appine_gpu_open(fd: i32, probe: i32, dmabuf: i32, route: *mut GpuRoute) -> i32;
     fn appine_gpu_reverse_allocator(fd: i32, route: *const GpuRoute) -> i32;
     fn appine_gpu_allocate_export(
         mapper: *mut c_void,
@@ -36,12 +44,14 @@ unsafe extern "C" {
         id: u32,
         blob: u64,
         size: u64,
+        flags: u32,
         kind: *mut i32,
         uuid: *mut u8,
         index: *mut u32,
         allocation: *mut u64,
         handle: *mut i32,
     ) -> i32;
+    fn appine_gpu_import(fd: i32, id: u32, size: u64, ahb: i32) -> i32;
     fn appine_gpu_release(fd: i32, resource: u32);
     fn appine_mapper_create(route: *const GpuRoute) -> *mut c_void;
     fn appine_mapper_destroy(mapper: *mut c_void);
@@ -55,9 +65,27 @@ unsafe extern "C" {
         index: u32,
         allocation: u64,
         memory: *mut u64,
+        out_fd: *mut i32,
     ) -> *mut u8;
     fn appine_gpu_unmap(mapper: *mut c_void, memory: u64, base: *mut u8, size: usize);
+    fn appine_gpu_receive_ahb(fd: i32) -> *mut c_void;
+    fn appine_gpu_map_ahb(
+        mapper: *mut c_void,
+        buffer: *mut c_void,
+        size: u64,
+        uuid: *const u8,
+        index: u32,
+        allocation: u64,
+        memory: *mut u64,
+        out_fd: *mut i32,
+    ) -> *mut u8;
+    fn appine_gpu_export_dmabuf_fd(mapper: *mut c_void, memory: u64, size: u64) -> i32;
+    fn appine_export_ahb(buffer: *mut c_void) -> i32;
+    fn appine_ahb_release(buffer: *mut c_void);
 }
+
+/// `VIRGL_RESOURCE_FD_OPAQUE`: the blob's handle is a socket carrying its AHB.
+const FD_OPAQUE: i32 = 1;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_GpuService_runWorker(
@@ -90,7 +118,7 @@ struct Channel {
 }
 
 impl Service {
-    fn connect(self: &Arc<Self>, probe: bool) -> Result<Channel, Errno> {
+    fn connect(self: &Arc<Self>, probe: bool, dmabuf: bool) -> Result<Channel, Errno> {
         let mut pair = [-1; 2];
         // SAFETY: socketpair initializes both slots on success and transfers ownership.
         if unsafe {
@@ -149,7 +177,10 @@ impl Service {
             probe: None,
         };
         let mut route = GpuRoute::default();
-        match unsafe { appine_gpu_open(channel.fd.as_raw_fd(), i32::from(probe), &mut route) } {
+        let dmabuf = i32::from(dmabuf);
+        match unsafe {
+            appine_gpu_open(channel.fd.as_raw_fd(), i32::from(probe), dmabuf, &mut route)
+        } {
             0 if probe && route.uuid != [0; 16] && route.cpu_type < 32 => {
                 channel.probe = Some(ProbeRoute::Forward(route));
             }
@@ -194,9 +225,18 @@ struct AndroidRenderer {
     mapper: Arc<Mapper>,
     caps: Vec<u8>,
     reverse: Option<GpuRoute>,
+    /// Effective dma-buf emulation switch: requires the user setting and the forward AHB route.
+    dmabuf: bool,
 }
 
-pub(super) fn renderer(env: &mut JNIEnv) -> Option<Arc<dyn Renderer>> {
+/// The AHB behind a guest dma-buf's buffer, which the display imports; `None` for a buffer
+/// that is not this renderer's. It lives as long as the buffer.
+pub(super) fn ahb_of(buffer: &Arc<dyn SharedBuffer>) -> Option<NonNull<c_void>> {
+    let buffer: &dyn Any = &**buffer;
+    buffer.downcast_ref::<AhbBuffer>().map(|b| b.ahb)
+}
+
+pub(super) fn renderer(env: &mut JNIEnv, dmabuf: bool) -> Option<Arc<dyn Renderer>> {
     let class = env.find_class("io/github/mthli/appine/GpuService").ok()?;
     let service = Arc::new(Service {
         vm: env.get_java_vm().ok()?,
@@ -204,7 +244,7 @@ pub(super) fn renderer(env: &mut JNIEnv) -> Option<Arc<dyn Renderer>> {
     });
     // The probe runs in the private renderer process. The socket deadline also
     // bounds a driver stall during probe cleanup.
-    let probe = service.connect(true).ok()?.probe;
+    let probe = service.connect(true, false).ok()?.probe;
     let (mapper_route, reverse) = match probe {
         Some(ProbeRoute::Forward(route)) => (Some(route), None),
         Some(ProbeRoute::Reverse(route)) => (Some(route), Some(route)),
@@ -221,6 +261,7 @@ pub(super) fn renderer(env: &mut JNIEnv) -> Option<Arc<dyn Renderer>> {
         service,
         mapper,
         caps,
+        dmabuf: dmabuf && reverse.is_none(),
         reverse,
     }))
 }
@@ -229,8 +270,11 @@ impl Renderer for AndroidRenderer {
     fn capset(&self) -> &[u8] {
         &self.caps
     }
+    fn dmabuf(&self) -> bool {
+        self.dmabuf
+    }
     fn open(&self) -> Result<Arc<dyn Context>, Errno> {
-        let channel = self.service.connect(false)?;
+        let channel = self.service.connect(false, self.dmabuf)?;
         let fd = channel.fd.try_clone().map_err(|_| Errno::EMFILE)?;
         let lock = Arc::new(Mutex::new(()));
         let exports = self
@@ -311,10 +355,14 @@ impl CpuExports {
             let base =
                 unsafe { appine_gpu_allocate_export(mapper.0.as_ptr(), &route, size, &mut memory) };
             let backing = NonNull::new(base).map(|base| {
+                let raw_export =
+                    unsafe { appine_gpu_export_dmabuf_fd(mapper.0.as_ptr(), memory, size) };
+                let export_fd = unsafe { owned_fd_opt(raw_export) };
                 Arc::new(Backing {
                     base,
                     memory,
                     size: size as usize,
+                    export_fd,
                     mapper: mapper.clone(),
                 })
             });
@@ -367,8 +415,10 @@ impl Drop for AndroidContext {
 }
 
 enum Deferred {
-    Fence(OwnedFd, Vec<Arc<dyn Mapping>>),
-    Release(u32, Arc<Backing>),
+    Fence(OwnedFd, Vec<Arc<dyn Resource>>),
+    /// A resource to release, then the mapping that was its own (none for a shareable blob's,
+    /// which its dma-buf holds).
+    Release(u32, Option<Arc<Backing>>),
     Disconnect,
 }
 fn retire(channel: Channel, lock: &Mutex<()>, rx: mpsc::Receiver<Deferred>) {
@@ -409,10 +459,31 @@ struct Backing {
     memory: u64,
     base: NonNull<u8>,
     size: usize,
+    export_fd: Option<OwnedFd>,
 }
+impl Backing {
+    fn backing_fd_for(&self, size: usize) -> Option<(RawFd, u64)> {
+        let fd = self.export_fd.as_ref()?.as_raw_fd();
+        valid_backing_fd(fd, 0, size).then_some((fd, 0))
+    }
+}
+
 // The mapping is freed only by its last owner. No Rust reference aliases its bytes.
 unsafe impl Send for Backing {}
 unsafe impl Sync for Backing {}
+// SAFETY: the mapping is page-aligned (checked before a Backing is handed to the kernel) and
+// lives as long as the Backing.
+unsafe impl Mapping for Backing {
+    fn base(&self) -> NonNull<u8> {
+        self.base
+    }
+    fn size(&self) -> usize {
+        self.size
+    }
+    fn backing_fd(&self) -> Option<(RawFd, u64)> {
+        self.backing_fd_for(self.size)
+    }
+}
 impl Drop for Backing {
     fn drop(&mut self) {
         unsafe {
@@ -438,17 +509,116 @@ unsafe impl Mapping for AndroidMapping {
     fn size(&self) -> usize {
         self.size
     }
+    fn backing_fd(&self) -> Option<(RawFd, u64)> {
+        self.backing.as_ref()?.backing_fd_for(self.size)
+    }
 }
+impl Resource for AndroidMapping {}
 impl Drop for AndroidMapping {
     fn drop(&mut self) {
         if let Some(backing) = self.backing.take() {
-            let _ = self.tx.send(Deferred::Release(self.resource, backing));
+            let _ = self
+                .tx
+                .send(Deferred::Release(self.resource, Some(backing)));
         }
     }
 }
 
+/// The context's resource for a shareable blob or an imported dma-buf. Its memory belongs to the
+/// AHB, which the guest's dma-buf holds ([`AhbBuffer`]).
+struct ContextResource {
+    resource: u32,
+    tx: mpsc::Sender<Deferred>,
+}
+impl Resource for ContextResource {}
+impl Drop for ContextResource {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Deferred::Release(self.resource, None));
+    }
+}
+
+/// The AHB of a shareable blob, received once when it is created: the buffer every guest
+/// dma-buf of it shares, and that other contexts import. Mapped here if the blob is mappable.
+struct AhbBuffer {
+    ahb: NonNull<c_void>,
+    size: u64,
+    backing: Option<Arc<Backing>>,
+}
+// AHardwareBuffer references may be used and released from any thread.
+unsafe impl Send for AhbBuffer {}
+unsafe impl Sync for AhbBuffer {}
+impl SharedBuffer for AhbBuffer {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn mapping(&self) -> Option<Arc<dyn Mapping>> {
+        self.backing.clone().map(|b| b as Arc<dyn Mapping>)
+    }
+}
+impl Drop for AhbBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            appine_ahb_release(self.ahb.as_ptr());
+        }
+    }
+}
+
+/// What `appine_gpu_create` reports about a blob.
+struct Created {
+    kind: i32,
+    uuid: [u8; 16],
+    index: u32,
+    allocation: u64,
+    handle: Option<OwnedFd>,
+}
+
+impl AndroidContext {
+    /// The AHB of a shareable blob, mapped if it is mappable too; None to release it.
+    fn shared(&self, size: u64, flags: u32, created: Created) -> Option<Arc<AhbBuffer>> {
+        let handle = created.handle?;
+        if created.kind != FD_OPAQUE {
+            return None;
+        }
+        let ahb = NonNull::new(unsafe { appine_gpu_receive_ahb(handle.as_raw_fd()) })?;
+        let mut buffer = AhbBuffer {
+            ahb,
+            size,
+            backing: None,
+        };
+        if flags & BLOB_MAPPABLE != 0 {
+            let mut memory = 0;
+            let mut out_fd = -1;
+            let base = unsafe {
+                appine_gpu_map_ahb(
+                    self.mapper.0.as_ptr(),
+                    ahb.as_ptr(),
+                    size,
+                    created.uuid.as_ptr(),
+                    created.index,
+                    created.allocation,
+                    &mut memory,
+                    &mut out_fd,
+                )
+            };
+            let export_fd = unsafe { owned_fd_opt(out_fd) };
+            let backing = Arc::new(Backing {
+                mapper: self.mapper.clone(),
+                memory,
+                base: NonNull::new(base)?,
+                size: size as usize,
+                export_fd,
+            });
+            if !(backing.base.as_ptr() as usize).is_multiple_of(4096) {
+                return None;
+            }
+            buffer.backing = Some(backing);
+        }
+        Some(Arc::new(buffer))
+    }
+}
+
 impl Context for AndroidContext {
-    fn create(&self, resource: u32, blob: u64, size: u64) -> Result<Arc<dyn Mapping>, Errno> {
+    fn create(&self, resource: u32, blob: u64, size: u64, flags: u32) -> Result<Blob, Errno> {
         let _guard = self.lock.lock().map_err(|_| Errno::EIO)?;
         let fd = self.fd.as_raw_fd();
         let (mut kind, mut index, mut allocation, mut handle) = (0, 0, 0, -1);
@@ -459,6 +629,7 @@ impl Context for AndroidContext {
                 resource,
                 blob,
                 size,
+                flags,
                 &mut kind,
                 uuid.as_mut_ptr(),
                 &mut index,
@@ -469,6 +640,29 @@ impl Context for AndroidContext {
         if result != 0 {
             return Err(Errno(result));
         }
+        if flags & BLOB_SHAREABLE != 0 {
+            let created = Created {
+                kind,
+                uuid,
+                index,
+                allocation,
+                handle: unsafe { owned_fd_opt(handle) },
+            };
+            if let Some(buffer) = self.shared(size, flags, created) {
+                return Ok(Blob {
+                    resource: Arc::new(ContextResource {
+                        resource,
+                        tx: self.tx.clone(),
+                    }),
+                    mapping: buffer.mapping(),
+                    shared: Some(buffer),
+                });
+            }
+            unsafe {
+                appine_gpu_release(fd, resource);
+            }
+            return Err(Errno::EIO);
+        }
         let backing = if handle < 0 {
             self.exports
                 .as_ref()
@@ -476,6 +670,7 @@ impl Context for AndroidContext {
         } else {
             let handle = unsafe { OwnedFd::from_raw_fd(handle) };
             let mut memory = 0;
+            let mut out_fd = -1;
             let base = unsafe {
                 appine_gpu_map(
                     self.mapper.0.as_ptr(),
@@ -487,14 +682,17 @@ impl Context for AndroidContext {
                     index,
                     allocation,
                     &mut memory,
+                    &mut out_fd,
                 )
             };
+            let export_fd = unsafe { owned_fd_opt(out_fd) };
             NonNull::new(base).map(|base| {
                 Arc::new(Backing {
                     mapper: self.mapper.clone(),
                     memory,
                     base,
                     size: size as usize,
+                    export_fd,
                 })
             })
         };
@@ -502,24 +700,60 @@ impl Context for AndroidContext {
             && size <= backing.size as u64
             && (backing.base.as_ptr() as usize).is_multiple_of(4096)
         {
-            return Ok(Arc::new(AndroidMapping {
+            // The resource lives as long as its guest mappings, as before dma-bufs.
+            let mapping = Arc::new(AndroidMapping {
                 resource,
                 size: size as usize,
                 backing: Some(backing),
                 tx: self.tx.clone(),
-            }));
+            });
+            return Ok(Blob {
+                resource: mapping.clone(),
+                mapping: Some(mapping),
+                shared: None,
+            });
         }
         unsafe {
             appine_gpu_release(fd, resource);
         }
         Err(Errno::EIO)
     }
+    fn import(
+        &self,
+        resource: u32,
+        buffer: &Arc<dyn SharedBuffer>,
+    ) -> Result<Arc<dyn Resource>, Errno> {
+        // Every shared buffer here is this renderer's: one per machine.
+        let buffer: &dyn Any = &**buffer;
+        let buffer = buffer.downcast_ref::<AhbBuffer>().ok_or(Errno::EINVAL)?;
+        let _guard = self.lock.lock().map_err(|_| Errno::EIO)?;
+        let socket = unsafe { appine_export_ahb(buffer.ahb.as_ptr()) };
+        if socket < 0 {
+            return Err(Errno::EIO);
+        }
+        let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+        let result = unsafe {
+            appine_gpu_import(
+                self.fd.as_raw_fd(),
+                resource,
+                buffer.size,
+                socket.as_raw_fd(),
+            )
+        };
+        if result != 0 {
+            return Err(Errno(result));
+        }
+        Ok(Arc::new(ContextResource {
+            resource,
+            tx: self.tx.clone(),
+        }))
+    }
     fn submit(
         &self,
         ring: u32,
         command: &[u8],
         fence: bool,
-        buffers: Vec<Arc<dyn Mapping>>,
+        buffers: Vec<Arc<dyn Resource>>,
     ) -> Result<Option<OwnedFd>, Errno> {
         let _guard = self.lock.lock().map_err(|_| Errno::EIO)?;
         let needs_fence = fence || !buffers.is_empty();

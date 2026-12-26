@@ -35,8 +35,8 @@ use appine_kernel::{
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{
-    jboolean, jbooleanArray, jbyteArray, jfloat, jint, jlong, jlongArray, jobject, jobjectArray,
-    jstring,
+    jboolean, jbooleanArray, jbyteArray, jfloat, jint, jintArray, jlong, jlongArray, jobject,
+    jobjectArray, jstring,
 };
 
 /// Runs the body of a JNI function. A panic in it (a kernel-layer bug outside the calls the kernel
@@ -1103,6 +1103,17 @@ struct RegisteredMachine {
 static MACHINES: Mutex<BTreeMap<jlong, RegisteredMachine>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
+/// Whether this host supports Tier 3 (`Tier::Native`) with the packaged helper.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_isNativeSupported<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jboolean {
+    guarded!("Native.isNativeSupported", 0, {
+        jboolean::from(appine_kernel::native_supported())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     mut env: JNIEnv<'l>,
@@ -1111,6 +1122,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     tier: jint,
     gpu: jboolean,
     gui: jboolean,
+    dmabuf: jboolean,
     shared_storage: JString<'l>,
 ) -> jlong {
     guarded!("Native.start", throws env, 0, {
@@ -1126,11 +1138,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             Some(PathBuf::from(path))
         };
         let options = MachineOptions {
-            tier: if tier == 1 {
-                Tier::Dbt
-            } else {
-                Tier::Interpreter
+            tier: match tier {
+                3 if appine_kernel::native_supported() => Tier::Native,
+                2 if appine_kernel::direct_arena_supported() => Tier::DirectArena,
+                1..=3 => Tier::Dbt,
+                _ => Tier::Interpreter,
             },
+            native_guest: None,
             rootfs: Some(PathBuf::from(store)),
             memory_limit: None,
             low_port_offset: None,
@@ -1138,15 +1152,21 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             // Guest crashes are reported in the kernel log, which the app's bug reports carry
             exception_trace: true,
         };
+        // Fixed per machine start: every GPU context sees the same switch.
+        let dmabuf = gpu != 0 && dmabuf != 0;
         let renderer = if gpu != 0 {
-            gpu::renderer(&mut env)
+            gpu::renderer(&mut env, dmabuf)
         } else {
             None
         };
         let has_gpu = renderer.is_some();
-        let audio = Some(audio::AndroidAudioBackend::new() as Arc<dyn appine_kernel::audio::AudioBackend>);
+        let dmabuf_active = renderer.as_ref().is_some_and(|r| r.dmabuf());
+        let audio = Some(
+            audio::AndroidAudioBackend::new(&mut env) as Arc<dyn appine_kernel::audio::AudioBackend>,
+        );
         let display_host = if gui != 0 {
-            Some(display::AndroidDisplay::new(&env))
+            // The compositor offers guest dma-bufs only where the kernel can make them.
+            Some(display::AndroidDisplay::new(&env, dmabuf_active))
         } else {
             None
         };
@@ -1231,10 +1251,19 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayAttachSurface<'
     height_px: jint,
     density: jfloat,
     scale_override: jfloat,
+    refresh_mhz: jint,
 ) {
     guarded!("Native.displayAttachSurface", (), {
         if let Some(d) = display_of(handle) {
-            d.attach_surface(&env, &surface, width_px, height_px, density, scale_override);
+            d.attach_surface(
+                &env,
+                &surface,
+                width_px,
+                height_px,
+                density,
+                scale_override,
+                refresh_mhz,
+            );
         }
     })
 }
@@ -1268,6 +1297,58 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayVsync<'l>(
     })
 }
 
+/// Phase-aligned VSync tick carrying Choreographer `frame_time_ns`; returns true while
+/// Choreographer should stay self-armed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayVsyncNanos<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    frame_time_ns: jlong,
+) -> jboolean {
+    guarded!("Native.displayVsyncNanos", 0, {
+        display_of(handle)
+            .map(|d| jboolean::from(d.on_vsync_ns(frame_time_ns)))
+            .unwrap_or(0)
+    })
+}
+
+/// Returns active Linux thread IDs (`appine-gles`, `appine-wayland`) for ADPF hint sessions.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPerfThreadIds<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jintArray {
+    guarded!("Native.displayPerfThreadIds", std::ptr::null_mut(), {
+        let tids = display_of(handle)
+            .map(|d| d.perf_thread_ids())
+            .unwrap_or_default();
+        let Ok(arr) = env.new_int_array(tids.len() as jint) else {
+            return std::ptr::null_mut();
+        };
+        if !tids.is_empty() && env.set_int_array_region(&arr, 0, &tids).is_err() {
+            return std::ptr::null_mut();
+        }
+        arr.into_raw()
+    })
+}
+
+/// Drains and returns the latest completed display render work duration in nanoseconds (`0` when
+/// no frame completed since the last query), for Android ADPF reporting.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayTakeWorkDurationNanos<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jlong {
+    guarded!("Native.displayTakeWorkDurationNanos", 0, {
+        display_of(handle)
+            .map(|d| d.take_work_duration_ns())
+            .unwrap_or(0)
+    })
+}
+
 /// Updates the display scale override (`<= 0` for Auto) and reconfigures outputs and windows.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetScale<'l>(
@@ -1279,6 +1360,21 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetScale<'l>(
     guarded!("Native.displaySetScale", (), {
         if let Some(d) = display_of(handle) {
             d.set_scale(scale_override);
+        }
+    })
+}
+
+/// Updates the reported display refresh rate in millihertz (ignoring `<= 0`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetRefreshRate<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    refresh_mhz: jint,
+) {
+    guarded!("Native.displaySetRefreshRate", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_refresh_rate(refresh_mhz);
         }
     })
 }

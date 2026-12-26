@@ -216,6 +216,10 @@ Create a new workspace member `core/wayland` (`edition = "2024"`, `license = "AG
 | `wp_viewporter`, `wp_viewport` | 1 | Source cropping and fractional destination sizing (required by fractional scaling and video players like `mpv`) |
 | `wp_fractional_scale_manager_v1`, `wp_fractional_scale_v1` | 1 | Reports preferred scale in 1/120 increments (`preferred_scale`) |
 | `zwp_text_input_manager_v3`, `zwp_text_input_v3` | 1 | Android IME enable/disable, cursor rectangle, preedit string, commit string, delete surrounding text |
+| `wp_single_pixel_buffer_manager_v1` | 1 | `create_u32_rgba_buffer`: 1×1 premultiplied `wl_buffer` (32 bits per channel, rounded to 8 bits) drawn as a solid colour scaled by `wp_viewport` (nested KWin's main surface) |
+| `wp_presentation`, `wp_presentation_feedback` | 2 | `CLOCK_MONOTONIC` presentation timestamps: `presented` once the frame holding the commit is swapped on the Android surface, `discarded` when superseded, the surface is destroyed or hidden, or the display is detached (background, locked) |
+| `zwp_pointer_constraints_v1`, `zwp_locked_pointer_v1`, `zwp_confined_pointer_v1` | 1 | Pointer lock / confinement (oneshot or persistent, double-buffered region and cursor hint), active while the pointer focus is on the surface or one of its subsurfaces and inside the region; a lock keeps the cursor still, a confinement clamps it |
+| `zwp_relative_pointer_manager_v1`, `zwp_relative_pointer_v1` | 1 | Unaccelerated relative motion of host pointer input for the focused client, also while its pointer is locked (nested KWin offers pointer lock only with both globals) |
 | *(`zwp_linux_dmabuf_v1`)* | *(reserved)* | *Buffer trait (`SurfaceBuffer::Shm(...)`) leaves an enum slot for future Venus GPU / AHB external images* |
 
 #### Surface Commit, Window Stack, and Scene Graph
@@ -554,5 +558,4 @@ Verified on arm64 Android emulators across both **4 KiB pages** (`Pixel_4a_API_3
 - **Host-side Rootless Xwayland WM**: Implementing an X11 Window Manager client (ICCCM/EWMH + X11 selection bridge) inside the host compositor so single X11 apps open without rootful `Xwayland` or a nested Wayland WM.
 - **Rich clipboard MIME types & drag-and-drop**: Image clipboard (`image/png`) and `wl_data_device` drag-and-drop between guest windows.
 - **Multi-output / external display**: Exposing a second `wl_output` when Android detects an external HDMI/USB-C display or desktop mode secondary screen.
-- **Pointer lock & relative pointer (`zwp_relative_pointer_v1`, `zwp_pointer_constraints_v1`)**: Useful for 3D viewports and first-person games once hardware acceleration lands.
 - **Linux CLI (`appine-run`) display**: Optional desktop window backend on Linux hosts for local development.

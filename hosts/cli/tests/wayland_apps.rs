@@ -258,6 +258,7 @@ fn find_alpine_tarball() -> Option<PathBuf> {
 fn machine_options(store: &Path, tier: Tier) -> MachineOptions {
     MachineOptions {
         tier,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
         memory_limit: None,
         low_port_offset: None,
@@ -582,7 +583,10 @@ fn weston_simple_shm_renders_and_animates() {
         let snap1 = session.comp.snapshot();
         assert_eq!(snap1.layers.len(), 1, "tier {tier:?}: expected 1 layer");
         assert!(
-            snap1.layers[0].buffer.as_shm().is_zero_copy(),
+            snap1.layers[0]
+                .buffer
+                .as_shm()
+                .is_some_and(|shm| shm.is_zero_copy()),
             "tier {tier:?}: weston-simple-shm wl_shm pool should use zero-copy MAP_SHARED"
         );
         let mut last_gen = snap1.layers[0].buffer_generation;

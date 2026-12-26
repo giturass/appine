@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mmu"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-22 (HEAD = 61dc0202)
 >
 > Soft-MMU decisions made before kernel/mmu was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D1, D13, D16, D39 and the page-table half of D4.
 
@@ -122,9 +122,26 @@
 - **Watch out**: Every VMA mutation, split, or fork path altering backing pages or permissions must clear `Vma::ro_prefilled` alongside `relro_hash`, and every `CodeGroup::ranges`/`disk_sources` mutation must call `rebuild_ranges_index` or bump `disk_sources_gen`.
 - **Source**: 0881a88b
 
+### D33: `CodeGroup::admit_or_demote` evaluates its member retention gate strictly on file-backed layout bytes
+
+- **What**: `CodeGroup::admit_or_demote` computes the `>= 50%` member retention check against trusted file-backed `layout` bytes (`Self::ranges_bytes(layout)`) rather than summing anonymous/JIT `private` reservations, while keeping `shares_group_core` and the demotion caps (`<= 64` intervals, `<= 25%` of the shared universe) unchanged.
+- **Why**: Large virtual JIT regions such as V8's 253.9 MiB `[anon:v8]` CodeRange outweighed the 194.3 MiB file-backed executable text and caused single-range conflicts to evict 12–14 VS Code processes into separate 256 MiB `DbtSpace` caches.
+- **Tradeoffs**: Processes carrying large anonymous JIT reservations stay consolidated inside one shared `CodeGroup` with per-member private tags, relying on the 25% demotion cap and canonical library sharing to prevent arena saturation.
+- **Watch out**: Consolidating many heavy Electron/V8 processes into a single 256 MiB `DbtSpace` can still pressure the 240.6 MiB arena ceiling and trigger startup flushes if cross-process `.so`/`.node` duplication returns.
+- **Source**: 6488cfa0
+
+### D34: `Mm::code_space` checks code-space emptiness in O(1) via `DbtSpace::has_blocks`
+
+- **What**: `Mm::code_space` computes the `empty` flag passed to `record_disk_sources` via `!self.code_space.as_ref()?.space.has_blocks()` instead of `block_count() == 0`.
+- **Why**: Calling `block_count() == 0` under the global BKL on every child attaching to a shared `CodeGroup` stalled guest threads on `BKL + d->lock` while linearly scanning hundreds of thousands of `flushed_items` after a capacity flush.
+- **Tradeoffs**: Still acquires `d->lock` briefly in O(1) to inspect `table_count`, `blocks_dead`, and `flushed_live`.
+- **Watch out**: Off-BKL callers in `kernel/dbt-cache` that still use `block_count()` for threshold checks continue scanning `flushed_items` whenever `flushed_live > 0`.
+- **Source**: a29abb26
+
 ## Superseded
 
 - ~~128 MiB / 256-file DBT disk cache budget (D16 in part, b661cf60)~~ → replaced by **D19** in dd20574e (2026-12-03)
 - ~~512-entry persisted LRU cap for warm-pool DBT cache tracking (D18 in part, 2405d40e)~~ → replaced by **D19** in dd20574e (2026-12-03)
 - ~~Placing `core/kernel/src/dbt_cache.rs` under `kernel/mmu` (D16 in part, b661cf60)~~ → replaced by **D22** and `kernel/dbt-cache` **D1** in f89d75eb (2026-12-04)
 - ~~D22 ownership of the C radix page table (`mmu.c`), per-CPU TLB/STLB/itlb (`cpu.c`, `interp.c`), `Mmu` wrapper, and `tests/mmu.rs` in `kernel/mmu` (f89d75eb)~~ → replaced by **D22** and `engine/mmu` **D1** in f4140be4 (2026-12-16)
+- ~~Counting anonymous/JIT `private` executable reservations in `CodeGroup::admit_or_demote`'s `member_total_bytes` retention gate (D25 in part, 38578d5c)~~ → replaced by **D33** in 6488cfa0 (2026-12-21)

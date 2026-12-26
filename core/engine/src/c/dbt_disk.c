@@ -619,6 +619,15 @@ size_t appine_dbt_block_count(const struct appine_dbt *d)
     return n;
 }
 
+bool appine_dbt_has_blocks(const struct appine_dbt *d)
+{
+    pthread_mutex_t *lock = (pthread_mutex_t *)&d->lock;
+    pthread_mutex_lock(lock);
+    bool has = d->table_count > d->blocks_dead || d->flushed_live > 0;
+    pthread_mutex_unlock(lock);
+    return has;
+}
+
 static bool valid_source(const struct appine_dbt_source *s)
 {
     return s && s->start && s->len && !((s->start | s->len) & PAGE_MASK) &&
@@ -1790,6 +1799,8 @@ int appine_dbt_export_new_source(struct appine_dbt *d, const struct appine_dbt_s
     *len = 0;
     if (!d || !valid_source(s))
         return APPINE_EINVAL;
+    if (d->direct_arena_base)
+        return APPINE_OK;
     return export_source_stream(d, s, regs_of(d), min_blocks, min_host_bytes, true, out, len);
 }
 
@@ -1803,6 +1814,8 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
     *len = 0;
     if (!d || !valid_source(s))
         return APPINE_EINVAL;
+    if (d->direct_arena_base)
+        return APPINE_OK;
     enum appine_dbt_regs regs = regs_of(d);
     struct disk_header prior;
     bool merge = validate(base, base_len, s, regs, &prior, NULL);
@@ -2344,6 +2357,8 @@ int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu
     struct disk_header h;
     if (!d || !mmu || !validate(buf, len, s, regs_of(d), &h, NULL))
         return APPINE_EINVAL;
+    if (d->direct_arena_base)
+        return APPINE_OK;
     return prewarm_checked(d, mmu, buf, &h, s, out);
 }
 
@@ -2360,6 +2375,8 @@ int appine_dbt_prewarm_validated(struct appine_dbt *d, const struct appine_mmu *
     if (!d || !mmu || !buf || len < sizeof(struct disk_header) || len > APPINE_DBT_DISK_MAX_BYTES ||
         !valid_source(s))
         return APPINE_EINVAL;
+    if (d->direct_arena_base)
+        return APPINE_OK;
     struct disk_header h;
     memcpy(&h, buf, sizeof(h));
     if (memcmp(h.magic, "APPDBTC1", 8) || h.version != DISK_VERSION || h.header_size != sizeof(h) ||
@@ -2812,7 +2829,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     *out = 0;
     if (!d || !valid_source(s) || !max_host_bytes)
         return APPINE_EINVAL;
-    if (bg_prewarm_cancelled(d))
+    if (d->direct_arena_base || bg_prewarm_cancelled(d))
         return APPINE_OK;
     const size_t max_host_words = max_host_bytes / 4;
     const size_t scan_budget = bg_prewarm_est_avail_words(d, max_host_words);
@@ -3172,6 +3189,12 @@ size_t appine_dbt_block_count(const struct appine_dbt *d)
 {
     (void)d;
     return 0;
+}
+
+bool appine_dbt_has_blocks(const struct appine_dbt *d)
+{
+    (void)d;
+    return false;
 }
 
 size_t appine_dbt_source_block_count(struct appine_dbt *d, const struct appine_dbt_source *s)

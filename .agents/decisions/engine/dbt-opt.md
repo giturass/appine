@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-opt"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-22 (HEAD = 61dc0202)
 >
 > Decisions on engine/dbt-opt made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D6, D18, D26–D28, and the fast-loop parts of D4, D7, D15 and D21.
 
@@ -111,6 +111,14 @@
 - **Tradeoffs**: Reduces collision-free counter slots for unhinted prewarmed libraries from 512 to 256 per `DbtSpace` (still 4x the 64-loop test threshold).
 - **Watch out**: Workloads with more than 256 distinct hinted trace heads across prewarmed libraries in one `DbtSpace` cap hinted prewarm trampolines at 256 (Firefox uses ~31 across all libraries).
 - **Source**: a8f91710
+
+### D14: `dbt_trace_invalidate_locked` scopes trace invalidation by `caller_tag`
+
+- **What**: `dbt_trace_invalidate_locked` takes a `caller_tag` parameter and skips live traces whose `m->tag` fails `dbt_tag_matches_caller(m->tag, caller_tag)`.
+- **Why**: Checking every live trace against the calling thread's `mmu` regardless of `m->tag` mirrored `dbt_invalidate_locked`'s missing CodeGroup tag filter and left a latent cross-tag bug if private traces are ever enabled.
+- **Tradeoffs**: Adds one integer parameter to the internal `dbt_trace_invalidate_locked` hook across `engine/dbt-cache` and `engine/dbt-opt`.
+- **Watch out**: Keep `trace_meta::tag` synchronized with `m->block->tag` across every trace publication and compaction move.
+- **Source**: a29abb26
 
 ## Superseded
 

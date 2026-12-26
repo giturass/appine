@@ -763,6 +763,14 @@ void dbt_flush_locked(struct appine_dbt *d)
     d->veneer_words = 0;
     if (d->veneer_map)
         dbt_release_pages(d->veneer_map, VENEER_MAP_BYTES);
+    size_t nf = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+    if (nf > d->arena_fault_high)
+        d->arena_fault_high = nf;
+    atomic_store_explicit(&d->arena_fault_count, 0, memory_order_relaxed);
+    size_t nfx = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+    if (nfx > d->arena_fast_fixup_high)
+        d->arena_fast_fixup_high = nfx;
+    atomic_store_explicit(&d->arena_fast_fixup_count, 0, memory_order_relaxed);
     __atomic_store_n(&d->bg_prewarm_words, 0, __ATOMIC_RELAXED);
     dbt_trace_flush_locked(d);
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);
@@ -975,8 +983,22 @@ static void taint_immutable_locked(struct appine_dbt *d, uint64_t first_page, ui
     taint_immutable_table_locked(d, d->ro_immutable, first_page, last_page, true);
 }
 
-void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, uint64_t start,
-                              uint64_t len)
+static inline bool invalidate_block_locked(struct appine_dbt *d, const struct appine_mmu *mmu,
+                                           struct block *b, struct exec_span_view *view,
+                                           struct retire_batch *r)
+{
+    if (b->parked) {
+        if (!mmu)
+            dbt_kill_parked(d, b);
+        return true;
+    }
+    if (mmu && block_matches(d, mmu, b, view))
+        return true;
+    return dbt_retire_add(d, r, b, false);
+}
+
+void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, unsigned caller_tag,
+                           uint64_t start, uint64_t len)
 {
     if (!len)
         return;
@@ -989,29 +1011,37 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
     if (UNLIKELY(d->flushed_live))
         dbt_flushed_invalidate_range_locked(d, first, last);
     /* A very large range (unmapping a library): look at every block in turn, which is cheaper
-     * than a full flush, and other threads need not retranslate either. Blocks do not cross pages,
-     * so compare page by page */
+     * than a full flush, and other threads need not retranslate either. In a CodeGroup
+     * (caller_tag != 0), another member's private translations live in a distinct guest address
+     * space and are skipped; if the range is also disjoint from `d->shared`, bound large scans
+     * to `[tagged_block_lo, tagged_block_hi)`. */
     struct retire_batch r = {.n = 0};
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     if (end < start || last - first >= INVALIDATE_MAX_PAGES) {
-        for (size_t i = 0; i < d->table_count; i++) {
+        size_t lo = 0, hi = d->table_count;
+        uint64_t shared_first = (first > 0 && d->cross_page_blocks > 0) ? first - 1 : first;
+        if (caller_tag && d->shared && !dbt_flush_pending_relaxed(d) &&
+            !shared_ranges_overlaps_pages(d->shared, shared_first, last)) {
+            if (!d->tagged_block_count) {
+                lo = hi = 0;
+            } else {
+                lo = d->tagged_block_lo;
+                if (d->tagged_block_hi < hi)
+                    hi = d->tagged_block_hi;
+            }
+        }
+        for (size_t i = lo; i < hi; i++) {
             struct block *b = &d->blocks[i];
-            if (!b->code || b->trace)
+            if (!b->code || b->trace || !dbt_tag_matches_caller(b->tag, caller_tag))
                 continue;
             uint64_t b_first = b->pc >> APPINE_PAGE_SHIFT;
             uint64_t b_last = (b->pc + 4ull * b->nguest - 1) >> APPINE_PAGE_SHIFT;
             if (b_last < first || b_first > last)
                 continue;
-            if (b->parked) {
-                if (!mmu)
-                    dbt_kill_parked(d, b);
-            } else if (mmu && block_matches(d, mmu, b, &view)) {
-                continue;
-            } else if (!dbt_retire_add(d, &r, b, false)) {
+            if (!invalidate_block_locked(d, mmu, b, &view, &r))
                 goto full;
-            }
         }
-        if (!dbt_trace_invalidate_locked(d, mmu, first, last, &r))
+        if (!dbt_trace_invalidate_locked(d, mmu, caller_tag, first, last, &r))
             goto full;
         dbt_retire_flush(d, &r);
         return;
@@ -1026,17 +1056,12 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
                 continue;
             }
             link = &b->next;
-            if (b->trace || b->pc >> APPINE_PAGE_SHIFT != prev ||
+            if (b->trace || !dbt_tag_matches_caller(b->tag, caller_tag) ||
+                b->pc >> APPINE_PAGE_SHIFT != prev ||
                 ((b->pc + 4ull * b->nguest - 1) >> APPINE_PAGE_SHIFT) < first)
                 continue;
-            if (b->parked) {
-                if (!mmu)
-                    dbt_kill_parked(d, b);
-            } else if (mmu && block_matches(d, mmu, b, &view)) {
-                continue;
-            } else if (!dbt_retire_add(d, &r, b, false)) {
+            if (!invalidate_block_locked(d, mmu, b, &view, &r))
                 goto full;
-            }
         }
     }
     for (uint64_t page = first; page <= last; page++) {
@@ -1049,19 +1074,14 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
                 continue;
             }
             link = &b->next;
-            if (b->trace || b->pc >> APPINE_PAGE_SHIFT != page)
+            if (b->trace || !dbt_tag_matches_caller(b->tag, caller_tag) ||
+                b->pc >> APPINE_PAGE_SHIFT != page)
                 continue;
-            if (b->parked) {
-                if (!mmu)
-                    dbt_kill_parked(d, b);
-            } else if (mmu && block_matches(d, mmu, b, &view)) {
-                continue;
-            } else if (!dbt_retire_add(d, &r, b, false)) {
+            if (!invalidate_block_locked(d, mmu, b, &view, &r))
                 goto full;
-            }
         }
     }
-    if (!dbt_trace_invalidate_locked(d, mmu, first, last, &r))
+    if (!dbt_trace_invalidate_locked(d, mmu, caller_tag, first, last, &r))
         goto full;
     dbt_retire_flush(d, &r);
     return;

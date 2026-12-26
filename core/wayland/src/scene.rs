@@ -146,6 +146,15 @@ impl OutputConfig {
         }
     }
 
+    /// Returns a copy with `refresh_mhz` updated when non-zero (clamped to `i32::MAX` for the
+    /// Wayland `wl_output.mode` wire format).
+    pub fn with_refresh_mhz(mut self, refresh_mhz: u32) -> Self {
+        if refresh_mhz > 0 {
+            self.refresh_mhz = refresh_mhz.min(i32::MAX as u32);
+        }
+        self
+    }
+
     /// Integer scale advertised via `wl_output.scale` (`ceil(scale)`).
     pub fn integer_scale(self) -> i32 {
         self.scale_120.max(120).div_ceil(120) as i32
@@ -171,6 +180,52 @@ impl OutputConfig {
             .round()
             .max(1.0) as i32;
         (w_mm, h_mm)
+    }
+}
+
+/// `CLOCK_MONOTONIC` instant reported by `wp_presentation_feedback.presented`.
+///
+/// Matches the clock advertised by `wp_presentation.clock_id`; the guest reads the same clock,
+/// since Appine's boot time namespace has no `CLOCK_MONOTONIC` offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PresentTime {
+    pub sec: u64,
+    /// Nanoseconds within `sec`, `< 1_000_000_000`.
+    pub nsec: u32,
+    /// Monotonic display refresh counter (VSync sequence number).
+    pub seq: u64,
+}
+
+impl PresentTime {
+    /// `wp_presentation.clock_id` value (`CLOCK_MONOTONIC`).
+    pub const CLOCK_ID: u32 = libc::CLOCK_MONOTONIC as u32;
+
+    /// Constructs a `PresentTime` from a `CLOCK_MONOTONIC` nanosecond timestamp and refresh counter.
+    pub fn from_nanos(nanos: i64, seq: u64) -> Self {
+        let n = nanos.max(0) as u64;
+        Self {
+            sec: n / 1_000_000_000,
+            nsec: (n % 1_000_000_000) as u32,
+            seq,
+        }
+    }
+
+    /// Converts `sec` and `nsec` to saturating `CLOCK_MONOTONIC` nanoseconds.
+    pub fn as_nanos(self) -> i64 {
+        i64::try_from(self.sec)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i64::from(self.nsec))
+    }
+
+    /// Reads the host's `CLOCK_MONOTONIC`.
+    pub fn now() -> Self {
+        let (sec, nsec) = appine_hal::clock_gettime(libc::CLOCK_MONOTONIC).unwrap_or((0, 0));
+        Self {
+            sec: sec.max(0) as u64,
+            nsec: nsec.clamp(0, 999_999_999) as u32,
+            seq: 0,
+        }
     }
 }
 
@@ -302,6 +357,9 @@ pub struct SceneSnapshot {
     pub cursor_pos: Option<(f64, f64)>,
     /// True when a `LayerKind::Cursor` layer is present in `layers`.
     pub has_client_cursor: bool,
+    /// Surface commits applied when the snapshot was taken; hosts pass it to
+    /// `Compositor::frame_presented` once the frame built from this snapshot reaches the screen.
+    pub commit_seq: u64,
 }
 
 /// Software-rendered RGBA8888 output buffer produced by [`SceneSnapshot::render_rgba`].
@@ -391,10 +449,9 @@ impl SceneSnapshot {
 
         for &idx in &plan.layer_indices {
             let layer = &self.layers[idx];
-            let shm = layer.buffer.as_shm();
-            let src_rgba = shm.read_full_rgba()?;
-            let buf_w = shm.width();
-            let buf_h = shm.height();
+            let src_rgba = layer.buffer.read_full_rgba()?;
+            let buf_w = layer.buffer.width();
+            let buf_h = layer.buffer.height();
             let src_rect = layer
                 .src_rect
                 .unwrap_or_else(|| FRect::new(0.0, 0.0, buf_w as f64, buf_h as f64));

@@ -391,6 +391,8 @@ static bool decode_cond_branch_disp(uint32_t insn, int64_t *disp)
 /* Leaf-inlining bloat budget: inline either tiny leaves or SIMD/FP compute kernels. */
 #define LEAF_INLINE_TINY_INSNS 8
 #define LEAF_INLINE_TINY_MEMOPS 1
+#define LEAF_INLINE_DA_TINY_INSNS 16
+#define LEAF_INLINE_DA_TINY_MEMOPS 4
 #define LEAF_INLINE_MIN_FP_INSNS 16
 
 /* Probe per-thread direct-mapped reject cache for immutable non-leaf/over-budget callees. Valid
@@ -497,8 +499,12 @@ static bool try_inline_leaf_bl(struct appine_dbt_thread *t, struct xlate *x, uin
             }
         }
     }
+    unsigned max_tiny_insns =
+        x->d->direct_arena_base ? LEAF_INLINE_DA_TINY_INSNS : LEAF_INLINE_TINY_INSNS;
+    unsigned max_tiny_memops =
+        x->d->direct_arena_base ? LEAF_INLINE_DA_TINY_MEMOPS : LEAF_INLINE_TINY_MEMOPS;
     if (!callee_len ||
-        !((callee_len <= LEAF_INLINE_TINY_INSNS && mem_cnt <= LEAF_INLINE_TINY_MEMOPS) ||
+        !((callee_len <= max_tiny_insns && mem_cnt <= max_tiny_memops) ||
           fp_cnt >= LEAF_INLINE_MIN_FP_INSNS))
         goto reject;
     uint64_t callee_bytes = 4ull * callee_len;
@@ -696,6 +702,20 @@ static void resolve_fwd_join(struct xlate *x, unsigned idx, bool prev_dead)
     bool has_edge = js >= 0 && block_bit_test(x->join_seen, (unsigned)js);
     bool br_aligned = has_edge && block_bit_test(x->join_sp_aligned, (unsigned)js);
     x->sp_aligned = prev_dead ? br_aligned : (x->sp_aligned && br_aligned);
+    uint32_t br_arena_ok = has_edge ? x->join_arena_ok[js] : 0;
+    x->arena_ok_mask = prev_dead ? br_arena_ok : (x->arena_ok_mask & br_arena_ok);
+    int8_t br_t2_reg = has_edge ? x->join_t2_reg[js] : ARENA_T2_NONE;
+    int32_t br_t2_off = br_t2_reg != ARENA_T2_NONE ? x->join_t2_off[js] : 0;
+    uint64_t br_t2_const = br_t2_reg == ARENA_T2_CONST ? x->join_t2_const[js] : 0;
+    if (prev_dead) {
+        x->t2_base_reg = br_t2_reg;
+        x->t2_base_off = br_t2_off;
+        x->t2_const_gva = br_t2_const;
+    } else if (x->t2_base_reg != ARENA_T2_NONE &&
+               !dbt_arena_t2_equal(x->t2_base_reg, x->t2_base_off, x->t2_const_gva, br_t2_reg,
+                                   br_t2_off, br_t2_const)) {
+        dbt_arena_t2_kill(x);
+    }
     uint8_t live_groups = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);
     for (unsigned k = 0; k < 3; k++) {
         int8_t edge_grp = has_edge ? x->join_grp_reg[js][k] : -1;
@@ -757,7 +777,21 @@ static inline bool xlate_budget_full(const struct xlate *x, unsigned pend)
            x->nstubs + pend + INSN_MAX_STUBS > MAX_STUBS ||
            x->nfixups + pend + INSN_MAX_FIXUPS > MAX_FIXUPS ||
            x->nrelocs + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_RELOCS ||
-           x->nlinks + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_LINKS;
+           x->nlinks + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_LINKS ||
+           x->nfaults + INSN_MAX_FAULTS > MAX_BLOCK_FAULTS;
+}
+
+/* Emit the in-cache memop routine call (with embedded `.quad pc` for Direct Arena guard.c
+ * recovery). */
+static inline void emit_memop_call(struct xlate *x, uint8_t routine, uint64_t pc)
+{
+    bool da = x->d->direct_arena_base != 0;
+    emit(x, enc_adr(T0, da ? 16 : 8));
+    emit_to_routine(x, routine);
+    if (da) {
+        emit(x, (uint32_t)pc);
+        emit(x, (uint32_t)(pc >> 32));
+    }
 }
 
 /*
@@ -785,6 +819,7 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
         guest = (const uint32_t *)dbt_exec_span_at(c->mmu, pc, view, NULL);
     if (!guest)
         return false;
+    bool writable = view->writable;
     unsigned limit = (unsigned)((APPINE_PAGE_SIZE - (pc & PAGE_MASK)) / 4);
     if (limit > MAX_BLOCK_INSNS)
         limit = MAX_BLOCK_INSNS;
@@ -801,16 +836,21 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
      * template arena so they never pollute other address spaces or miss the check. In a code group,
      * only shared (tag 0) mappings carry group-admitted memops. */
     uint32_t memop_kind = p->tag ? APPINE_MEMOP_NONE : find_memop(d, pc);
-    if (template_only && memop_kind)
+    if (template_only && (memop_kind || d->direct_arena_base))
         return false;
     p->memop_kind = memop_kind;
     p->from_disk = false;
     p->verified_immutable = false;
     p->text_source = NULL;
     p->follow_kind = PREP_FOLLOW_UNKNOWN;
+    p->nfaults = 0;
+    p->nfast_fixups = 0;
     dbt_prep_ro_reset(p);
+    /* Writable executable pages (e.g., rwxp V8 JIT CodeRanges) hold ephemeral per-isolate code
+     * that is never persisted to `.dbt` and rarely matches across processes; bypass the global
+     * anonymous template arena to avoid hundreds of MiB of anon RSS bloat and shard contention. */
     unsigned copied = 0;
-    if (!memop_kind &&
+    if (!memop_kind && !writable && !d->direct_arena_base &&
         dbt_template_fetch(pc, guest, p->words, &copied, limit, c->mmu, d, p->immutable,
                            p->ro_immutable, key, d->r, !p->tag, p, scratch, max_host, view,
                            &t->stats)) {
@@ -856,12 +896,16 @@ retry_prepare:
     x->last_mem_idx = 0;
     x->last_const_gen = 0;
     x->tried_src1 = false;
+    x->src1_writable = false;
     x->trace = NULL;
     x->trace_len = 0;
     x->hoist = NULL;
     x->shared = !p->tag;
     x->fp_entry = false;
     x->sp_aligned = false;
+    dbt_arena_reset(x);
+    x->nfaults = 0;
+    x->nfast_fixups = 0;
     x->konst = 0;
     x->affine_valid = 0;
     x->active_groups = 0;
@@ -903,10 +947,12 @@ retry_prepare:
     }
 
     if (memop_kind) {
-        /* Try the in-cache 4 KiB TLB / 2 MiB STLB fast path first (avoiding exit/enter and V0-V31
+        /* Try the in-cache fast path first (4 KiB TLB / 2 MiB STLB in soft-MMU, or hardware-MMU
+         * bounds check + guard.c recovery in Direct Arena, avoiding exit/enter and V0-V31
          * spill/reload while preserving NZCV and all non-return guest registers); on miss, cap
-         * overflow, cross-superpage span, or watchpoints, fall back to R_INTERP (when n >= 128
-         * for bounded ops, or unconditionally for strlen/strcmp) or guest code. */
+         * overflow, or watchpoints, fall back to R_INTERP (exec_memop) or guest code. In Direct
+         * Arena mode, embed `.quad pc` immediately after the branch (`adr T0, +16`) so guard.c
+         * recovers exact guest entry PC on any demand-paging or CoW fault inside the helper. */
         switch (memop_kind) {
         case APPINE_MEMOP_MEMSET:
         case APPINE_MEMOP_MEMCPY:
@@ -914,8 +960,8 @@ retry_prepare:
             emit(x, enc_ubfx(T1, 2, 5, 59)); /* n >= 32 */
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(T1));
-            emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_MEMSET ? TO_MEMOP_MEMSET : TO_MEMOP_MEMMOVE);
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_MEMSET ? TO_MEMOP_MEMSET : TO_MEMOP_MEMMOVE, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -925,8 +971,7 @@ retry_prepare:
             emit(x, enc_ubfx(T1, 2, 3, 61)); /* n >= 8 */
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(T1));
-            emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, TO_MEMOP_MEMCMP);
+            emit_memop_call(x, TO_MEMOP_MEMCMP, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -936,8 +981,8 @@ retry_prepare:
         case APPINE_MEMOP_STRNCMP: {
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(2)); /* n == 0 stays in guest code */
-            emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_MEMCHR ? TO_MEMOP_MEMCHR : TO_MEMOP_STRNCMP);
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_MEMCHR ? TO_MEMOP_MEMCHR : TO_MEMOP_STRNCMP, pc);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
@@ -945,8 +990,8 @@ retry_prepare:
         }
         case APPINE_MEMOP_STRLEN:
         case APPINE_MEMOP_STRCMP:
-            emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, memop_kind == APPINE_MEMOP_STRLEN ? TO_MEMOP_STRLEN : TO_MEMOP_STRCMP);
+            emit_memop_call(
+                x, memop_kind == APPINE_MEMOP_STRLEN ? TO_MEMOP_STRLEN : TO_MEMOP_STRCMP, pc);
             emit_exit_stub(x, R_INTERP, pc);
             break;
         }
@@ -1027,6 +1072,7 @@ retry_prepare:
                 emit_mov_const(x, 30, x->inline_ret_pc);
                 x->konst &= ~(UINT32_C(1) << 30);
                 x->affine_valid &= ~(UINT32_C(1) << 30);
+                dbt_arena_kill_reg(x, 30);
                 dbt_grp_reset(x);
                 prev_dead = false;
                 continue;
@@ -1089,7 +1135,8 @@ retry_prepare:
     uint32_t total_nguest = fl_nguest > nguest ? fl_nguest : nguest;
     /* A concurrent FIFO replacement must not put code under a different nogroup key. */
     atomic_thread_fence(memory_order_acquire);
-    if (!memop_kind && !(p->inval_seq & 1) &&
+    bool block_writable = writable || (total_nguest > x->limit0 && x->src1_writable);
+    if (!memop_kind && !block_writable && !d->direct_arena_base && !(p->inval_seq & 1) &&
         p->inval_seq == atomic_load_explicit(&d->inval_seq, memory_order_relaxed) &&
         (!x->ro_folded || (x->ro_same_file && (x->ro_flags != 0 || x->relro_dep.len != 0))))
         dbt_template_store(pc, p->words, total_nguest, key, x, &before, x->links, x->nlinks);
@@ -1101,6 +1148,7 @@ retry_prepare:
     p->nrelocs = x->nrelocs;
     memcpy(p->links, x->links, x->nlinks * sizeof(x->links[0]));
     p->nlinks = x->nlinks;
+    dbt_prep_copy_faults(p, x);
     p->fast_loop = fl_nguest > 0;
     p->verified_immutable =
         !p->tag && text_source != NULL &&
@@ -1310,6 +1358,8 @@ static void release(struct appine_dbt *d)
     dbt_zfree(d->words, WORDS_LIMIT * sizeof(*d->words));
     dbt_zfree(d->page_head, sizeof(*d->page_head) << PAGE_BUCKET_BITS);
     dbt_zfree(d->page_parked, sizeof(*d->page_parked) << PAGE_BUCKET_BITS);
+    dbt_zfree(d->arena_faults, ARENA_FAULT_BYTES);
+    dbt_zfree(d->arena_fast_fixups, ARENA_FAST_FIXUP_BYTES);
     dbt_trace_free(d);
     dbt_flushed_free_locked(d);
     pthread_mutex_destroy(&d->lock);
@@ -1317,13 +1367,85 @@ static void release(struct appine_dbt *d)
     dbt_zfree(d, sizeof(*d));
 }
 
-struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
+/* Validate that `base` is either 0 (soft-MMU) or a 32 GiB-aligned single contiguous run of 1-bits
+ * in bits [63:35] (encodable as a single-cycle ARM64 64-bit ORR logical immediate). */
+static bool parse_arena_base_imm(uint64_t base, uint8_t *out_lsb, uint8_t *out_ones)
 {
+    if (base == 0) {
+        *out_lsb = 0;
+        *out_ones = 0;
+        return true;
+    }
+    if ((base & (APPINE_DIRECT_ARENA_SIZE - 1)) != 0)
+        return false;
+    unsigned lsb = (unsigned)__builtin_ctzll(base);
+    if (lsb < APPINE_DIRECT_ARENA_BITS || lsb >= 63)
+        return false;
+    uint64_t shifted = base >> lsb;
+    if ((shifted & (shifted + 1)) != 0)
+        return false;
+    unsigned ones = (unsigned)__builtin_popcountll(shifted);
+    if (ones == 0 || lsb + ones > 63)
+        return false;
+    *out_lsb = (uint8_t)lsb;
+    *out_ones = (uint8_t)ones;
+    return true;
+}
+
+/* Configure Direct Arena base/encoding on `d` and lazily allocate its fault and fixup tables. */
+static bool init_direct_arena(struct appine_dbt *d, uint64_t arena_base, uint8_t lsb, uint8_t ones)
+{
+    d->direct_arena_base = arena_base;
+    d->direct_arena_imm_lsb = lsb;
+    d->direct_arena_imm_ones = ones;
+    atomic_store_explicit(&d->arena_fault_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->arena_fast_fixup_count, 0, memory_order_relaxed);
+    if (arena_base && !d->arena_faults) {
+        d->arena_faults = dbt_zalloc(ARENA_FAULT_BYTES);
+        if (!d->arena_faults)
+            return false;
+    }
+    if (arena_base && !d->arena_fast_fixups) {
+        d->arena_fast_fixups = dbt_zalloc(ARENA_FAST_FIXUP_BYTES);
+        if (!d->arena_fast_fixups)
+            return false;
+    }
+    return true;
+}
+
+static void dbt_refresh_arena_ctx(struct appine_dbt *d)
+{
+    struct appine_arena_guard_ctx *a = &d->arena_ctx;
+    if (!d->direct_arena_base) {
+        memset(a, 0, sizeof(*a));
+        return;
+    }
+    /* memop_ranges/min/max/nmemop_ranges are populated directly by dbt_emit_routines. */
+    a->arena_base = d->direct_arena_base;
+    a->arena_size = APPINE_DIRECT_ARENA_SIZE;
+    a->guard_bytes = APPINE_DIRECT_ARENA_GUARD;
+    a->cache_start = (uintptr_t)d->cache;
+    a->cache_end = (uintptr_t)d->cache + CODE_CACHE_BYTES;
+    a->faults = d->arena_faults;
+    a->fault_count = &d->arena_fault_count;
+    a->fast_fixups = d->arena_fast_fixups;
+    a->fast_fixup_count = &d->arena_fast_fixup_count;
+    a->stolen_mask = d->r->stolen_mask;
+    a->sp_host_reg = (uint8_t)d->r->sp;
+}
+
+struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
+                                        uint64_t arena_base)
+{
+    uint8_t imm_lsb = 0, imm_ones = 0;
+    if (!parse_arena_base_imm(arena_base, &imm_lsb, &imm_ones))
+        return NULL;
     const struct regs *r = &dbt_reg_sets[regs];
     pthread_mutex_lock(&pool.lock);
     int best = -1;
     for (unsigned i = 0; i < pool.n; i++) {
-        bool same = key && pool.free[i].key == key && pool.free[i].d->r == r;
+        bool same = key && pool.free[i].key == key && pool.free[i].d->r == r &&
+                    pool.free[i].d->direct_arena_base == arena_base;
         bool empty = !pool.free[i].key;
         if ((same && (best < 0 || pool.free[best].key != key || pool.free[i].when > pool.free[best].when)) ||
             (empty && best < 0))
@@ -1331,11 +1453,20 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     }
     struct appine_dbt *d = best >= 0 ? pool_take((unsigned)best) : NULL;
     pthread_mutex_unlock(&pool.lock);
-    if (d && d->r != r) { /* an empty instance: regenerate the routines for this register set */
-        d->r = r;
-        dbt_emit_routines(d);
-    }
     if (d) {
+        bool need_routines = d->r != r;
+        if (d->direct_arena_base != arena_base) {
+            if (!init_direct_arena(d, arena_base, imm_lsb, imm_ones)) {
+                release(d);
+                return NULL;
+            }
+            need_routines = true;
+        }
+        if (need_routines) { /* empty instance: regenerate routines for reg set / arena base */
+            d->r = r;
+            dbt_emit_routines(d);
+        }
+        dbt_refresh_arena_ctx(d);
         d->startup_gen = d->generation;
         d->startup_shared_words = 0;
         atomic_store_explicit(&d->bg_cancel, false, memory_order_relaxed);
@@ -1349,6 +1480,10 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     pthread_mutex_init(&d->lock, NULL);
     pthread_cond_init(&d->flushed, NULL);
     d->st = &d->spare_stats;
+    if (!init_direct_arena(d, arena_base, imm_lsb, imm_ones)) {
+        release(d);
+        return NULL;
+    }
     d->cache = appine_map_code(CODE_CACHE_BYTES, &d->rw_delta);
     if (d->cache && d->rw_delta)
         d->written = dbt_zalloc(sizeof(*d->written));
@@ -1367,6 +1502,7 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     d->r = r;
     d->next_tag = 1;
     dbt_emit_routines(d);
+    dbt_refresh_arena_ctx(d);
     pthread_mutex_lock(&pool.lock);
     d->next_instance = pool.all;
     if (pool.all)
@@ -1375,6 +1511,16 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     pool.all = d;
     pthread_mutex_unlock(&pool.lock);
     return d;
+}
+
+struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
+{
+    return appine_dbt_new_arena(key, regs, 0);
+}
+
+uint64_t appine_dbt_arena_base(const struct appine_dbt *d)
+{
+    return d ? d->direct_arena_base : 0;
 }
 
 /*
@@ -1462,6 +1608,7 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
 {
     if (!d)
         return;
+    appine_guard_unbind_arena(&d->arena_ctx);
     if (d->poisoned) {
         release(d);
         return;
@@ -1541,6 +1688,16 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         release_prefaulted(d->table_used, nblocks * sizeof(*d->table_used),
                            &d->table_used_prefault);
         release_prefaulted(d->words, nguest * sizeof(*d->words), &d->words_prefault);
+        if (d->arena_faults && d->arena_fault_high) {
+            dbt_release_pages(d->arena_faults,
+                              d->arena_fault_high * sizeof(struct appine_arena_fault_entry));
+            d->arena_fault_high = 0;
+        }
+        if (d->arena_fast_fixups && d->arena_fast_fixup_high) {
+            dbt_release_pages(d->arena_fast_fixups,
+                              d->arena_fast_fixup_high * sizeof(struct appine_arena_fast_fixup));
+            d->arena_fast_fixup_high = 0;
+        }
         /*
          * Keep the center-island routine pages [ROUTINE_BASE_WORDS, VENEER_BASE_WORDS), and hand
          * back touched pages of Arena A, the veneer island, and Arena B to the host to reclaim.
@@ -1870,6 +2027,7 @@ void appine_dbt_detach(struct appine_dbt_thread *t)
     if (!t)
         return;
     struct appine_dbt *d = t->d;
+    appine_guard_unbind_arena(&d->arena_ctx);
     lock_dbt(d, &d->spare_stats);
     for (struct appine_dbt_thread **p = &d->threads; *p; p = &(*p)->next) {
         if (*p == t) {
@@ -1959,7 +2117,7 @@ void appine_dbt_invalidate(struct appine_dbt_thread *t, const struct appine_cpu 
         unlock_dbt(d);
         return;
     }
-    dbt_invalidate_locked(d, cpu ? cpu->mmu : NULL, start, len);
+    dbt_invalidate_locked(d, cpu ? cpu->mmu : NULL, t->tag, start, len);
     unlock_dbt(d);
 }
 
@@ -2891,7 +3049,7 @@ static void flush_world(struct appine_dbt *d, struct appine_dbt_thread *self)
 void dbt_code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr)
 {
     lock_dbt(t->d, &t->stats);
-    dbt_invalidate_locked(t->d, c->mmu, addr & ~(uint64_t)PAGE_MASK, APPINE_PAGE_SIZE);
+    dbt_invalidate_locked(t->d, c->mmu, t->tag, addr & ~(uint64_t)PAGE_MASK, APPINE_PAGE_SIZE);
     unlock_dbt(t->d);
 }
 
@@ -2982,6 +3140,8 @@ static void queue_relink(struct appine_dbt_thread *t, uint32_t *branch, const ui
  * (e.g. Firefox's libxul.so) do not fill the code cache with untaken cold branch targets. */
 #define PRETRANS_MAX_CACHE_WORDS ((size_t)(4u << 20) / 4)
 #define PRETRANS_MAX_BLOCKS 8192
+#define PRETRANS_DA_MAX_CACHE_WORDS ((size_t)(8u << 20) / 4)
+#define PRETRANS_DA_MAX_BLOCKS 16384
 
 /*
  * When post-publication conditional-branch relinking is disallowed (nthreads > 1 under CMODX),
@@ -2996,8 +3156,10 @@ static unsigned pretranslate_cond_targets(struct appine_dbt_thread *t, struct ap
     if (p->nhost > PRETRANS_MAX_HOST || p->nrelocs > PRETRANS_MAX_RELOCS ||
         p->nlinks > PRETRANS_MAX_LINKS)
         return 0;
-    if (__atomic_load_n(&d->used_words, __ATOMIC_RELAXED) > PRETRANS_MAX_CACHE_WORDS ||
-        __atomic_load_n(&d->table_count, __ATOMIC_RELAXED) > PRETRANS_MAX_BLOCKS)
+    size_t max_words = d->direct_arena_base ? PRETRANS_DA_MAX_CACHE_WORDS : PRETRANS_MAX_CACHE_WORDS;
+    size_t max_blocks = d->direct_arena_base ? PRETRANS_DA_MAX_BLOCKS : PRETRANS_MAX_BLOCKS;
+    if (__atomic_load_n(&d->used_words, __ATOMIC_RELAXED) > max_words ||
+        __atomic_load_n(&d->table_count, __ATOMIC_RELAXED) > max_blocks)
         return 0;
     uint64_t page = p->pc >> APPINE_PAGE_SHIFT;
     if (__atomic_load_n(&d->page_parked[page_bucket(page)], __ATOMIC_RELAXED))
@@ -3502,8 +3664,17 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
     if (!valid_prep(d, mmu, main, alone, &view))
         return STALE;
     size_t main_cold = (size_t)main->nlinks * COLD_STUB_WORDS;
+    size_t nf_now = d->direct_arena_base
+                        ? atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed)
+                        : 0;
+    size_t nfx_now = d->direct_arena_base
+                         ? atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed)
+                         : 0;
     if (!dbt_cache_fits_need(d, d->used_words, main->nhost, main_cold) ||
-        !dbt_make_table_room(d, main->nguest))
+        !dbt_make_table_room(d, main->nguest) ||
+        (d->direct_arena_base &&
+         (nf_now + main->nfaults > ARENA_FAULT_MAX ||
+          nfx_now + main->nfast_fixups > ARENA_FAST_FIXUP_MAX)))
         return NEED_FLUSH;
 
     size_t start_w = dbt_cache_next_cursor_need(d, d->used_words, main->nhost, main_cold);
@@ -3514,17 +3685,24 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
     size_t total_host = main->nhost;
     size_t total_cold = main_cold;
     unsigned total_guest = main->nguest;
+    size_t total_faults = main->nfaults;
+    size_t total_fixups = main->nfast_fixups;
     for (unsigned k = 1; k <= nspec && total_blocks < TEMPLATE_BATCH_MAX; k++) {
         const struct prep *p = &t->prep[k];
         size_t p_cold = (size_t)p->nlinks * COLD_STUB_WORDS;
         if (!can_publish_peer(d, mmu, p, alone, &view) ||
             total_host + p->nhost + total_cold + p_cold > arena_end - start_w ||
-            !table_fits(d, total_blocks + 1, total_guest + p->nguest))
+            !table_fits(d, total_blocks + 1, total_guest + p->nguest) ||
+            (d->direct_arena_base &&
+             (nf_now + total_faults + p->nfaults > ARENA_FAULT_MAX ||
+              nfx_now + total_fixups + p->nfast_fixups > ARENA_FAST_FIXUP_MAX)))
             continue;
         staged[total_blocks++] = (struct fresh){p, NULL};
         total_host += p->nhost;
         total_cold += p_cold;
         total_guest += p->nguest;
+        total_faults += p->nfaults;
+        total_fixups += p->nfast_fixups;
     }
 
     size_t cursor = dbt_cache_alloc_words_need(d, total_host, total_cold);
@@ -3535,6 +3713,13 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
         staged[i].code = code;
         cursor += staged[i].prep->nhost;
         copy_and_reloc(d, code, staged[i].prep);
+    }
+    /* Append Direct Arena fault-recovery entries immediately after monotonic block allocation
+     * under d->lock so `d->arena_faults[0..arena_fault_count]` stays strictly sorted by
+     * `host_word_off` even across concurrent multithreaded unlocked syncs. */
+    if (d->direct_arena_base && total_faults) {
+        for (unsigned i = 0; i < total_blocks; i++)
+            dbt_append_arena_faults_locked(d, staged[i].code, staged[i].prep);
     }
 
     struct staged_profs staged_profs = {.n = 0};
@@ -3714,6 +3899,18 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             clear_exclusive(c);
             return APPINE_EXIT_KICK;
         }
+        if (UNLIKELY(c->nwatch != 0 && d->direct_arena_base)) {
+            /* Hardware watchpoints active: step via Tier 0 soft-MMU so watchpoints never miss
+             * without translating or installing new blocks on each step. */
+            patch_site = NULL;
+            appine_sync_dit(c);
+            enum appine_exit r = appine_interp_step(c);
+            if (r == APPINE_EXIT_CODE)
+                code_changed(t, c, c->fault_addr);
+            else if (r != APPINE_EXIT_NONE)
+                return r;
+            continue;
+        }
 
         /* Sample before lookup and execution: a block may be retired while still running,
          * before its old conditional side exit reaches the dispatcher. */
@@ -3760,8 +3957,9 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             /* Fast path: stage verified immutable mapped `.dbt` templates straight into d->cache
              * under d->lock -> single shard lock, avoiding t->scratch/p->relocs double-copies. */
             const struct immutable_sources *imm = __atomic_load_n(&d->immutable, __ATOMIC_ACQUIRE);
-            if (!(c->pc & (3 | ~PC_MASK)) && !t->private_only && dbt_mapped_might_contain(c->pc) &&
-                (!t->tag || in_shared(d, c->pc)) && immutable_source_contains(imm, c->pc) &&
+            if (!d->direct_arena_base && !(c->pc & (3 | ~PC_MASK)) && !t->private_only &&
+                dbt_mapped_might_contain(c->pc) && (!t->tag || in_shared(d, c->pc)) &&
+                immutable_source_contains(imm, c->pc) &&
                 find_memop(d, c->pc) == APPINE_MEMOP_NONE && !dbt_nogroup_bloom_hit(d, c->pc)) {
                 lock_dbt(d, &t->stats);
                 if (dbt_flush_pending_relaxed(d)) {
@@ -4047,6 +4245,17 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
     }
 }
 
+static enum appine_exit dbt_arena_tier0_step(void *ctx, struct appine_cpu *c)
+{
+    struct appine_dbt_thread *t = ctx;
+    enum appine_exit r = appine_interp_step(c);
+    if (r == APPINE_EXIT_CODE) {
+        code_changed(t, c, c->fault_addr);
+        return APPINE_EXIT_NONE;
+    }
+    return r;
+}
+
 enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *c)
 {
     struct appine_dbt *d = t->d;
@@ -4057,7 +4266,23 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
     appine_sync_dit(c);
     /* Register the cpu first, then look at flushing (see flush_world) */
     __atomic_store_n(&t->cpu, c, __ATOMIC_SEQ_CST);
-    enum appine_exit r = appine_guard_run(dbt_run, t, c);
+    const struct appine_arena_guard_ctx *arena_ptr = d->direct_arena_base ? &d->arena_ctx : NULL;
+    enum appine_exit r;
+    for (;;) {
+        enum appine_arena_recover arena_status = APPINE_ARENA_RECOVER_NONE;
+        r = appine_guard_run_arena(dbt_run, t, c, arena_ptr, &arena_status);
+        if (UNLIKELY(r == APPINE_EXIT_FAULT && arena_status == APPINE_ARENA_RECOVER_STEP_TIER0)) {
+            /* Direct Arena guard-band underflow/overflow or SIGBUS recovery: step one
+             * instruction via Tier 0 inside the host fault guard to produce the exact 64-bit
+             * architectural fault or result without crashing on a repeated SIGBUS. */
+            appine_sync_dit(c);
+            r = appine_guard_run(dbt_arena_tier0_step, t, c);
+            if (r == APPINE_EXIT_NONE)
+                continue;
+            break;
+        }
+        break;
+    }
     /* Keep cpu.c's thread-local host_dit cache synchronized after inline MSR DIT in Tier 1. */
     appine_sync_dit(c);
     if (UNLIKELY(r == APPINE_EXIT_HOST_FAULT)) {
@@ -4124,6 +4349,13 @@ size_t appine_dbt_cold_stub_count_for_test(const struct appine_dbt *d)
     return (a + b) / COLD_STUB_WORDS;
 }
 
+size_t appine_dbt_code_words_for_test(const struct appine_dbt *d)
+{
+    if (!d)
+        return 0;
+    return dbt_cache_used_words(d);
+}
+
 #else /* !DBT_SUPPORTED */
 
 struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
@@ -4131,6 +4363,21 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     (void)key;
     (void)regs;
     return NULL;
+}
+
+struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
+                                        uint64_t arena_base)
+{
+    (void)key;
+    (void)regs;
+    (void)arena_base;
+    return NULL;
+}
+
+uint64_t appine_dbt_arena_base(const struct appine_dbt *d)
+{
+    (void)d;
+    return 0;
 }
 
 void appine_dbt_free(struct appine_dbt *d, uint64_t key)
@@ -4333,6 +4580,12 @@ size_t appine_dbt_veneer_count_for_test(const struct appine_dbt *d)
 }
 
 size_t appine_dbt_cold_stub_count_for_test(const struct appine_dbt *d)
+{
+    (void)d;
+    return 0;
+}
+
+size_t appine_dbt_code_words_for_test(const struct appine_dbt *d)
 {
     (void)d;
     return 0;

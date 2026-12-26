@@ -8,6 +8,8 @@ import android.content.ServiceConnection
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -16,6 +18,7 @@ import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Choreographer
+import android.view.Display
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.Surface
@@ -76,6 +79,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private val main = Handler(Looper.getMainLooper())
     private var service: TerminalService? = null
+    private var displayManager: DisplayManager? = null
+    private var displayListening = false
     private var clipboardManager: ClipboardManager? = null
     private var clipboardListening = false
     private var bound = false
@@ -84,7 +89,12 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var surfaceWidth = 0
     private var surfaceHeight = 0
     private var attachedMachine = 0L
+    private var lastRefreshMhz = 0
+    private var lastFrameRateSurface: Surface? = null
+    private var lastSurfaceFrameRateHz = 0f
+    private var lastDisplayRotation = UNKNOWN_ROTATION
     private var vsyncPosted = false
+    private var perfHintSession: DisplayPerfHintSession? = null
     private var toolbarExpanded = true
     private var appliedSecure = false
     private var directTouch = false
@@ -96,6 +106,22 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var hostClipboardActive = false
     private var activeDialog: AlertDialog? = null
     private var noticeToast: Toast? = null
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (isFinishing || isDestroyed || !resumed || Privacy.locked(this@DisplayActivity)) return
+            val d = display ?: return
+            if (d.displayId != displayId) return
+            val preferredMode = requestPreferredDisplayMode()
+            if (needsRotationReattach(lastDisplayRotation, d.rotation, surfaceWidth, surfaceHeight)) {
+                attachSurfaceIfReady(preferredMode)
+            } else {
+                syncDisplayRefreshRate(preferredMode)
+            }
+        }
+    }
 
     private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
         main.post {
@@ -121,10 +147,26 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     }
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        onChoreographerVsync(frameTimeNanos)
+    }
+
+    private fun onChoreographerVsync(frameTimeNanos: Long) {
         vsyncPosted = false
         val m = attachedMachine
-        if (!resumed || m == 0L || Privacy.locked(this)) return@FrameCallback
-        Native.displayVsync(m, frameTimeNanos / 1_000_000L)
+        if (!resumed || m == 0L || Privacy.locked(this)) return
+        val hint = perfHintSession
+        if (hint != null) {
+            if (hint.shouldSyncThreads(frameTimeNanos)) {
+                hint.sync(Native.displayPerfThreadIds(m), lastRefreshMhz)
+            }
+            if (hint.isActive) {
+                hint.reportWorkDuration(Native.displayTakeWorkDurationNanos(m))
+            }
+        }
+        val keepArmed = Native.displayVsyncNanos(m, frameTimeNanos)
+        if (keepArmed) {
+            scheduleVsync()
+        }
     }
 
     private val surfaceCallback = object : SurfaceHolder.Callback {
@@ -142,9 +184,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             // Release ANativeWindow and EGLSurface synchronously before SurfaceFlinger reclaims them.
             detachSurface()
-            activeSurface = null
-            surfaceWidth = 0
-            surfaceHeight = 0
+            clearActiveSurface()
         }
     }
 
@@ -178,7 +218,10 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             isAppearanceLightNavigationBars = false
         }
 
+        displayManager = getSystemService(DisplayManager::class.java)
         clipboardManager = getSystemService(ClipboardManager::class.java)
+        perfHintSession = DisplayPerfHintSession(this)
+        requestPreferredDisplayMode()
         directTouch = Settings.displayDirectTouch(this)
         displayScale = Settings.displayScale(this)
 
@@ -312,6 +355,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     override fun onResume() {
         super.onResume()
         resumed = true
+        registerDisplayListener()
         syncSurfaceSecurity()
         registerClipboardListener()
         if (Privacy.locked(this)) {
@@ -330,6 +374,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     override fun onPause() {
         resumed = false
+        unregisterDisplayListener()
         unregisterClipboardListener()
         dismissActiveDialog()
         clearHostClipboardOffer()
@@ -340,6 +385,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     }
 
     override fun onStop() {
+        unregisterDisplayListener()
         unregisterClipboardListener()
         dismissActiveDialog()
         clearHostClipboardOffer()
@@ -358,6 +404,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     override fun onDestroy() {
         main.removeCallbacks(fadeToolbar)
+        unregisterDisplayListener()
         unregisterClipboardListener()
         dismissActiveDialog()
         clearHostClipboardOffer()
@@ -365,6 +412,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         noticeToast = null
         Privacy.removeListener(privacyListener)
         detachSurface()
+        perfHintSession = null
+        clearActiveSurface()
         super.onDestroy()
     }
 
@@ -386,7 +435,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private fun resumeUnlockedSession(requestFocus: Boolean) {
         if (requestFocus) inputView.requestFocus()
-        attachSurfaceIfReady()
+        attachSurfaceIfReady(requestPreferredDisplayMode())
         scheduleVsync()
         syncHostClipboardToGuest()
     }
@@ -520,17 +569,98 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         )
     }
 
+    private fun clearActiveSurface() {
+        activeSurface = null
+        surfaceWidth = 0
+        surfaceHeight = 0
+        lastFrameRateSurface = null
+        lastSurfaceFrameRateHz = 0f
+        lastDisplayRotation = UNKNOWN_ROTATION
+    }
+
     private fun recreateSurfaceView(secure: Boolean) {
         detachSurface()
         surfaceView.holder.removeCallback(surfaceCallback)
         surfaceContainer.removeView(surfaceView)
-        activeSurface = null
-        surfaceWidth = 0
-        surfaceHeight = 0
+        clearActiveSurface()
         installSurfaceView(secure)
     }
 
-    private fun attachSurfaceIfReady() {
+    private fun registerDisplayListener() {
+        if (displayListening) return
+        displayManager?.registerDisplayListener(displayListener, main)
+        displayListening = true
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListening) return
+        displayManager?.unregisterDisplayListener(displayListener)
+        displayListening = false
+    }
+
+    private fun preferredDisplayMode(): Display.Mode? {
+        val d = display ?: return null
+        val supported = d.supportedModes
+        if (supported.isEmpty()) return null
+        val bestId = selectPreferredDisplayModeId(
+            toModeCandidate(d.mode),
+            supported.map(::toModeCandidate),
+        ) ?: return null
+        return supported.firstOrNull { it.modeId == bestId }
+    }
+
+    private fun toModeCandidate(mode: Display.Mode): DisplayModeCandidate {
+        val hasSeamlessGroup = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            mode.alternativeRefreshRates.isNotEmpty()
+        return DisplayModeCandidate(
+            modeId = mode.modeId,
+            physicalWidth = mode.physicalWidth,
+            physicalHeight = mode.physicalHeight,
+            refreshRate = mode.refreshRate,
+            hasSeamlessGroup = hasSeamlessGroup,
+        )
+    }
+
+    private fun requestPreferredDisplayMode(): Display.Mode? {
+        val best = preferredDisplayMode() ?: return null
+        val lp = window.attributes
+        if (lp.preferredDisplayModeId != best.modeId) {
+            lp.preferredDisplayModeId = best.modeId
+            window.attributes = lp
+        }
+        return best
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface, preferredMode: Display.Mode?) {
+        if (!surface.isValid) return
+        val targetHz = preferredMode?.refreshRate ?: display?.refreshRate ?: return
+        if (!targetHz.isFinite() || targetHz <= 0f) return
+        if (lastFrameRateSurface === surface && lastSurfaceFrameRateHz == targetHz) return
+        lastFrameRateSurface = surface
+        lastSurfaceFrameRateHz = targetHz
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surface.setFrameRate(
+                targetHz,
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+            )
+        } else {
+            surface.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        }
+    }
+
+    private fun syncDisplayRefreshRate(preferredMode: Display.Mode?) {
+        activeSurface?.let { applySurfaceFrameRate(it, preferredMode) }
+        val machine = attachedMachine
+        if (machine == 0L) return
+        val mhz = refreshRateToMhz(display?.refreshRate ?: 0f)
+        if (mhz <= 0 || mhz == lastRefreshMhz) return
+        lastRefreshMhz = mhz
+        Native.displaySetRefreshRate(machine, mhz)
+        perfHintSession?.updateRefreshRate(mhz)
+    }
+
+    private fun attachSurfaceIfReady(preferredMode: Display.Mode? = null) {
         if (Privacy.locked(this)) return
         val m = activeMachine()
         val surface = activeSurface ?: return
@@ -538,10 +668,16 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             return
         }
         if (attachedMachine != 0L && attachedMachine != m) {
+            perfHintSession?.close()
             Native.displayDetachSurface(attachedMachine)
             attachedMachine = 0L
         }
         attachedMachine = m
+        applySurfaceFrameRate(surface, preferredMode ?: preferredDisplayMode())
+        val d = display
+        val mhz = refreshRateToMhz(d?.refreshRate ?: 0f)
+        lastRefreshMhz = mhz
+        lastDisplayRotation = d?.rotation ?: UNKNOWN_ROTATION
         Native.displaySetCursorVisible(m, !directTouch)
         Native.displayAttachSurface(
             m,
@@ -550,12 +686,17 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             surfaceHeight,
             resources.displayMetrics.density,
             displayScale,
+            mhz,
         )
+        perfHintSession?.sync(Native.displayPerfThreadIds(m), mhz)
         scheduleVsync()
     }
 
     private fun detachSurface() {
         cancelVsync()
+        perfHintSession?.close()
+        lastRefreshMhz = 0
+        lastDisplayRotation = UNKNOWN_ROTATION
         val m = attachedMachine
         if (m != 0L) {
             attachedMachine = 0L
@@ -911,6 +1052,69 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         private const val TOOLBAR_IDLE_ALPHA = 0.4f
         private const val TOOLBAR_IDLE_MS = 3_000L
         private const val TOOLBAR_FADE_MS = 250L
+        private const val MIN_REFRESH_MHZ = 1_000
+        private const val MAX_REFRESH_MHZ = 1_000_000
+        private const val UNKNOWN_ROTATION = -1
+
+        internal data class DisplayModeCandidate(
+            val modeId: Int,
+            val physicalWidth: Int,
+            val physicalHeight: Int,
+            val refreshRate: Float,
+            val hasSeamlessGroup: Boolean = false,
+        )
+
+        /**
+         * Selects the mode ID with the highest refresh rate matching [current]'s physical
+         * dimensions, preferring modes in a seamless-switching group (when any exist) so OEM
+         * non-seamless modes (e.g. game-only 165 Hz) do not trigger a fallback to a lower rate.
+         */
+        internal fun selectPreferredDisplayModeId(
+            current: DisplayModeCandidate,
+            supported: List<DisplayModeCandidate>,
+        ): Int? {
+            val matching = supported.filter {
+                it.physicalWidth == current.physicalWidth &&
+                    it.physicalHeight == current.physicalHeight &&
+                    it.refreshRate.isFinite() &&
+                    it.refreshRate > 0f
+            }
+            if (matching.isEmpty()) return null
+            val pool = matching.filter { it.hasSeamlessGroup }.ifEmpty { matching }
+            val maxRate = pool.maxOf { it.refreshRate }
+            return pool.firstOrNull { it.modeId == current.modeId && it.refreshRate == maxRate }?.modeId
+                ?: pool.first { it.refreshRate == maxRate }.modeId
+        }
+
+        /** Converts a display refresh rate in Hz to Wayland millihertz, or `0` if invalid. */
+        internal fun refreshRateToMhz(refreshRateHz: Float): Int {
+            if (!refreshRateHz.isFinite() || refreshRateHz <= 0f) return 0
+            return (refreshRateHz * 1000f).roundToInt().coerceIn(MIN_REFRESH_MHZ, MAX_REFRESH_MHZ)
+        }
+
+        /**
+         * Returns true when a display rotation change preserves the `SurfaceView`'s pixel
+         * dimensions so Android will not fire `surfaceChanged` even though `BLASTBufferQueue`'s
+         * transform hint changed: any 180-degree flip (`0 <-> 180` or `90 <-> 270`), or any
+         * rotation change on a square surface (`surfaceWidth == surfaceHeight`, such as a foldable
+         * or split-screen pane). Quarter turns on rectangular surfaces intentionally return false
+         * so `surfaceChanged` reattaches once with the new dimensions.
+         */
+        internal fun needsRotationReattach(
+            previousRotation: Int,
+            currentRotation: Int,
+            surfaceWidth: Int,
+            surfaceHeight: Int,
+        ): Boolean {
+            if (surfaceWidth <= 0 || surfaceHeight <= 0) return false
+            if (previousRotation !in Surface.ROTATION_0..Surface.ROTATION_270 ||
+                currentRotation !in Surface.ROTATION_0..Surface.ROTATION_270 ||
+                previousRotation == currentRotation
+            ) {
+                return false
+            }
+            return (previousRotation xor currentRotation) == 2 || surfaceWidth == surfaceHeight
+        }
 
         /** Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without splitting code points. */
         internal fun truncateUtf8(text: String, maxBytes: Int): String {

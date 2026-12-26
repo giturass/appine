@@ -48,6 +48,9 @@ use crate::watchdog::Watchdog;
 pub struct MachineOptions {
     /// The execution engine.
     pub tier: Tier,
+    /// Explicit path (or `<apk>!/<entry>` spec) to `libappine_native_guest.so` when running under
+    /// [`Tier::Native`]. When `None`, the helper is discovered beside the host library.
+    pub native_guest: Option<PathBuf>,
     /// The host directory of the inode store. When set, program paths are resolved as guest paths
     /// in the store; otherwise they are read as host paths and the guest sees no filesystem at all.
     pub rootfs: Option<PathBuf>,
@@ -149,9 +152,19 @@ impl Machine {
         display: Option<Arc<dyn crate::display::DisplayBackend>>,
     ) -> Result<Machine, RunError> {
         crate::bug::install_panic_hook();
-        if options.tier == Tier::Dbt && !Dbt::is_supported() {
+        if options.tier.uses_dbt() && !Dbt::is_supported() {
             return Err(RunError::TierUnavailable);
         }
+        if options.tier.uses_direct_arena() && !crate::direct_arena::is_supported() {
+            return Err(RunError::TierUnavailable);
+        }
+        let native_guest = if options.tier.uses_native() {
+            let launch = crate::native::resolve_helper_launch(options.native_guest.as_deref())
+                .ok_or(RunError::TierUnavailable)?;
+            Some(Arc::new(launch))
+        } else {
+            None
+        };
         let vfs = match &options.rootfs {
             Some(dir) => Some(Rc::new(
                 Vfs::open_with_devices(dir, gpu.is_some(), audio.is_some(), display.is_some())
@@ -160,8 +173,9 @@ impl Machine {
             None => None,
         };
         appine_hal::raise_fd_limit();
-        // An engine bug ends only the guest process that hits it (crate::bug)
-        if crate::bug::contain() {
+        // An engine bug ends only the guest process that hits it (crate::bug), and Tier 2
+        // (Direct Arena) relies on the fault guard to recover guest page faults from host SIGSEGV.
+        if crate::bug::contain() || options.tier.uses_direct_arena() {
             appine_engine::install_fault_guard();
         }
         let shared = Arc::new(Shared::new(Kernel::new(options.tier)));
@@ -174,12 +188,13 @@ impl Machine {
             let mut k = shared.lock();
             if let Some(vfs) = &vfs {
                 vfs.store().guard_with_bkl(shared.id());
-                if options.tier == Tier::Dbt {
+                if options.tier.uses_dbt() {
                     k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(
                         vfs.store().dbt_cache_dir(),
                     )));
                 }
             }
+            k.native_guest = native_guest;
             k.vfs = vfs;
             k.gpu = gpu;
             k.audio = audio.map(crate::audio::AudioCard::new);
@@ -315,168 +330,244 @@ impl Machine {
         stdio: Stdio,
     ) -> Result<u32, RunError> {
         let io_err = |e: Errno| RunError::Io(io::Error::from_raw_os_error(e.0));
-        let mut k = self.shared.lock();
-        let vfs = k.vfs.clone();
-        let offline = crate::pseudo::Offline::Boot;
-        let file = match &vfs {
-            Some(vfs) => read_executable(
-                vfs,
-                &offline,
-                &Cred::root(),
-                &Node::ROOT,
-                &Node::ROOT,
-                program,
-            )
-            .map_err(RunError::Exec)?,
-            None => {
-                let f = std::fs::File::open(OsStr::from_bytes(program)).map_err(RunError::Io)?;
-                Executable::open(f).map_err(|e| RunError::Io(io::Error::from_raw_os_error(e.0)))?
-            }
-        };
-        let args = Args {
-            argv,
-            envp,
-            execfn: program,
-            ids: [0; 4],
-            secure: false,
-            stack_limit: loader::STACK_SIZE,
-            arg_limit: loader::arg_limit(loader::STACK_SIZE),
-        };
-        let mut mm = Mm::new();
-        mm.share_files(&k.file_maps);
-        let mut read_interp = |p: &[u8]| match &vfs {
-            Some(vfs) => read_executable(vfs, &offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p),
-            None => Err(Errno::ENOENT),
-        };
-        let image =
-            loader::load(&mut mm, &file, &args, &mut read_interp).map_err(RunError::Load)?;
-        if image.doomed {
-            return Err(RunError::Load(loader::LoadError::Malformed(
-                "program image cannot be mapped",
-            )));
-        }
-        let walked = vfs.as_ref().and_then(|vfs| {
-            vfs.walk(
-                &offline,
-                &Cred::root(),
-                &Node::ROOT,
-                &Node::ROOT,
-                program,
-                true,
-            )
-            .ok()
-        });
-        let real = match (&vfs, &walked) {
-            (Some(vfs), Some((node, found))) => vfs
-                .found_path(&offline, &Node::ROOT, node, found.as_ref())
-                .ok(),
-            _ => None,
-        };
-        let exe: Rc<[u8]> =
-            Rc::from(real.unwrap_or_else(|| crate::vfs::normalize(&[b"/", program].concat())));
-        let ino_of = |p: &[u8]| {
-            vfs.as_ref()
-                .and_then(|vfs| {
-                    vfs.resolve(&offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p, true)
-                        .ok()
-                })
-                .and_then(|n| n.ino())
-                .unwrap_or(0)
-        };
-        let root = Node::ROOT;
-        let interp = crate::syscall::interp_label(
-            vfs.as_deref(),
-            &offline,
-            &Cred::root(),
-            &root,
-            &root,
-            &image,
-        );
-        let main_mnt = walked.as_ref().map(|(n, _)| n.mnt());
-        crate::syscall::label_image(&mut mm, &image, (&exe, ino_of(program), main_mnt), interp);
-        // Record the program file as execve does (ETXTBSY, the key of pooled translations, the
-        // group sharing translations)
-        mm.exe = Some(ino_of(program)).filter(|&ino| ino != 0);
-
-        let tid = k.alloc_tid().map_err(io_err)?;
-        let mut group = ThreadGroup::new(tid, INIT, Rc::new(RefCell::new(SigHandlers::default())));
-        group.pid_ns = k.pid_ns_of(INIT);
-        group.exe = Some(Rc::new(crate::process::ExeFile::new(
-            exe.clone(),
-            walked,
-            None,
-            None,
-            mm.exe,
-            &file,
-            None,
-            None,
-        )));
-        // Whether the console had a session before this one, for giving it back on failure
-        let mut console = None;
-        let fds = match stdio {
-            Stdio::Host => FdTable::with_host_stdio(),
-            Stdio::Console(id) => {
-                let attached = k.consoles.get(&id).is_some_and(|c| c.attached);
-                let (slave, tty) = terminal::attach(&mut k, id, tid).map_err(RunError::Console)?;
-                console = Some((id, attached));
-                group.ctty = Some(tty);
-                let mut table = FdTable::new();
-                for fd in 0..3 {
-                    table
-                        .install_at(fd, slave.clone(), false, group.nofile())
-                        .unwrap();
+        // Hold an extra Arc<NativeProc> outside the BKL scope so a failed spawn drops the helper
+        // process (and runs waitpid) strictly after releasing the BKL, while every BKL-owned Rc
+        // (`vfs`, `exe`, `group`, `mm`, `auxv`) drops before `k` releases the BKL.
+        let mut keep_native: Option<Arc<crate::native::NativeProc>> = None;
+        let res = (|| {
+            let mut k_unwind = None;
+            let mut k = self.shared.lock();
+            let vfs = k.vfs.clone();
+            let offline = crate::pseudo::Offline::Boot;
+            let file = match &vfs {
+                Some(vfs) => read_executable(
+                    vfs,
+                    &offline,
+                    &Cred::root(),
+                    &Node::ROOT,
+                    &Node::ROOT,
+                    program,
+                )
+                .map_err(RunError::Exec)?,
+                None => {
+                    let f =
+                        std::fs::File::open(OsStr::from_bytes(program)).map_err(RunError::Io)?;
+                    Executable::open(f)
+                        .map_err(|e| RunError::Io(io::Error::from_raw_os_error(e.0)))?
                 }
-                table
+            };
+            let args = Args {
+                argv,
+                envp,
+                execfn: program,
+                ids: [0; 4],
+                secure: false,
+                stack_limit: loader::STACK_SIZE,
+                arg_limit: loader::arg_limit(loader::STACK_SIZE),
+            };
+            let walked = vfs.as_ref().and_then(|vfs| {
+                vfs.walk(
+                    &offline,
+                    &Cred::root(),
+                    &Node::ROOT,
+                    &Node::ROOT,
+                    program,
+                    true,
+                )
+                .ok()
+            });
+            let real = match (&vfs, &walked) {
+                (Some(vfs), Some((node, found))) => vfs
+                    .found_path(&offline, &Node::ROOT, node, found.as_ref())
+                    .ok(),
+                _ => None,
+            };
+            let exe: Rc<[u8]> =
+                Rc::from(real.unwrap_or_else(|| crate::vfs::normalize(&[b"/", program].concat())));
+            let read_interp = |p: &[u8]| match &vfs {
+                Some(vfs) => {
+                    read_executable(vfs, &offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p)
+                }
+                None => Err(Errno::ENOENT),
+            };
+            let prepared = loader::prepare(&file, &mut |path, _| read_interp(path), &mut 0)
+                .map_err(RunError::Load)?;
+            let tid = k.alloc_tid().map_err(io_err)?;
+            let tier = k.tier;
+            let native_reservation =
+                crate::native::reserve_for_exec(tier, k.native_guest.as_ref(), envp, &exe, None);
+            let (mut mm, image, spawned_native) = {
+                let mut spawned_native = None;
+                if let Some((reservation, helper)) = native_reservation {
+                    let native_ids = [tid as u32, INIT as u32, 0, 0, 0, 0];
+                    let fast_svc = crate::native::fast_svc_enabled(envp);
+                    // Re-acquire the BKL if `spawn_and_load` unwinds so outer `Rc` locals (`vfs`,
+                    // `exe`) never drop outside the BKL.
+                    struct Relock<'a, 'b> {
+                        shared: &'a Shared,
+                        slot: &'b mut Option<crate::kernel::Bkl<'a>>,
+                    }
+                    impl Drop for Relock<'_, '_> {
+                        fn drop(&mut self) {
+                            *self.slot = Some(self.shared.lock());
+                        }
+                    }
+                    drop(k);
+                    let relock = Relock {
+                        shared: &self.shared,
+                        slot: &mut k_unwind,
+                    };
+                    let spawned_res = crate::native::spawn_and_load(
+                        &prepared,
+                        &args,
+                        tid,
+                        native_ids,
+                        fast_svc,
+                        reservation,
+                        &helper,
+                    );
+                    std::mem::forget(relock);
+                    k = self.shared.lock();
+                    match spawned_res {
+                        Ok(spawned) => spawned_native = Some(spawned),
+                        Err(e) => {
+                            crate::debug::log(format_args!(
+                                "native_exec: spawn_and_load failed ({e}); falling back to DBT"
+                            ));
+                        }
+                    }
+                }
+                if let Some(spawned) = spawned_native {
+                    keep_native = Some(spawned.proc.clone());
+                    let (mm, image) = Mm::from_native_spawn(&spawned);
+                    (mm, image, Some(spawned))
+                } else {
+                    let mut mm = Mm::new();
+                    mm.share_files(&k.file_maps);
+                    let image =
+                        loader::load_prepared(&mut mm, &prepared, &args, tier.uses_direct_arena())
+                            .map_err(RunError::Load)?;
+                    (mm, image, None)
+                }
+            };
+            if image.doomed {
+                return Err(RunError::Load(loader::LoadError::Malformed(
+                    "program image cannot be mapped",
+                )));
             }
-        };
-        let mm = mm.into_shared();
-        // SAFETY: the Mm is held by the task's TaskState and is not released before the thread
-        // exits or execs
-        let mut cpu = unsafe { Cpu::new(mm.borrow().mmu()) };
-        cpu.state_mut().pc = image.entry;
-        cpu.state_mut().sp = image.sp;
-        let state = TaskState {
-            mm,
-            fds: Rc::new(RefCell::new(fds)),
-            fs: Rc::new(RefCell::new(FsContext {
-                root: Node::ROOT,
-                cwd: Node::ROOT,
-                umask: 0o022,
-                mnt_ns: vfs.as_ref().map_or_else(
-                    || {
-                        crate::vfs::MntNs::standalone(
-                            crate::vfs::INIT_MNT_NS,
-                            crate::cred::UserNs::init(),
-                        )
-                    },
-                    |v| v.init_ns(),
-                ),
-            })),
-            group: Rc::new(RefCell::new(group)),
-            vfs,
-            altstack: Default::default(),
-            clear_child_tid: 0,
-            vfork_done: None,
-            restart: None,
-            fast_sleep: None,
-            sem_undo: Rc::new(crate::ipc::SemUndo::new()),
-        };
-        let ns = k.init_ns.clone();
-        let started = Task::new(tid, tid, &cpu, state, ns, 0, comm_of(program))
-            .and_then(|task| task::start(&self.shared, &mut k, task, cpu));
-        if let Err(e) = started {
-            // Nothing refers to the process yet, but the console has it as its session: give the
-            // console back, so a later spawn can attach to it
-            if let Some((id, attached)) = console {
-                terminal::detach(&mut k, id, tid, attached);
+            let ino_of = |p: &[u8]| {
+                vfs.as_ref()
+                    .and_then(|vfs| {
+                        vfs.resolve(&offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p, true)
+                            .ok()
+                    })
+                    .and_then(|n| n.ino())
+                    .unwrap_or(0)
+            };
+            let root = Node::ROOT;
+            let interp = crate::syscall::interp_label(
+                vfs.as_deref(),
+                &offline,
+                &Cred::root(),
+                &root,
+                &root,
+                &image,
+            );
+            let main_mnt = walked.as_ref().map(|(n, _)| n.mnt());
+            crate::syscall::label_image(&mut mm, &image, (&exe, ino_of(program), main_mnt), interp);
+            // Record the program file as execve does (ETXTBSY, the key of pooled translations, the
+            // group sharing translations)
+            mm.exe = Some(ino_of(program)).filter(|&ino| ino != 0);
+
+            let mut group =
+                ThreadGroup::new(tid, INIT, Rc::new(RefCell::new(SigHandlers::default())));
+            group.pid_ns = k.pid_ns_of(INIT);
+            group.native_proc = keep_native.clone();
+            group.exe = Some(Rc::new(crate::process::ExeFile::new(
+                exe.clone(),
+                walked,
+                None,
+                None,
+                mm.exe,
+                &file,
+                None,
+                None,
+            )));
+            // Whether the console had a session before this one, for giving it back on failure
+            let mut console = None;
+            let fds = match stdio {
+                Stdio::Host => FdTable::with_host_stdio(),
+                Stdio::Console(id) => {
+                    let attached = k.consoles.get(&id).is_some_and(|c| c.attached);
+                    let (slave, tty) =
+                        terminal::attach(&mut k, id, tid).map_err(RunError::Console)?;
+                    console = Some((id, attached));
+                    group.ctty = Some(tty);
+                    let mut table = FdTable::new();
+                    for fd in 0..3 {
+                        table
+                            .install_at(fd, slave.clone(), false, group.nofile())
+                            .unwrap();
+                    }
+                    table
+                }
+            };
+            let mm = mm.into_shared();
+            // SAFETY: the Mm is held by the task's TaskState and is not released before the thread
+            // exits or execs
+            let mut cpu = unsafe { Cpu::new(mm.borrow().mmu()) };
+            cpu.state_mut().pc = image.entry;
+            cpu.state_mut().sp = image.sp;
+            let state = TaskState {
+                mm,
+                fds: Rc::new(RefCell::new(fds)),
+                fs: Rc::new(RefCell::new(FsContext {
+                    root: Node::ROOT,
+                    cwd: Node::ROOT,
+                    umask: 0o022,
+                    mnt_ns: vfs.as_ref().map_or_else(
+                        || {
+                            crate::vfs::MntNs::standalone(
+                                crate::vfs::INIT_MNT_NS,
+                                crate::cred::UserNs::init(),
+                            )
+                        },
+                        |v| v.init_ns(),
+                    ),
+                })),
+                group: Rc::new(RefCell::new(group)),
+                vfs,
+                altstack: Default::default(),
+                clear_child_tid: 0,
+                vfork_done: None,
+                restart: None,
+                fast_sleep: None,
+                sem_undo: Rc::new(crate::ipc::SemUndo::new()),
+            };
+            let ns = k.init_ns.clone();
+            let started =
+                Task::new(tid, tid, &cpu, state, ns, 0, comm_of(program)).and_then(|task| {
+                    if let Some(spawned) = spawned_native {
+                        task.attach_native_main(spawned.proc, spawned.host_pid, spawned.host_tid);
+                    }
+                    task::start(&self.shared, &mut k, task, cpu)
+                });
+            if let Err(e) = started {
+                // Nothing refers to the process yet, but the console has it as its session: give the
+                // console back, so a later spawn can attach to it
+                if let Some((id, attached)) = console {
+                    terminal::detach(&mut k, id, tid, attached);
+                }
+                return Err(io_err(e));
             }
-            return Err(io_err(e));
-        }
-        // Only a started child can exit and fill its watched slot.
-        k.groups[&INIT].borrow_mut().children.push(tid);
-        k.forks += 1;
-        k.watched.insert(tid, None);
-        Ok(tid as u32)
+            // Only a started child can exit and fill its watched slot.
+            k.groups[&INIT].borrow_mut().children.push(tid);
+            k.forks += 1;
+            k.watched.insert(tid, None);
+            Ok(tid as u32)
+        })();
+        drop(keep_native);
+        res
     }
 
     /// Creates a console and returns its PTY number (`/dev/pts/<number>`).
@@ -1421,6 +1512,7 @@ pub fn run(
 ) -> Result<RunReport, RunError> {
     let machine = Machine::start(&MachineOptions {
         tier: options.tier,
+        native_guest: options.native_guest.clone(),
         rootfs: options.rootfs.clone(),
         memory_limit: options.memory_limit,
         low_port_offset: options.low_port_offset,

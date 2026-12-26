@@ -3,6 +3,7 @@
 #include "render_socket.h"
 #include "vkr_renderer.h"
 #include "vkr_context.h"
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -89,17 +90,20 @@ static int probe_hardware(struct gpu_reply *reply) {
 static bool submit_commands(struct vkr_context *ctx, struct render_socket *socket, size_t size) {
     if (!size)
         return true;
-    uint8_t *cmd = malloc(size);
+    _Alignas(max_align_t) uint8_t stack_buf[4096];
+    uint8_t *cmd = size <= sizeof(stack_buf) ? stack_buf : malloc(size);
     if (!cmd)
         return false;
     for (size_t offset = 0; offset < size; offset += GPU_CHUNK) {
         if (!render_socket_receive_data(socket, cmd + offset, gpu_chunk_size(size - offset))) {
-            free(cmd);
+            if (cmd != stack_buf)
+                free(cmd);
             return false;
         }
     }
     bool ok = vkr_context_submit_cmd(ctx, cmd, size);
-    free(cmd);
+    if (cmd != stack_buf)
+        free(cmd);
     return ok;
 }
 
@@ -126,28 +130,74 @@ static int submit_fence(struct worker *w, uint32_t ring) {
     return pair[0];
 }
 
+static bool dmabuf_enabled(const struct vkr_context *ctx) {
+    return ctx->appine_dmabuf == 1 && !ctx->appine_allocator;
+}
+
+// GPU_IMPORT: adds a resource for another context's guest dma-buf from the
+// AHB that socket carries. Closes socket.
+static int import_resource(struct vkr_context *ctx, uint32_t id, uint64_t size, int socket) {
+    struct timeval timeout = {.tv_sec = 2};
+    AHardwareBuffer *buffer = NULL;
+    int error = 0;
+    // The guest cannot have a dma-buf with the switch off or on the reverse route.
+    if (!dmabuf_enabled(ctx))
+        error = ENOTSUP;
+    else if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+             AHardwareBuffer_recvHandleFromUnixSocket(socket, &buffer))
+        error = EIO;
+    close(socket);
+    // Takes the reference, also on failure.
+    if (!error && !vkr_context_import_android_resource(ctx, id, buffer, size))
+        error = EINVAL;
+    return error;
+}
+
 static bool run(struct worker *w, struct render_socket *socket) {
     bool initialized = false;
-    struct gpu_request req;
+    struct gpu_packet {
+        struct gpu_request req;
+        uint8_t inline_cmd[GPU_INLINE_CMD];
+    } packet;
+    _Static_assert(offsetof(struct gpu_packet, inline_cmd) == sizeof(struct gpu_request),
+                   "unexpected padding before inline_cmd");
+    _Static_assert(offsetof(struct gpu_packet, inline_cmd) % 8 == 0,
+                   "inline_cmd must be 8-byte aligned");
     size_t read;
-    while (render_socket_receive_request(socket, &req, sizeof(req), &read)) {
-        if (read != sizeof(req))
+    int in[2], received;
+    while (render_socket_receive_request_with_fds(socket, &packet, sizeof(packet), &read, in, 2,
+                                                  &received)) {
+        if (read < sizeof(packet.req)) {
+            for (int i = 0; i < received; i++)
+                close(in[i]);
             return false;
+        }
+        const struct gpu_request *req = &packet.req;
+        const bool coalesced_submit = req->op == GPU_SUBMIT && req->size > 0 &&
+                                      req->size <= GPU_INLINE_CMD &&
+                                      read == sizeof(packet.req) + req->size;
+        // Only GPU_IMPORT carries an fd, and it always carries exactly one.
+        if ((!coalesced_submit && read != sizeof(packet.req)) ||
+            (!initialized && req->op != GPU_OPEN) ||
+            received != (req->op == GPU_IMPORT ? 1 : 0)) {
+            for (int i = 0; i < received; i++)
+                close(in[i]);
+            return false;
+        }
         struct gpu_reply reply = {0};
         int fd = -1;
-        if (!initialized && req.op != GPU_OPEN)
-            return false;
-        switch (req.op) {
+        switch (req->op) {
         case GPU_OPEN:
             if (initialized)
                 return false;
-            if (req.probe)
+            if (req->probe)
                 reply.error = probe_hardware(&reply);
+            w->ctx->appine_dmabuf = req->dmabuf;
             initialized = true;
             break;
         case GPU_REVERSE_ALLOCATOR: {
             int pair[2];
-            if (w->ctx->appine_allocator || req.route.cpu_type >= 32 || req.route.gpu_type >= 32 ||
+            if (w->ctx->appine_allocator || req->route.cpu_type >= 32 || req->route.gpu_type >= 32 ||
                 socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))
                 return false;
             struct timeval timeout = {.tv_sec = 5};
@@ -158,14 +208,17 @@ static bool run(struct worker *w, struct render_socket *socket) {
                 return false;
             }
             w->allocator.fd = pair[0];
-            w->allocator.route = req.route;
+            w->allocator.route = req->route;
             w->ctx->appine_allocator = &w->allocator;
             fd = pair[1];
             break;
         }
         case GPU_CREATE: {
+            // With the dma-buf switch off (or on the reverse route) every blob is MAPPABLE only.
+            const uint32_t flags =
+                dmabuf_enabled(w->ctx) ? req->flags : VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE;
             struct virgl_context_blob blob;
-            if (!vkr_context_create_resource(w->ctx, req.id, req.blob, req.size, 1, &blob)) {
+            if (!vkr_context_create_resource(w->ctx, req->id, req->blob, req->size, flags, &blob)) {
                 reply.error = ENOMEM;
             } else {
                 fd = blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE ? -1 : blob.u.fd;
@@ -176,15 +229,22 @@ static bool run(struct worker *w, struct render_socket *socket) {
             break;
         }
         case GPU_RELEASE:
-            vkr_context_destroy_resource(w->ctx, req.id);
+            vkr_context_destroy_resource(w->ctx, req->id);
+            break;
+        case GPU_IMPORT:
+            reply.error = import_resource(w->ctx, req->id, req->size, in[0]);
             break;
         case GPU_SUBMIT:
-            if (req.ring >= GPU_RING_COUNT || req.size > GPU_MAX_COMMAND_SIZE)
+            if (req->ring >= GPU_RING_COUNT || req->size > GPU_MAX_COMMAND_SIZE)
                 return false;
-            if (!submit_commands(w->ctx, socket, req.size))
+            if (coalesced_submit) {
+                if (!vkr_context_submit_cmd(w->ctx, packet.inline_cmd, req->size))
+                    return false;
+            } else if (!submit_commands(w->ctx, socket, req->size)) {
                 return false;
-            if (req.fence) {
-                fd = submit_fence(w, req.ring);
+            }
+            if (req->fence) {
+                fd = submit_fence(w, req->ring);
                 if (fd < 0)
                     return false;
             }

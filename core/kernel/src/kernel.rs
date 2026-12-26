@@ -223,6 +223,9 @@ pub(crate) struct Kernel {
     held_reapers: Vec<HeldReaper>,
     /// Execution engine.
     pub tier: Tier,
+    /// Resolved Tier 3 native guest launch target for this machine (`None` outside
+    /// [`Tier::Native`]).
+    pub native_guest: Option<Arc<crate::native::HelperLaunch>>,
     /// Processes whose end the host is waiting for (started by [`crate::Machine::spawn`]): how each
     /// ended is recorded once it ends.
     pub watched: BTreeMap<Tid, Option<ExitStatus>>,
@@ -347,6 +350,7 @@ pub(crate) struct Kernel {
     pub dbt_cache: Option<Arc<crate::dbt_cache::DbtDiskCache>>,
     pub dbt_quiescent: crate::dbt_cache::QuiescentTracker,
     pub code_groups: crate::mm::CodeGroups,
+    pub direct_arenas: RefCell<crate::direct_arena::ArenaOwners>,
     /// Load average ([`crate::loadavg`]).
     pub load: crate::loadavg::LoadAvg,
     /// Exits of traced threads not yet taken by the tracer's wait ([`crate::ptrace`]).
@@ -460,6 +464,7 @@ impl Kernel {
             pid_nss: Default::default(),
             held_reapers: Vec::new(),
             tier,
+            native_guest: None,
             watched: BTreeMap::new(),
             gpu: None,
             audio: None,
@@ -525,6 +530,7 @@ impl Kernel {
             dbt_cache: None,
             dbt_quiescent: crate::dbt_cache::QuiescentTracker::new(),
             code_groups: Default::default(),
+            direct_arenas: Default::default(),
             load: crate::loadavg::LoadAvg::new(Instant::now()),
             trace_exits: Vec::new(),
             next_tid: INIT + 1,
@@ -2441,6 +2447,7 @@ pub(crate) mod tests {
                 cred: Ucred::of(1, 0, 0),
                 from: Vec::new(),
                 outq: None,
+                time: None,
             });
             drop((a_file, b_file, to_b));
 

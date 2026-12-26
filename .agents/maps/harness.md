@@ -5,13 +5,13 @@
 >
 > Verified: 2026-12-21 (full refresh: 16 claims independently verified — 13 confirmed, 2 partial patched, 1 refuted patched)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: kept signed-release storage gating and selected the available Android debug unit-test task)
+> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: retained signed-release storage gating and verified the dma-buf JNI contract and native guest helper)
 
 ## Responsibilities
 
 `harness` owns development-container and CI orchestration, freestanding and PRoot comparison benchmarks, the LTP syscall conformance runner, the Canonical WLCS Wayland conformance suite, manual workload surveys, GPU driver probes/fixtures, and power-loss crash-consistency tools across `tests/bench/`, `tests/survey/`, `tests/crash/`, `tests/wlcs/`, `scripts/dev`, `scripts/dev.Dockerfile`, `scripts/bench-proot`, `scripts/build-ltp`, `scripts/ltp`, `scripts/build-wlcs`, `scripts/wlcs`, `scripts/survey`, and `.github/workflows/` plus `.github/scripts/`.
 
-Outside the module: host CLI (`appine-run`), cargo integration tests, and guest programs (`harness/cli`); differential cases, `scripts/difftest`, and Starnix/gVisor builders (`harness/diff`); instruction lockstep (`engine`); crate unit and fuzz tests (their owning modules, including `wayland` for `core/wayland/tests/fuzz.rs`); Android instrumentation (`android/tests`), builds (`android/build`), rootfs fetching (`android/setup`), and host Vulkan probe C code (`android/native`, `hosts/android/gpu/probe.{c,h}`); kernel run/console (`kernel/boot`, `kernel/tty`), bug containment (`kernel/bug`), and unimplemented logging (`kernel/signal`).
+Outside the module: host CLI (`appine-run`), cargo integration tests, and guest programs (`harness/cli`); differential cases, `scripts/difftest`, and Starnix/gVisor builders (`harness/diff`); instruction lockstep (`engine`); crate unit and fuzz tests (their owning modules, including `wayland` for `core/wayland/tests/fuzz.rs`); Android instrumentation (`android/tests`), builds (`android/build`), rootfs fetching (`android/setup`), and host Vulkan probe C code (`android/gpu`, `hosts/android/gpu/probe.{c,h}`); kernel run/console (`kernel/boot`, `kernel/tty`), bug containment (`kernel/bug`), and unimplemented logging (`kernel/signal`).
 
 ## Key types
 
@@ -71,8 +71,8 @@ Outside the module: host CLI (`appine-run`), cargo integration tests, and guest 
 ### Development container and CI
 
 - `scripts/dev` quietly rebuilds `appine-dev` from `scripts/dev.Dockerfile` (`rust:1.90.0-slim-trixie` + `rustfmt`, `clippy`, `rust-analyzer`, `llvm`, `clang`, `musl-tools`), forwards Docker daemon proxy vars and `APPINE_DBT_REGS` (when set), adds `-it` only when stdin/stdout are TTYs, and runs `--rm --platform linux/arm64 --ulimit nice=40:40` (default Docker seccomp) mounting `/work`, `appine-cargo-registry`, and `appine-ltp` (`/ltp`) with `CARGO_TARGET_DIR=/work/target/linux-arm64`.
-- `ci.yml` (`ubuntu-24.04-arm`, `concurrency` cancel-in-progress) installs `rust-toolchain.toml`, `llvm`, and `musl-tools`, restores `Swatinem/rust-cache@v2`, runs `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`, restores/populates `target/rootfs` via `scripts/fetch-rootfs`, sets `net.ipv4.ping_group_range="0 2147483647"`, and runs `cargo test --workspace` with `APPINE_REQUIRE_ROOTFS=1` and `APPINE_REQUIRE_MUSL=1`.
-- `android.yml` (`ubuntu-24.04` x86_64 for `aapt2`, `concurrency` cancel-in-progress) installs `rust-toolchain.toml` + `aarch64-linux-android`, `Swatinem/rust-cache@v2`, unpinned `cargo install cargo-ndk --locked`, Temurin 21 + Gradle cache, NDK `29.0.14206865` + SDK `cmake;3.22.1`, sha256-verified Zig `0.17.0`, caches `target/{rootfs,ghostty,virglrenderer}` separately after `rust-cache` via `scripts/fetch-{rootfs,ghostty,virglrenderer}`, runs `cargo ndk -t arm64-v8a --platform 30 clippy --release -p appine-android -p appine-kernel -- -D warnings` (`CARGO_TARGET_DIR=target/android`), runs `./gradlew assembleDebug lintDebug --console=plain`, and uploads `appine-debug-apk`.
+- `ci.yml` (`ubuntu-24.04-arm`, `concurrency` cancel-in-progress) installs `rust-toolchain.toml`, `llvm`, and `musl-tools`, restores `Swatinem/rust-cache@v2`, runs `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` (plus `cargo fmt --check` and `cargo clippy --target-dir target --all-targets --locked -- -D warnings` on `tests/wlcs/integration/Cargo.toml`), restores/populates `target/rootfs` via `scripts/fetch-rootfs`, sets `net.ipv4.ping_group_range="0 2147483647"`, and runs `cargo test --workspace` with `APPINE_REQUIRE_ROOTFS=1` and `APPINE_REQUIRE_MUSL=1`.
+- `android.yml` (`ubuntu-24.04` x86_64 for `aapt2`, `concurrency` cancel-in-progress) installs `rust-toolchain.toml` + `aarch64-linux-android`, `Swatinem/rust-cache@v2`, unpinned `cargo install cargo-ndk --locked`, Temurin 21 + Gradle cache, NDK `29.0.14206865` + SDK `cmake;3.22.1`, sha256-verified Zig `0.17.0`, caches `target/{rootfs,ghostty,virglrenderer}` separately after `rust-cache` via `scripts/fetch-{rootfs,ghostty,virglrenderer}`, runs `hosts/android/gpu/tests/run` both normally and with `CFLAGS='-O1 -g -fsanitize=address,undefined'` (Venus dma-buf translation tests, the switch-off decoder against the base build's, and `worker_test` for the worker's blob flags and `GPU_IMPORT`, host `cc`), runs `cargo ndk -t arm64-v8a --platform 30 clippy --release -p appine-android -p appine-kernel -- -D warnings` (`CARGO_TARGET_DIR=target/android`), runs `./gradlew testDebugUnitTest assembleDebug lintDebug --console=plain`, and uploads `appine-debug-apk`.
 - `full.yml` (`changed` gate on `ubuntu-24.04` checking `< 90000` s `develop` commit age for `0 18 * * *` cron, always `true` on `master` push or `workflow_dispatch`, no `concurrency` or `timeout-minutes`) fans out to `ubuntu-24.04-arm` `build` (split `restore`/`save` caches for `scripts/build-starnix-tests` and `scripts/build-gvisor-tests`, builds release `appine-run`, uploads 7-day `overwrite: true` artifact), `checks` (network `--test rootfs`, cached `target/wayland-apps` `wayland_apps` E2E, 3-seed `APPINE_WAYLAND_FUZZ_STEPS=20000` fuzzing, cached `target/wlcs` + `scripts/wlcs`, 200k-iteration `appine-lockstep`, `CC=clang CARGO_TARGET_DIR=target/clang` engine/lockstep tests), and 10 single-lane `difftest` shards (`gvisor-process`, `gvisor`, `gvisor-fs-devices`, `gvisor-inet`, `gvisor-unix-address`, `gvisor-unix-pairs`, `gvisor-slow`, `starnix`, `core-1`, `core-2` via `LC_ALL=C` parity, downloading + `chmod +x`ing `appine-run`, opening `ping_group_range`, sampling `vmstat -t 10`, running `scripts/difftest -R`, uploading `difftest-<shard>-attempt-<run_attempt>` on `always()`).
 - Excluded from CI: `scripts/ltp`, `scripts/survey`, Android instrumentation (no KVM), Tier 0 difftest, multi-lane `-j` difftest, `appine-bench`, `scripts/bench-proot`, and `tests/crash`.
 
@@ -82,10 +82,12 @@ Outside the module: host CLI (`appine-run`), cargo integration tests, and guest 
 job (30-minute limit, pinned Rust, fetched rootfs, `APPINE_REQUIRE_ROOTFS=1`, six both-tier
 cases) and an `ubuntu-24.04` release job (60-minute limit) that depends on it. Gradle runs
 `assembleRelease lintRelease testDebugUnitTest compileDebugAndroidTestKotlin`; PKCS12
-secrets sign the 16 KiB-aligned APK. The source-driven version, storage-last GUI JNI ABI,
-public Android audio/EGL/GLES dependencies, assets and certificate are checked by
+secrets sign the 16 KiB-aligned APK. The source-driven version, storage-last JNI ABI with
+GPU dma-buf, public Android audio/EGL/GLES dependencies, assets and certificate are checked by
 `verify_appine_release.py`. Artifacts contain APK/checksum, `SOURCE_SHA`, mapping and
 verification; this workflow uploads artifacts rather than publishing a release.
+Both ARM64 libraries must be stored at 16 KiB-aligned ZIP offsets; the native guest helper
+must also be a 16 KiB-aligned static PIE without an interpreter, dependencies or dynamic relocations.
 
 ## Dependencies (inbound / outbound)
 
@@ -95,7 +97,7 @@ verification; this workflow uploads artifacts rather than publishing a release.
 
 ### Outbound
 
-- Internal modules: `harness/cli` (`appine-run`, `wayland_apps`, `rootfs.rs` gates), `harness/diff` (`scripts/difftest`, `tests/diff/`, Starnix/gVisor builders), `wayland` (`appine-wayland` `Compositor`/`GLOBALS` for `tests/wlcs/integration/` and extended fuzz), `android/setup` (`scripts/fetch-rootfs`), `android/build` (`scripts/fetch-{ghostty,virglrenderer}`, Gradle build tasks), `android/native` (`hosts/android/gpu/probe.{c,h}`), `engine` (`tests/lockstep`, `clang` build), `kernel/signal` (`stub.rs` log format), `kernel/bug` (`appine: internal error` format), and `kernel/exec` (`APPINE_DBT_REGS` in `loader.rs`).
+- Internal modules: `harness/cli` (`appine-run`, `wayland_apps`, `rootfs.rs` gates), `harness/diff` (`scripts/difftest`, `tests/diff/`, Starnix/gVisor builders), `wayland` (`appine-wayland` `Compositor`/`GLOBALS` for `tests/wlcs/integration/` and extended fuzz), `android/setup` (`scripts/fetch-rootfs`), `android/build` (`scripts/fetch-{ghostty,virglrenderer}`, Gradle build tasks), `android/gpu` (`hosts/android/gpu/probe.{c,h}`), `engine` (`tests/lockstep`, `clang` build), `kernel/signal` (`stub.rs` log format), `kernel/bug` (`appine: internal error` format), and `kernel/exec` (`APPINE_DBT_REGS` in `loader.rs`).
 - External tools and infra: Docker (`linux/arm64`, daemon proxy, `alpine:3.24`, `alpine:3.24.3`, `debian:trixie-slim`, `appine-difftest:latest`), `musl-tools`, `llvm`/`clang`, `dmsetup`/`dm-flakey`/`losetup`/`mkfs.ext4`, GitHub Actions (`ubuntu-24.04`, `ubuntu-24.04-arm`), `canonical/wlcs` v1.8.1, LTP `20260930`, Android NDK `29.0.14206865` + SDK CMake `3.22.1`, `ziglang.org` `0.17.0`, and `crates.io` (`cargo-ndk`).
 
 ## Invariants and gotchas

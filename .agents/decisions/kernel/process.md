@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/process"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D13 were seeded by hand from the retired design
+> Last distilled: 2026-12-22 (HEAD = 61dc0202). D1–D13 were seeded by hand from the retired design
 > doc §6 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -228,6 +228,14 @@
 - **Tradeoffs**: Adds one relaxed atomic load of `EVICTABLE_INODES` on descriptor and VMA drops plus a thread-local check when evictable inodes exist.
 - **Watch out**: Any future path releasing a store inode reference outside `OpenFile::drop`, `Opened::drop`, `Mm::munmap`, `Mm::drop`, or `unsharing.remove` must call `note_inode_released` so unlinked tmpfs eviction is not delayed until another release or `statfs`/remount.
 - **Source**: 363206a6
+
+### D101: `Task::last_ro_regular_fd` stores a per-thread `(fd, ino)` hint for glibc canonical library reservations
+
+- **What**: Add `Task::last_ro_regular_fd: Cell<Option<(i32, u64)>>` directly on `Task` (initialized to `None` in `Task::new`) so `syscall::mem::mmap` can `.take()` the thread's most recent read-only regular open hint without modifying `TaskState` construction sites.
+- **Why**: Matching glibc's anonymous `fd = -1` library reservation to the just-opened shared object requires O(1) per-thread state isolated from concurrent threads' file opens.
+- **Tradeoffs**: Storing a single `(fd, ino)` slot per thread avoids heap allocation and refcount overhead at the cost of not covering hypothetical nested library opens.
+- **Watch out**: Because the hint holds no strong `FileRef`, `syscall/mem.rs` must re-fetch `fd` from `cx.fds()` and re-verify `ino` plus regular, readable, non-tmpfs, and non-noexec invariants before reading ELF metadata.
+- **Source**: 06556564
 
 ## Superseded
 

@@ -1,5 +1,5 @@
-//! Per-interface protocol request generators for Layer B [`FuzzClient`] across all 11 globals
-//! and all 33 `ObjectKind`s.
+//! Per-interface protocol request generators for Layer B [`FuzzClient`] across every advertised
+//! global and every `ObjectKind`.
 
 use std::os::fd::AsRawFd;
 
@@ -8,13 +8,19 @@ use appine_wayland::protocol::{
     GLOBALS, WL_DISPLAY_ID, wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager,
     wl_data_offer, wl_data_source, wl_display, wl_keyboard, wl_output, wl_pointer, wl_region,
     wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
-    wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
-    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3,
-    zwp_text_input_v3, zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+    wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_presentation,
+    wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_popup, xdg_positioner,
+    xdg_surface, xdg_toplevel, xdg_wm_base, zwp_confined_pointer_v1, zwp_linux_buffer_params_v1,
+    zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, zwp_locked_pointer_v1,
+    zwp_pointer_constraints_v1, zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+    zwp_text_input_manager_v3, zwp_text_input_v3, zxdg_decoration_manager_v1,
+    zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::Fixed;
 
-use crate::harness::{ftruncate_fd, make_fuzz_host_fd, make_memfd, wl_msg};
+use appine_wayland::dmabuf::{DRM_FORMAT_MOD_INVALID, FORMATS};
+
+use crate::harness::{ftruncate_fd, make_fuzz_dmabuf, make_fuzz_host_fd, make_memfd, wl_msg};
 use crate::prng::Rng;
 use crate::stateful_fuzz::{FuzzClient, TrackedPool};
 
@@ -28,7 +34,8 @@ impl FuzzClient {
             self.stalled_reader = !self.stalled_reader;
         }
 
-        match rng.gen_usize(28) {
+        // Without the dma-buf global the draws are exactly those of a compositor without it.
+        match rng.gen_usize(if self.dmabuf { 35 } else { 31 }) {
             0 => self.act_display_or_registry(rng),
             1 => self.act_compositor(rng),
             2..=5 => self.act_surface(rng),
@@ -47,7 +54,145 @@ impl FuzzClient {
             24 => self.act_data_device(rng),
             25 => self.act_text_input(rng),
             26 => self.act_surface_id_reuse_adversarial(rng),
-            _ => self.act_region_subtract_storm(rng),
+            27 => self.act_single_pixel_buffer(rng),
+            28 => self.act_presentation(rng),
+            29 => self.act_pointer_constraints(rng),
+            30 => self.act_region_subtract_storm(rng),
+            _ => self.act_dmabuf(rng),
+        }
+    }
+
+    /// A valid dma-buf `wl_buffer` of `w` by `h` (refused by the fuzz platform when `w` is odd);
+    /// the client's id for `create_immed`, none for `create` (the server picks it).
+    pub(crate) fn create_dmabuf_buffer(
+        &mut self,
+        dmabuf: u32,
+        w: i32,
+        h: i32,
+        format: u32,
+        immed: bool,
+        rng: &mut Rng,
+    ) -> Option<u32> {
+        let params = self.create_u32(dmabuf, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS, rng);
+        let d = make_fuzz_dmabuf((w * h * 4) as usize, !rng.chance(1, 6), rng.next_u8());
+        self.send_enc_clean(wl_msg!(params, zwp_linux_buffer_params_v1::REQ_ADD; fd(HostFd::DmaBuf(d)), u32(0), u32(0), u32(w as u32 * 4), u32(0), u32(0)));
+        let bid = immed.then(|| self.alloc_id(rng));
+        match bid {
+            Some(bid) => self.send_enc_clean(wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED; u32(bid), i32(w), i32(h), u32(format), u32(0))),
+            None => self.send_enc_clean(wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE; i32(w), i32(h), u32(format), u32(0))),
+        }
+        self.send0(params, zwp_linux_buffer_params_v1::REQ_DESTROY, rng);
+        bid
+    }
+
+    /// `zwp_linux_dmabuf_v1` params, plane adds of guest dma-bufs or other fds, creates, and
+    /// feedback, mostly valid; created buffers join the ones surfaces attach.
+    fn act_dmabuf(&mut self, rng: &mut Rng) {
+        let Some(&(dmabuf, ver)) = rng.choose(&self.obj.dmabufs) else {
+            return;
+        };
+        let can_immed = ver >= zwp_linux_dmabuf_v1::CREATE_IMMED_SINCE_VERSION;
+        match rng.gen_usize(8) {
+            0 | 1 if self.obj.buffers.len() < 16 => {
+                let w = rng.pick(&[2i32, 3, 4, 16, 32, 64]);
+                let h = rng.pick(&[1i32, 4, 16, 32]);
+                let format = rng.pick(&FORMATS);
+                let immed = can_immed && rng.chance(3, 4);
+                if let Some(bid) = self.create_dmabuf_buffer(dmabuf, w, h, format, immed, rng) {
+                    self.obj.buffers.push(bid);
+                }
+            }
+            2 if self.obj.dmabuf_params.len() < 8 => {
+                let id = self.create_u32(dmabuf, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS, rng);
+                self.obj.dmabuf_params.push(id);
+            }
+            3 | 4 => {
+                let Some(params) = self.pick_or_bad(rng, &self.obj.dmabuf_params) else {
+                    return;
+                };
+                let (w, h) = (
+                    rng.pick(&[1u32, 4, 16, 32, 64]),
+                    rng.pick(&[1u32, 4, 16, 32]),
+                );
+                let size = (w * 4 * h) as usize + if rng.gen_bool() { 0 } else { 4096 };
+                let fd = if rng.chance(1, 8) {
+                    make_fuzz_host_fd(rng.gen_usize(6))
+                } else {
+                    HostFd::DmaBuf(make_fuzz_dmabuf(size, !rng.chance(1, 6), rng.next_u8()))
+                };
+                let (plane, offset, stride, modifier) = if rng.chance(1, 10) {
+                    (
+                        rng.boundary_u32() % 5,
+                        rng.boundary_u32(),
+                        rng.boundary_u32(),
+                        rng.pick(&[0u64, DRM_FORMAT_MOD_INVALID, u64::MAX]),
+                    )
+                } else {
+                    (0, 0, w * 4, 0)
+                };
+                self.send_enc(
+                    wl_msg!(params, zwp_linux_buffer_params_v1::REQ_ADD; fd(fd), u32(plane), u32(offset), u32(stride), u32((modifier >> 32) as u32), u32(modifier as u32)),
+                    rng,
+                );
+                if rng.gen_bool() {
+                    let format = if rng.chance(1, 10) {
+                        rng.boundary_u32()
+                    } else {
+                        rng.pick(&FORMATS)
+                    };
+                    let (cw, ch) = if rng.chance(1, 10) {
+                        (rng.boundary_i32(), rng.boundary_i32())
+                    } else {
+                        (w as i32, h as i32)
+                    };
+                    let flags = if rng.chance(1, 10) { 1 } else { 0 };
+                    let use_immed =
+                        (can_immed && rng.gen_bool()) || (!can_immed && rng.chance(1, 20));
+                    if use_immed {
+                        let bid = self.alloc_id(rng);
+                        self.send_enc(
+                            wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED; u32(bid), i32(cw), i32(ch), u32(format), u32(flags)),
+                            rng,
+                        );
+                        if self.obj.buffers.len() < 16 {
+                            self.obj.buffers.push(bid);
+                        }
+                    } else {
+                        self.send_enc(
+                            wl_msg!(params, zwp_linux_buffer_params_v1::REQ_CREATE; i32(cw), i32(ch), u32(format), u32(flags)),
+                            rng,
+                        );
+                    }
+                }
+            }
+            5 if !self.obj.dmabuf_params.is_empty() => {
+                let idx = rng.gen_usize(self.obj.dmabuf_params.len());
+                let id = self.obj.dmabuf_params.remove(idx);
+                self.send0(id, zwp_linux_buffer_params_v1::REQ_DESTROY, rng);
+            }
+            6 if self.obj.dmabuf_feedbacks.len() < 4 && (ver >= 4 || rng.chance(1, 20)) => {
+                let id = if let Some(&sid) = rng.choose(&self.obj.surfaces)
+                    && rng.gen_bool()
+                {
+                    self.create_u32_arg(
+                        dmabuf,
+                        zwp_linux_dmabuf_v1::REQ_GET_SURFACE_FEEDBACK,
+                        sid,
+                        rng,
+                    )
+                } else {
+                    self.create_u32(dmabuf, zwp_linux_dmabuf_v1::REQ_GET_DEFAULT_FEEDBACK, rng)
+                };
+                self.obj.dmabuf_feedbacks.push(id);
+            }
+            _ => {
+                if let Some(id) = self.obj.dmabuf_feedbacks.pop() {
+                    self.send0(id, zwp_linux_dmabuf_feedback_v1::REQ_DESTROY, rng);
+                } else if rng.chance(1, 20) {
+                    self.send0(dmabuf, zwp_linux_dmabuf_v1::REQ_DESTROY, rng);
+                    self.obj.dmabufs.retain(|&(x, _)| x != dmabuf);
+                }
+            }
         }
     }
 
@@ -920,6 +1065,140 @@ impl FuzzClient {
         self.send_enc_clean(wl_msg!(comp_id, wl_compositor::REQ_CREATE_SURFACE; u32(old_sid)));
         self.obj.surfaces.push(old_sid);
         self.freed_ids.retain(|&x| x != old_sid);
+    }
+
+    /// Creates `wp_single_pixel_buffer_manager_v1` buffers with boundary channel values (tracked
+    /// with the shm `wl_buffer`s so surface actions attach them), and occasionally destroys the
+    /// manager.
+    fn act_single_pixel_buffer(&mut self, rng: &mut Rng) {
+        let Some(&mgr) = rng.choose(&self.obj.single_pixel_mgrs) else {
+            return;
+        };
+        if rng.chance(1, 12) {
+            self.send0(mgr, wp_single_pixel_buffer_manager_v1::REQ_DESTROY, rng);
+            self.obj.single_pixel_mgrs.retain(|&x| x != mgr);
+            return;
+        }
+        let id = self.alloc_id(rng);
+        let [r, g, b, a] = std::array::from_fn(|_| rng.boundary_u32());
+        self.send_enc(
+            wl_msg!(mgr, wp_single_pixel_buffer_manager_v1::REQ_CREATE_U32_RGBA_BUFFER; u32(id), u32(r), u32(g), u32(b), u32(a)),
+            rng,
+        );
+        if self.obj.buffers.len() < 16 {
+            self.obj.buffers.push(id);
+        }
+    }
+
+    /// Requests `wp_presentation_feedback` for (possibly bogus) surfaces, optionally committing
+    /// so feedback reaches the committed queue, and occasionally destroys the global object.
+    fn act_presentation(&mut self, rng: &mut Rng) {
+        let Some(&pres) = rng.choose(&self.obj.presentations) else {
+            return;
+        };
+        if rng.chance(1, 12) {
+            self.send0(pres, wp_presentation::REQ_DESTROY, rng);
+            self.obj.presentations.retain(|&x| x != pres);
+            return;
+        }
+        let Some(surf) = self.pick_or_bad(rng, &self.obj.surfaces) else {
+            return;
+        };
+        for _ in 0..rng.gen_usize(3) + 1 {
+            let fb = self.alloc_id(rng);
+            self.send_u32_2(pres, wp_presentation::REQ_FEEDBACK, surf, fb, rng);
+        }
+        if rng.chance(2, 3) {
+            self.send0(surf, wl_surface::REQ_COMMIT, rng);
+        }
+    }
+
+    /// Locks or confines the pointer to (possibly bogus) surfaces with boundary regions and
+    /// lifetimes, updates or destroys constraints, and creates or destroys relative pointers; host
+    /// pointer operations then drive activation, confinement, and relative motion.
+    fn act_pointer_constraints(&mut self, rng: &mut Rng) {
+        match rng.gen_usize(5) {
+            0 if self.obj.constraints.len() < 8 => {
+                let (Some(&mgr), Some(surf), Some(ptr)) = (
+                    rng.choose(&self.obj.constraint_mgrs),
+                    self.pick_or_bad(rng, &self.obj.surfaces),
+                    self.pick_or_bad(rng, &self.obj.pointers),
+                ) else {
+                    return;
+                };
+                let region = if rng.gen_bool() {
+                    0
+                } else {
+                    self.pick_or_bad(rng, &self.obj.regions).unwrap_or(0)
+                };
+                let lifetime = if rng.chance(1, 10) {
+                    rng.boundary_u32()
+                } else {
+                    rng.pick(&[
+                        zwp_pointer_constraints_v1::LIFETIME_ONESHOT,
+                        zwp_pointer_constraints_v1::LIFETIME_PERSISTENT,
+                    ])
+                };
+                let lock = rng.gen_bool();
+                let op = if lock {
+                    zwp_pointer_constraints_v1::REQ_LOCK_POINTER
+                } else {
+                    zwp_pointer_constraints_v1::REQ_CONFINE_POINTER
+                };
+                let id = self.alloc_id(rng);
+                self.send_enc(
+                    wl_msg!(mgr, op; u32(id), u32(surf), u32(ptr), u32(region), u32(lifetime)),
+                    rng,
+                );
+                self.obj.constraints.push((id, lock));
+            }
+            1 => {
+                let Some(&(id, lock)) = rng.choose(&self.obj.constraints) else {
+                    return;
+                };
+                if lock && rng.gen_bool() {
+                    let (x, y) = (Fixed(rng.boundary_i32()), Fixed(rng.boundary_i32()));
+                    self.send_enc(
+                        wl_msg!(id, zwp_locked_pointer_v1::REQ_SET_CURSOR_POSITION_HINT; fixed(x), fixed(y)),
+                        rng,
+                    );
+                } else {
+                    let region = self.pick_or_bad(rng, &self.obj.regions).unwrap_or(0);
+                    let op = if lock {
+                        zwp_locked_pointer_v1::REQ_SET_REGION
+                    } else {
+                        zwp_confined_pointer_v1::REQ_SET_REGION
+                    };
+                    self.send_u32(id, op, region, rng);
+                }
+            }
+            2 if !self.obj.constraints.is_empty() => {
+                let idx = rng.gen_usize(self.obj.constraints.len());
+                let (id, _) = self.obj.constraints.remove(idx);
+                self.send0(id, zwp_locked_pointer_v1::REQ_DESTROY, rng);
+            }
+            3 if self.obj.relative_pointers.len() < 4 => {
+                if let (Some(&mgr), Some(ptr)) = (
+                    rng.choose(&self.obj.relative_pointer_mgrs),
+                    self.pick_or_bad(rng, &self.obj.pointers),
+                ) {
+                    let id = self.create_u32_arg(
+                        mgr,
+                        zwp_relative_pointer_manager_v1::REQ_GET_RELATIVE_POINTER,
+                        ptr,
+                        rng,
+                    );
+                    self.obj.relative_pointers.push(id);
+                }
+            }
+            _ => {
+                if !self.obj.relative_pointers.is_empty() {
+                    let idx = rng.gen_usize(self.obj.relative_pointers.len());
+                    let id = self.obj.relative_pointers.remove(idx);
+                    self.send0(id, zwp_relative_pointer_v1::REQ_DESTROY, rng);
+                }
+            }
+        }
     }
 
     /// Repeatedly subtracts small rects from a `wl_region` to stress `MAX_REGION_RECTS`.

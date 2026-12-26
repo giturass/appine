@@ -255,6 +255,23 @@ const MAX_HANDLE_SZ: u32 = 128;
 const AT_HANDLE_MNT_ID_UNIQUE: u32 = 1;
 const AT_HANDLE_FID: u32 = 0x200;
 
+fn install_opened_fd(cx: &Cx<'_>, file: FileRef, cloexec: bool) -> Result<u64, Errno> {
+    let ro_regular_ino = {
+        let f = file.borrow();
+        (!f.pseudo && f.readable() && !f.writable())
+            .then_some(&f.kind)
+            .and_then(|kind| match kind {
+                FileKind::Regular { ino, .. } => Some(*ino),
+                _ => None,
+            })
+    };
+    let fd = cx.install_fd(file, cloexec)?;
+    if let Some(ino) = ro_regular_ino {
+        cx.task.last_ro_regular_fd.set(Some((fd, ino)));
+    }
+    Ok(fd as u64)
+}
+
 pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u32) -> SysResult {
     // Legacy open ignores creation flags when O_PATH is set.
     if flags & oflags::O_PATH == 0 {
@@ -262,8 +279,7 @@ pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u
     }
     let path = read_path(cx, path)?;
     let file = open_path(cx, dirfd, &path, flags, perm)?;
-    cx.install_fd(file, flags & oflags::O_CLOEXEC != 0)
-        .map(|fd| fd as u64)
+    install_opened_fd(cx, file, flags & oflags::O_CLOEXEC != 0)
 }
 
 fn validate_create_flags(flags: u32) -> Result<(), Errno> {
@@ -357,8 +373,7 @@ pub(super) fn openat2(cx: &mut Cx<'_>, dirfd: i32, path: u64, how: u64, size: us
     let path = read_path(cx, path)?;
     let flags = flags as u32;
     let file = open_path_with(cx, dirfd, &path, flags, mode as u32, res)?;
-    cx.install_fd(file, flags & oflags::O_CLOEXEC != 0)
-        .map(|fd| fd as u64)
+    install_opened_fd(cx, file, flags & oflags::O_CLOEXEC != 0)
 }
 
 /// The kernel creates a file itself (core dump): relative to the current directory, EEXIST when
@@ -1847,10 +1862,17 @@ pub(super) fn open_char_device(
             ino,
             file: super::audio::open_control(cx)?,
         },
-        dev::ALSA_PCM_PLAYBACK_RDEV => FileKind::AlsaPcm {
-            ino,
-            file: super::audio::open_pcm_playback(cx, flags & oflags::O_NONBLOCK != 0)?,
-        },
+        dev::ALSA_PCM_PLAYBACK_RDEV | dev::ALSA_PCM_CAPTURE_RDEV => {
+            let direction = if dev_num == dev::ALSA_PCM_CAPTURE_RDEV {
+                crate::audio::Direction::Capture
+            } else {
+                crate::audio::Direction::Playback
+            };
+            FileKind::AlsaPcm {
+                ino,
+                file: super::audio::open_pcm(cx, direction, flags & oflags::O_NONBLOCK != 0)?,
+            }
+        }
         dev::ALSA_TIMER_RDEV => FileKind::AlsaTimer {
             ino,
             file: super::audio::open_timer(cx)?,
@@ -2964,6 +2986,25 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
     if let Some(p) = pidfd {
         return super::ns::pidfd_ioctl(cx, &p, request, arg);
     }
+    let dmabuf = match &file.borrow().kind {
+        FileKind::DmaBuf(d) => Some(d.clone()),
+        _ => None,
+    };
+    if let Some(d) = dmabuf {
+        return super::gpu::dmabuf_ioctl(cx, &d, request, arg);
+    }
+    // A GPU fence is a sync file to Mesa only with the dma-buf switch on (it checks each one it
+    // imports); without it the ABI is as before.
+    if request == super::gpu::SYNC_IOC_FILE_INFO && cx.kr().gpu.as_ref().is_some_and(|g| g.dmabuf())
+    {
+        let fence = match &file.borrow().kind {
+            FileKind::GpuFence(fence) => Some(std::os::fd::AsRawFd::as_raw_fd(fence)),
+            _ => None,
+        };
+        if let Some(fence) = fence {
+            return super::gpu::fence_info(cx, fence, arg);
+        }
+    }
     let ns = match &file.borrow().kind {
         FileKind::Proc {
             mnt,
@@ -3254,7 +3295,7 @@ enum IoPath {
     FuseDev,
     /// Virtual ALSA control device (`/dev/snd/controlC0`): reads queued `snd_ctl_event` records.
     AlsaControl(Rc<super::AlsaControlFile>),
-    /// Virtual ALSA playback PCM (`/dev/snd/pcmC0D0p`): writes interleaved PCM frames.
+    /// Virtual ALSA PCM (`/dev/snd/pcmC0D0p` / `pcmC0D0c`): writes or reads interleaved frames.
     AlsaPcm(Rc<super::AlsaPcmFile>),
     /// Virtual ALSA global system timer (`/dev/snd/timer`): reads timer ticks.
     AlsaTimer(Rc<super::AlsaTimerFile>),
@@ -5933,7 +5974,7 @@ fn read_bytes_inner(
             Ok(message.len())
         }
         IoPath::AlsaControl(ctl) => super::audio::control_read(cx, &ctl, nonblock, buf),
-        IoPath::AlsaPcm(_) => Err(Errno::EINVAL),
+        IoPath::AlsaPcm(pcm) => super::audio::pcm_read_slice(cx, &pcm, nonblock, buf),
         IoPath::AlsaTimer(timer) => super::audio::timer_read(cx, &timer, nonblock, buf),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;
@@ -6288,7 +6329,11 @@ fn local_read(f: &mut OpenFile, buf: &mut [u8], offset: Option<u64>) -> Result<u
         }
         FileKind::Directory { .. } => return Err(Errno::EISDIR),
         FileKind::FsContext(ctx) => return ctx.borrow_mut().read_log(buf),
-        FileKind::Epoll(_) | FileKind::Pidfd(_) | FileKind::SeccompNotify(_) | FileKind::Bpf(_) => {
+        FileKind::Epoll(_)
+        | FileKind::Pidfd(_)
+        | FileKind::SeccompNotify(_)
+        | FileKind::Bpf(_)
+        | FileKind::DmaBuf(_) => {
             return Err(Errno::EINVAL);
         }
         _ => return Err(Errno::EBADF),
@@ -6881,7 +6926,8 @@ fn local_write(
         | FileKind::MessageQueue(_)
         | FileKind::SeccompNotify(_)
         | FileKind::FsContext(_)
-        | FileKind::Bpf(_) => Err(Errno::EINVAL),
+        | FileKind::Bpf(_)
+        | FileKind::DmaBuf(_) => Err(Errno::EINVAL),
         _ => Err(Errno::EBADF),
     }
 }
@@ -7760,6 +7806,17 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         FileKind::Device {
             block: Some(open), ..
         } => return super::loopdev::seek(&open.dev, pos, offset, whence),
+        // `dma_buf_llseek`: only `(0, SEEK_END)` and `(0, SEEK_SET)` are allowed, updating `f_pos`
+        // via `vfs_setpos`.
+        FileKind::DmaBuf(d) => {
+            let new = match (whence, offset) {
+                (SEEK_END, 0) => d.size(),
+                (SEEK_SET, 0) => 0,
+                _ => return Err(Errno::EINVAL),
+            };
+            *pos = new;
+            return Ok(new);
+        }
         // As with Linux's /dev/null and the like, seek always succeeds and stays at 0
         FileKind::Render { .. }
         | FileKind::GpuFence(_)
@@ -8846,6 +8903,17 @@ fn file_stat_attrs(
         | FileKind::GpuFence(_)
         | FileKind::FsContext(_)
         | FileKind::Bpf(_) => Ok(anon(1, 0o600, 0, ANON_DEV)),
+        // The dma-buf filesystem's inode: its own number, the buffer's size
+        FileKind::DmaBuf(d) => {
+            let st = Stat {
+                ino: d.ino(),
+                mode: 0o600,
+                nlink: 1,
+                size: d.size(),
+                ..Stat::default()
+            };
+            Ok(encode_stat(&st, ANON_DEV))
+        }
         // The device number is that of the mqueue filesystem of the queue's IPC namespace
         FileKind::MessageQueue(q) => {
             let q = q.borrow();
@@ -9021,6 +9089,7 @@ pub(crate) fn dev_ino(f: &OpenFile) -> (u64, u64) {
             (t.fs, pseudo::ino_of(&PseudoNode::Pts(t.fs, t.index)))
         }
         (_, Some(Node::Pseudo(_, p))) => (pseudo::fs_of(&p).dev(), pseudo::ino_of(&p)),
+        (FileKind::DmaBuf(d), _) => (ANON_DEV, d.ino()),
         _ => (ANON_DEV, 1),
     }
 }
@@ -11305,21 +11374,58 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
     } else {
         len
     };
-    let result = if len == 0 {
-        appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
-    } else if tmpfs.is_some() && !zero {
-        // Reserve guest quota while leaving host holes sparse. On ext4, readahead into an
-        // unwritten extent can make SEEK_DATA and overlay copy-up see an untouched page.
-        if !keep && end > size {
-            host.set_len(end).map_err(host_errno)?;
-        }
-        appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+    let can_unlock = mode == 0
+        && tmpfs.is_none()
+        && len >= IO_CHUNK as u64
+        && logical.is_none()
+        && !cx.kr().seals.contains_key(&ino);
+    let cloned_host = if can_unlock {
+        host.try_clone().ok()
     } else {
-        appine_hal::fallocate(fd, mode as i32, offset, len)
+        None
     };
+    let (result, unlocked) = if let Some(cloned) = cloned_host {
+        drop(f);
+        drop(vfs);
+        let res = cx.unlocked(move || {
+            appine_hal::fallocate(std::os::fd::AsRawFd::as_raw_fd(&cloned), 0, offset, len)
+        });
+        (res, true)
+    } else {
+        let res = if len == 0 {
+            appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+        } else if tmpfs.is_some() && !zero {
+            // Reserve guest quota while leaving host holes sparse. On ext4, readahead into an
+            // unwritten extent can make SEEK_DATA and overlay copy-up see an untouched page.
+            if !keep && end > size {
+                host.set_len(end).map_err(host_errno)?;
+            }
+            appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+        } else {
+            appine_hal::fallocate(fd, mode as i32, offset, len)
+        };
+        drop(f);
+        drop(vfs);
+        (res, false)
+    };
+    let f = file.borrow();
+    let FileKind::Regular {
+        ino, file: host, ..
+    } = &f.kind
+    else {
+        unreachable!("checked Regular above");
+    };
+    let ino = *ino;
+    let vfs = cx.vfs()?;
     match result {
         Ok(()) => {}
         Err(e) if e == Errno::EOPNOTSUPP.0 => {
+            if unlocked {
+                // Re-validate flags, RLIMIT_FSIZE, and seals after releasing the BKL.
+                reject_flags(file_inode_flags(cx, &f)?, forbidden)?;
+                check_fsize(cx, end)?;
+                check_seals(cx, &f, false, |s| s.max(end))?;
+            }
             if zero {
                 let zeros = vec![0u8; IO_CHUNK];
                 let mut pos = offset;
@@ -11329,7 +11435,13 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
                     pos += n as u64;
                 }
             }
-            if !keep && end > size {
+            let cur_size = if unlocked {
+                let cur_host_size = host.metadata().map_err(host_errno)?.len();
+                cur_host_size.max(vfs.memfd_size(ino).unwrap_or(0))
+            } else {
+                size
+            };
+            if !keep && end > cur_size {
                 host.set_len(end).map_err(host_errno)?;
             }
         }

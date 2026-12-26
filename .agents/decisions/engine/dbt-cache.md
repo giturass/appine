@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-cache"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-22 (HEAD = 61dc0202)
 >
 > Decisions on engine/dbt-cache made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D23–D25, D29, D31–D37, D39–D40, and the cache/disk parts of D9, D10, D12, D27, D38, and D41.
 
@@ -111,6 +111,22 @@
 - **Tradeoffs**: Packing pure startup blocks into `[0..76 MiB)` of Arena A leaves post-startup Tier 3 blocks near the 126 MiB Arena A->B veneer boundary (`+0.10 ms` p50 in `FULL_ANIM_1`) while keeping private JIT churn out of shared ELF startup budgets.
 - **Watch out**: `batch_new` rejects images whose source span exceeds `2^45` bytes or whose `KEEP_MAX_BLOCKS` exceeds 21-bit indices (`_Static_assert`-enforced), and workloads needing `> 96 MiB` of shared startup host code before quiescence will push tail blocks into Tier 3.
 - **Source**: 0881a88b
+
+### D14: `dbt_invalidate_locked` scopes CodeGroup invalidations by `caller_tag` and `appine_dbt_has_blocks` provides an O(1) emptiness check
+
+- **What**: `dbt_invalidate_locked` accepts `caller_tag`, skips blocks failing `dbt_tag_matches_caller(b->tag, caller_tag)`, bounds large (`>= INVALIDATE_MAX_PAGES`) scans disjoint from `d->shared` (when `!dbt_flush_pending_relaxed(d)`) to `[tagged_block_lo, tagged_block_hi)` via factored `invalidate_block_locked`, and `dbt_disk.c`/`lib.rs` add O(1) `appine_dbt_has_blocks` (`d->table_count > d->blocks_dead || d->flushed_live > 0`) with its `!DBT_SUPPORTED` stub and `DbtSpace::has_blocks()` wrapper.
+- **Why**: Unscoped `dbt_invalidate_locked` compared other CodeGroup members' private blocks against the caller's `mmu`—triggering an O(N^2) cross-process V8 JIT invalidation cascade and 252 MiB flushes—while `appine_dbt_block_count` scanned up to ~500k `flushed_items` entries just to test emptiness.
+- **Tradeoffs**: Adds one FFI/Rust entry point (`appine_dbt_has_blocks` / `DbtSpace::has_blocks`) and assumes one CodeGroup member's `ic ivau` need not invalidate another member's private (`tag != 0`) translation on a `MAP_SHARED` writable page (file-backed `write`/`truncate` still invalidates each `Mm` with its own tag).
+- **Watch out**: Keep `tagged_block_{lo,hi,count}` and `d->flushed_live` maintenance exact so bounded large-range scans never miss private blocks and `has_blocks()` always agrees with `block_count() > 0`.
+- **Source**: a29abb26
+
+### D15: `struct exec_span_view` caches `APPINE_PROT_WRITE` from `dbt_exec_span_at` for zero-extra-walk writable-page detection
+
+- **What**: `dbt_internal.h` adds `bool writable` (`view->host != NULL && (pte & APPINE_PROT_WRITE) != 0`) to `struct exec_span_view` and relocates `exec_span_view`/`dbt_exec_span_at` above `dbt_extend_page1` to share one PTE lookup, while `core/engine/tests/dbt/disk.rs` factors `run_isolated_disk_test` and adds `writable_exec_pages_skip_anon_template_arena`.
+- **Why**: `prepare_block` and `dbt_extend_page1` needed to detect writable guest executable spans without adding a second soft-MMU radix walk beyond `dbt_exec_span_at`.
+- **Tradeoffs**: Widens stack-local `struct exec_span_view` by 1 byte plus padding to carry the PTE write bit alongside `host`.
+- **Watch out**: Any future code populating `struct exec_span_view` outside `EXEC_SPAN_VIEW_INIT` or `dbt_exec_span_at` must keep `writable` synchronized with `host` and `APPINE_PROT_WRITE`.
+- **Source**: d1c3c68a
 
 ## Superseded
 

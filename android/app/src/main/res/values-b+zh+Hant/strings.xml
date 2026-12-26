@@ -259,17 +259,28 @@
 
     <string name="settings_tier">執行模式</string>
     <string name="tier_1">Tier 1：翻譯執行（預設）</string>
+    <string name="tier_2">Tier 2：直接記憶體映射（實驗性，更快）</string>
+    <string name="tier_3">Tier 3：原生執行（實驗性，最快）</string>
     <string name="tier_0">Tier 0：直譯執行（較慢，用於疑難排解）</string>
     <string name="tier_1_summary">翻譯執行 · Tier 1</string>
+    <string name="tier_2_summary">直接記憶體映射 · Tier 2（實驗性）</string>
+    <string name="tier_3_summary">原生執行 · Tier 3（實驗性）</string>
     <string name="tier_0_summary">直譯執行 · Tier 0（較慢）</string>
     <string name="restart_title">重新啟動？</string>
     <string name="restart_message">所有工作階段都會結束，系統將以新的執行模式重新啟動。</string>
+    <string name="tier_2_enable_message">所有工作階段都會結束，系統將開啟實驗性 Tier 2 並重新啟動。支援情況因裝置而異，可能發生異常。</string>
+    <string name="tier_3_enable_message">所有工作階段都會結束，系統將開啟實驗性 Tier 3 並重新啟動。支援情況因裝置而異，可能發生異常。</string>
     <string name="restart">重新啟動</string>
 
     <string name="gpu_summary">實驗性功能，支援情況因裝置而異</string>
     <string name="gpu_unavailable">目前裝置不支援</string>
     <string name="gpu_enable_message">所有工作階段都會結束，系統將開啟實驗性 Vulkan GPU 並重新啟動。支援情況因裝置而異，可能發生異常。</string>
     <string name="gpu_disable_message">所有工作階段都會結束，系統將關閉 Vulkan GPU 並重新啟動。</string>
+
+    <string name="gpu_dmabuf_summary">實驗性功能，直接共享 GPU 緩衝區以加速顯示</string>
+    <string name="gpu_dmabuf_requires_gpu">需要先開啟 Vulkan GPU</string>
+    <string name="gpu_dmabuf_enable_message">所有工作階段都會結束，系統將開啟實驗性 GPU dma-buf 並重新啟動。支援情況因裝置而異，可能發生畫面異常。</string>
+    <string name="gpu_dmabuf_disable_message">所有工作階段都會結束，系統將關閉 GPU dma-buf 並重新啟動。</string>
 
     <string name="settings_gui">圖形顯示</string>
     <string name="gui_summary">實驗性功能，執行 Wayland 應用程式</string>

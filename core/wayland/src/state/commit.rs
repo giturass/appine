@@ -1,16 +1,14 @@
 //! Double-buffered `wl_surface.commit`, synchronized subsurface caching, damage transformation,
 //! and region geometry helpers.
 
-use std::sync::Arc;
-
 use crate::protocol::{wl_shm, wl_surface, wp_viewport, xdg_surface};
 use crate::scene::{FRect, Rect};
-use crate::shm::ShmBuffer;
+use crate::shm::SurfaceBuffer;
 use crate::wire::WireEncoder;
 
 use super::{
-    CompositorEffects, CompositorState, ProtoError, ProtoResult, SubsurfaceOrderOp, SurfacePending,
-    SurfaceRole, SurfaceState, WindowEntry,
+    CompositorEffects, CompositorState, ProtoError, ProtoResult, QueuedPresentationFeedback,
+    SubsurfaceOrderOp, SurfacePending, SurfaceRole, SurfaceState, WindowEntry,
 };
 
 impl CompositorState {
@@ -31,10 +29,13 @@ impl CompositorState {
                 return Ok(());
             };
             let pending = std::mem::take(&mut surf.pending);
-            let superseded = merge_pending(&mut surf.cached, pending);
+            let (superseded_buf, discarded_feedbacks) = merge_pending(&mut surf.cached, pending);
             surf.has_cached = true;
-            if let Some(buf) = superseded {
-                client.emit_buffer_release(buf.release_token());
+            if let Some(buf) = superseded_buf {
+                client.emit_superseded_release(buf.release_token());
+            }
+            for fb_id in discarded_feedbacks {
+                client.send_presentation_feedback(fb_id, None);
             }
             return Ok(());
         }
@@ -154,7 +155,9 @@ impl CompositorState {
             }
         }
 
-        let (was_mapped, now_mapped, children_to_sync, has_frame_cbs, changed_visuals) = {
+        self.commit_seq += 1;
+        let (commit_seq, presenting) = (self.commit_seq, self.presenting);
+        let (was_mapped, now_mapped, children_to_sync, needs_vsync, changed_visuals) = {
             let client = self.client_mut(client_id);
             let Some(surf) = client.surfaces.get_mut(&surface_id) else {
                 return Ok(());
@@ -217,7 +220,10 @@ impl CompositorState {
                 pending.xdg_window_geometry.map(Some),
                 &mut visual_change,
             );
-            let has_frame_cbs = !pending.frame_callbacks.is_empty();
+            // Presentation feedback waits for the host to show this commit, like a frame callback.
+            let has_new_feedbacks = !pending.presentation_feedbacks.is_empty();
+            let needs_vsync =
+                !pending.frame_callbacks.is_empty() || (presenting && has_new_feedbacks);
             surf.committed
                 .frame_callbacks
                 .extend(pending.frame_callbacks);
@@ -303,6 +309,7 @@ impl CompositorState {
                             surf.committed.logical_size,
                             scale,
                             src_buf,
+                            surf.committed.viewport_dst.is_some(),
                             full_buf,
                         );
                         if !mapped.is_empty() {
@@ -324,11 +331,36 @@ impl CompositorState {
                 }
             }
 
+            if visual_change || has_new_feedbacks {
+                for fb in &mut surf.committed.presentation_feedbacks {
+                    if fb.superseded_at.is_none() {
+                        fb.superseded_at = Some(commit_seq);
+                    }
+                }
+            }
+            let discarded_feedbacks = if presenting {
+                surf.committed.presentation_feedbacks.extend(
+                    pending.presentation_feedbacks.into_iter().map(|id| {
+                        QueuedPresentationFeedback {
+                            id,
+                            commit_seq,
+                            superseded_at: None,
+                        }
+                    }),
+                );
+                Vec::new()
+            } else {
+                pending.presentation_feedbacks
+            };
+
             let now_mapped = surf.committed.buffer.is_some();
             let children = surf.direct_subsurfaces();
 
             if let Some(old_buf) = superseded_buffer {
-                client.emit_buffer_release(old_buf.release_token());
+                client.emit_superseded_release(old_buf.release_token());
+            }
+            for fb_id in discarded_feedbacks {
+                client.send_presentation_feedback(fb_id, None);
             }
 
             // Apply pending subsurface position changes on parent commit.
@@ -342,13 +374,7 @@ impl CompositorState {
                 }
             }
 
-            (
-                was_mapped,
-                now_mapped,
-                children,
-                has_frame_cbs,
-                visual_change,
-            )
+            (was_mapped, now_mapped, children, needs_vsync, visual_change)
         };
 
         for child_id in children_to_sync {
@@ -445,7 +471,7 @@ impl CompositorState {
 
         if changed_visuals {
             effects.request_frame = true;
-        } else if has_frame_cbs {
+        } else if needs_vsync {
             effects.request_vsync = true;
         }
         Ok(())
@@ -464,9 +490,18 @@ fn apply_change<T: PartialEq>(dst: &mut T, pending: Option<T>, changed: &mut boo
 }
 
 /// Merges a new pending commit into cached state for a synchronized subsurface, returning any
-/// superseded buffer so the caller can release it immediately.
-fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<Arc<ShmBuffer>> {
+/// superseded buffer and `wp_presentation_feedback` IDs so the caller can release/discard them
+/// immediately.
+fn merge_pending(
+    dst: &mut SurfacePending,
+    src: SurfacePending,
+) -> (Option<SurfaceBuffer>, Vec<u32>) {
     let mut superseded = None;
+    let discarded_feedbacks = if src.has_content_update() {
+        std::mem::take(&mut dst.presentation_feedbacks)
+    } else {
+        Vec::new()
+    };
     if let Some(opt_buf) = src.buffer {
         if let Some(Some(old)) = dst.buffer.replace(opt_buf) {
             superseded = Some(old);
@@ -488,6 +523,8 @@ fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<Arc<Sh
         dst.buffer_transform = src.buffer_transform;
     }
     dst.frame_callbacks.extend(src.frame_callbacks);
+    dst.presentation_feedbacks
+        .extend(src.presentation_feedbacks);
     if src.viewport_src.is_some() {
         dst.viewport_src = src.viewport_src;
     }
@@ -498,7 +535,7 @@ fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<Arc<Sh
         dst.xdg_window_geometry = src.xdg_window_geometry;
     }
     dst.subsurface_order.extend(src.subsurface_order);
-    superseded
+    (superseded, discarded_feedbacks)
 }
 
 fn apply_subsurface_order(parent: &mut SurfaceState, op: SubsurfaceOrderOp, parent_id: u32) {
@@ -543,6 +580,7 @@ fn surface_damage_to_buffer(
     logical_size: (i32, i32),
     scale: i32,
     src_buf: Option<FRect>,
+    has_viewport_dst: bool,
     full_buf: Rect,
 ) -> Rect {
     if r.is_empty() {
@@ -556,7 +594,14 @@ fn surface_damage_to_buffer(
         return Rect::ZERO;
     }
 
-    let mapped = if let Some(src) = src_buf {
+    // Per wp_viewporter, when set_destination is set without set_source, the entire buffer
+    // (regardless of buffer_scale) maps onto logical_size = viewport_dst.
+    let effective_src = src_buf.or_else(|| {
+        has_viewport_dst
+            .then(|| FRect::new(0.0, 0.0, full_buf.width as f64, full_buf.height as f64))
+    });
+
+    let mapped = if let Some(src) = effective_src {
         let lw = logical_size.0.max(1) as f64;
         let lh = logical_size.1.max(1) as f64;
         let bx0 = (src.x + (sx0 as f64 / lw) * src.width).floor() as i32;

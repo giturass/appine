@@ -1,7 +1,10 @@
 package io.github.mthli.appine
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.Configuration
+import android.system.Os
+import android.system.OsConstants
 import androidx.core.content.edit
 
 /** Persisted screen-off policy; the notification remembers the last non-ALWAYS choice. */
@@ -20,6 +23,7 @@ internal object Settings {
     private const val PREFS = "settings"
     private const val KEY_TIER = "tier"
     private const val KEY_GPU = "gpu"
+    private const val KEY_GPU_DMABUF = "gpu_dmabuf"
     private const val KEY_GUI = "gui"
     private const val KEY_DISPLAY_DIRECT_TOUCH = "display_direct_touch"
     private const val KEY_DISPLAY_SCALE = "display_scale"
@@ -49,13 +53,58 @@ internal object Settings {
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /**
-     * The execution tier (see the engine map): 1 is Tier 1 (the default), 0 is the interpreter.
-     * Both debug and release builds use the saved choice, effective at the next kernel start.
-     */
-    fun tier(context: Context): Int = prefs(context).getInt(KEY_TIER, 1)
+    /** Whether this host page size supports Tier 2 (Direct Arena requires 4 KiB host pages). */
+    internal fun tier2SupportedForPageSize(pageSize: Long): Boolean = pageSize == 4096L
 
-    fun setTier(context: Context, value: Int) = prefs(context).edit { putInt(KEY_TIER, value) }
+    /** Whether the current Android device supports Tier 2. */
+    fun isTier2Supported(): Boolean = tier2SupportedForPageSize(Os.sysconf(OsConstants._SC_PAGESIZE))
+
+    private val tier3Supported: Boolean by lazy {
+        try {
+            Native.isNativeSupported()
+        } catch (_: LinkageError) {
+            false
+        }
+    }
+
+    /** Whether the current Android device supports Tier 3 (ARM64 native execution). */
+    fun isTier3Supported(): Boolean = tier3Supported
+
+    internal fun normalizeTier(
+        value: Int,
+        tier2Supported: Boolean,
+        tier3Supported: Boolean = true,
+    ): Int = when (value) {
+        0 -> 0
+        2 -> if (tier2Supported) 2 else 1
+        3 -> if (tier3Supported) 3 else 1
+        else -> 1
+    }
+
+    /**
+     * The execution tier (see the engine map): 1 is Tier 1 (the default), 2 is experimental
+     * Tier 2 (Direct Arena on 4 KiB-page hosts, normalizing to 1 on other page sizes), 3 is
+     * experimental Tier 3 (ARM64 native execution with Tier 1 DBT fallback, normalizing to 1 when
+     * unsupported on the current host), and 0 is the interpreter. Both debug and release builds
+     * use the saved choice, effective at the next kernel start.
+     */
+    fun tier(context: Context): Int = tier(prefs(context), isTier2Supported(), isTier3Supported())
+
+    internal fun tier(
+        prefs: SharedPreferences,
+        tier2Supported: Boolean = true,
+        tier3Supported: Boolean = true,
+    ): Int = normalizeTier(prefs.getInt(KEY_TIER, 1), tier2Supported, tier3Supported)
+
+    fun setTier(context: Context, value: Int) =
+        setTier(prefs(context), value, isTier2Supported(), isTier3Supported())
+
+    internal fun setTier(
+        prefs: SharedPreferences,
+        value: Int,
+        tier2Supported: Boolean = true,
+        tier3Supported: Boolean = true,
+    ) = prefs.edit { putInt(KEY_TIER, normalizeTier(value, tier2Supported, tier3Supported)) }
 
     /**
      * Whether to probe and expose the experimental Vulkan GPU renderer (off by default, effective
@@ -64,6 +113,18 @@ internal object Settings {
     fun gpu(context: Context): Boolean = prefs(context).getBoolean(KEY_GPU, false)
 
     fun setGpu(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GPU, on) }
+
+    /**
+     * Whether to enable experimental GPU dma-buf emulation over AHB and EGL display import
+     * (off by default, effective at the next kernel start when [gpu] is enabled).
+     */
+    fun gpuDmabuf(context: Context): Boolean = gpuDmabuf(prefs(context))
+
+    internal fun gpuDmabuf(prefs: SharedPreferences): Boolean = prefs.getBoolean(KEY_GPU_DMABUF, false)
+
+    fun setGpuDmabuf(context: Context, on: Boolean) = setGpuDmabuf(prefs(context), on)
+
+    internal fun setGpuDmabuf(prefs: SharedPreferences, on: Boolean) = prefs.edit { putBoolean(KEY_GPU_DMABUF, on) }
 
     /**
      * Whether to enable the experimental Wayland graphical display compositor (off by default,

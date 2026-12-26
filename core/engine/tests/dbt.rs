@@ -13519,5 +13519,3424 @@ fn folded_forward_branch_join_preserves_matching_konst_and_affine() {
     appine_engine::trim_dbt_pool();
 }
 
+#[test]
+fn code_group_private_invalidate_preserves_other_members() {
+    let Some(space) = DbtSpace::new(0, DbtRegs::Default) else {
+        return;
+    };
+    let tag1 = space.new_tag().unwrap();
+    let tag2 = space.new_tag().unwrap();
+    const SHARED_CODE: u64 = CODE;
+    const IVAU_CODE: u64 = CODE + 0x40;
+    const PRIV_CODE: u64 = CODE + PAGE_SIZE;
+    space.share(&[DbtSource {
+        start: SHARED_CODE,
+        len: PAGE_SIZE,
+        id: [1, 2, 3, 4, 5],
+    }]);
+
+    let mut g1 = Guest::new();
+    let mut g2 = Guest::new();
+    for g in [&mut g1, &mut g2] {
+        g.code(SHARED_CODE, &[movz_x0(77), SVC]);
+        g.code(IVAU_CODE, &[0xd50b_7521, 0xd503_3b9f, SVC]); // ic ivau, x1; dsb ish; svc #0
+    }
+    g1.code(PRIV_CODE, &[movz_x0(111), SVC]);
+    g2.code(PRIV_CODE, &[movz_x0(222), SVC]);
+
+    let mut dbt1 = Dbt::attach(&space, tag1).unwrap();
+    let mut dbt2 = Dbt::attach(&space, tag2).unwrap();
+
+    let run_pc = |dbt: &mut Dbt, g: &mut Guest, pc: u64| -> u64 {
+        g.cpu.state_mut().pc = pc;
+        run_to_svc(dbt, &mut g.cpu);
+        g.cpu.state().x[0]
+    };
+
+    assert_eq!(run_pc(&mut dbt1, &mut g1, SHARED_CODE), 77);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 77);
+    assert_eq!(run_pc(&mut dbt1, &mut g1, PRIV_CODE), 111);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, PRIV_CODE), 222);
+
+    let m2_blocks_before = dbt2.stats().blocks;
+    let check_m1_priv_update =
+        |dbt1: &mut Dbt,
+         g1: &mut Guest,
+         dbt2: &mut Dbt,
+         g2: &mut Guest,
+         val: u16,
+         invalidate: fn(&mut Dbt, &mut Guest)| {
+            let inv_before = dbt1.stats().invalidated;
+            g1.code(PRIV_CODE, &[movz_x0(val), SVC]);
+            invalidate(dbt1, g1);
+            assert_eq!(dbt1.stats().invalidated, inv_before + 1);
+            assert_eq!(run_pc(dbt1, g1, PRIV_CODE), u64::from(val));
+            assert_eq!(run_pc(dbt2, g2, PRIV_CODE), 222);
+            assert_eq!(dbt2.stats().blocks, m2_blocks_before);
+        };
+
+    // 1. ic ivau (dbt_code_changed) on member 1's private page retires only member 1's block.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 333, |dbt, g| {
+        g.cpu.state_mut().x[1] = PRIV_CODE;
+        g.cpu.state_mut().pc = IVAU_CODE;
+        run_to_svc(dbt, &mut g.cpu);
+    });
+
+    // 2. Small-range appine_dbt_invalidate on member 1's private page preserves member 2.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 444, |dbt, g| {
+        dbt.invalidate(&g.cpu, PRIV_CODE, PAGE_SIZE);
+    });
+
+    // 3. Large (>= INVALIDATE_MAX_PAGES) private-only range invalidation preserves member 2
+    //    and shared blocks while retiring member 1's changed private block.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 555, |dbt, g| {
+        dbt.invalidate(&g.cpu, PRIV_CODE, 300 * PAGE_SIZE);
+    });
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 77);
+    assert_eq!(dbt2.stats().blocks, m2_blocks_before);
+
+    // 4. Invalidating the shared page from member 1 still retires the shared (tag-0) block.
+    let inv_before = dbt1.stats().invalidated;
+    g1.code(SHARED_CODE, &[movz_x0(88), SVC]);
+    g2.code(SHARED_CODE, &[movz_x0(88), SVC]);
+    dbt1.invalidate(&g1.cpu, SHARED_CODE, PAGE_SIZE);
+    assert_eq!(dbt1.stats().invalidated, inv_before + 1);
+    assert_eq!(run_pc(&mut dbt1, &mut g1, SHARED_CODE), 88);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 88);
+    assert_eq!(dbt2.stats().blocks, m2_blocks_before);
+}
+
+#[cfg(target_os = "linux")]
+struct DirectArenaReservation {
+    base: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectArenaReservation {
+    const SIZE: usize = 32 << 30;
+    const GUARD_BYTES: usize = 64 << 10;
+
+    fn reserve() -> Self {
+        const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
+        let candidates = [
+            0x40_0000_0000u64,
+            0x60_0000_0000,
+            0x30_0000_0000,
+            0x20_0000_0000,
+            0x70_0000_0000,
+            0x10_0000_0000,
+        ];
+        for base in candidates {
+            let start = (base - Self::GUARD_BYTES as u64) as *mut libc::c_void;
+            let ptr = unsafe {
+                libc::mmap(
+                    start,
+                    Self::SIZE + 2 * Self::GUARD_BYTES,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE
+                        | libc::MAP_ANONYMOUS
+                        | libc::MAP_NORESERVE
+                        | MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED && ptr == start {
+                return Self { base };
+            }
+            if ptr != libc::MAP_FAILED {
+                unsafe { libc::munmap(ptr, Self::SIZE + 2 * Self::GUARD_BYTES) };
+            }
+        }
+        panic!("could not reserve a 32 GiB Direct Arena slot");
+    }
+
+    fn reset_prot_none(&self, gva: u64, len: usize) {
+        let addr = (self.base + gva) as *mut libc::c_void;
+        let ptr = unsafe {
+            libc::mmap(
+                addr,
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(ptr, addr);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectArenaReservation {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(
+                (self.base - Self::GUARD_BYTES as u64) as *mut libc::c_void,
+                Self::SIZE + 2 * Self::GUARD_BYTES,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SharedMemfd {
+    fd: libc::c_int,
+    host: *mut u8,
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl SharedMemfd {
+    fn new(name: &std::ffi::CStr, pages: usize) -> Self {
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let len = pages * PAGE_SIZE as usize;
+        assert_eq!(unsafe { libc::ftruncate(fd, len as libc::off_t) }, 0);
+        let host = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(host, libc::MAP_FAILED);
+        Self {
+            fd,
+            host: host.cast(),
+            len,
+        }
+    }
+
+    fn page_ptr(&self, page_idx: usize) -> *mut u8 {
+        unsafe { self.host.add(page_idx * PAGE_SIZE as usize) }
+    }
+
+    fn page_non_null(&self, page_idx: usize) -> std::ptr::NonNull<u8> {
+        std::ptr::NonNull::new(self.page_ptr(page_idx)).unwrap()
+    }
+
+    fn mirror_pages(
+        &self,
+        arena: &DirectArenaReservation,
+        gva: u64,
+        page_idx: usize,
+        pages: usize,
+        prot_flags: libc::c_int,
+    ) {
+        let addr = (arena.base + gva) as *mut libc::c_void;
+        let ptr = unsafe {
+            libc::mmap(
+                addr,
+                pages * PAGE_SIZE as usize,
+                prot_flags,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                self.fd,
+                (page_idx as libc::off_t) * (PAGE_SIZE as libc::off_t),
+            )
+        };
+        assert_eq!(ptr, addr);
+    }
+
+    fn truncate(&self, len: libc::off_t) {
+        assert_eq!(unsafe { libc::ftruncate(self.fd, len) }, 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SharedMemfd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.host.cast(), self.len);
+            libc::close(self.fd);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    // Non-contiguous bitmask bases (like 0x50_0000_0000) must be rejected; power-of-two /
+    // contiguous-run bases must be accepted.
+    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x50_0000_0000) }.is_none());
+    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x40_0000_1000) }.is_none());
+
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
+
+    // Back 4 guest pages with a shared memfd mirrored into [arena_base + DATA_GVA, ...).
+    const DATA_PAGES: usize = 4;
+    const DATA_GVA: u64 = 0x10_0000;
+    let memfd = SharedMemfd::new(c"direct-arena-test", DATA_PAGES);
+    memfd.mirror_pages(
+        &arena,
+        DATA_GVA,
+        0,
+        DATA_PAGES,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    let data_len = DATA_PAGES * PAGE_SIZE as usize;
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let space =
+            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
+        assert_eq!(space.arena_base(), arena_base);
+        // Regression test: registered memops on a Direct Arena space with n == 0 (< 32) skip the
+        // in-cache memop stub cleanly and never spin on STALE in prepare_block/valid_prep.
+        space.set_memops(&[DbtMemop {
+            pc: CODE,
+            kind: MEMOP_MEMCPY,
+            reserved: 0,
+        }]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        let mut g = Guest::new();
+        unsafe {
+            g.mmu
+                .map(
+                    DATA_GVA,
+                    memfd.page_non_null(0),
+                    data_len as u64,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+
+        // 1. Direct loads/stores, LDP/STP, unaligned page-crossing (4094), SIMD LDR/STR Q,
+        //    and TBI0-tagged pointer access (0xab00_...).
+        let prog = CODE;
+        g.code(
+            prog,
+            &[
+                0xf900_0001, // str x1, [x0, #0]
+                0xf940_0002, // ldr x2, [x0, #0]
+                0xa900_1403, // stp x3, x5, [x0, #0]
+                0xf900_0404, // str x4, [x0, #8]
+                // Unaligned 8-byte store & load crossing 4 KiB page boundary at x6 = DATA + 4094
+                0xf900_00c7, // str x7, [x6, #0]
+                0xf940_00c8, // ldr x8, [x6, #0]
+                // TBI-tagged pointer load (x9 = 0xab00_0000_0010_0000) -> falls through to Tier 0!
+                0xf940_012a, // ldr x10, [x9, #0]
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = prog;
+            s.sp = DATA_GVA + 3 * PAGE_SIZE;
+            s.x[0] = DATA_GVA;
+            s.x[1] = 0x1111_2222_3333_4444;
+            s.x[3] = 0xaaaa_bbbb_cccc_dddd;
+            s.x[4] = 0x5555_6666_7777_8888;
+            s.x[5] = 0x9999_0000_1111_2222;
+            s.x[6] = DATA_GVA + PAGE_SIZE - 2;
+            s.x[7] = 0x0102_0304_0506_0708;
+            s.x[9] = (0xabu64 << 56) | DATA_GVA;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[2], 0x1111_2222_3333_4444);
+        assert_eq!(g.cpu.state().x[8], 0x0102_0304_0506_0708);
+        assert_eq!(g.cpu.state().x[10], 0xaaaa_bbbb_cccc_dddd);
+
+        // 2. Precise SIGSEGV recovery: fault on PROT_NONE unmapped guest page preserves exact
+        //    pc, GPRs, sp, nzcv, and live SIMD v0, and reports exact fault_addr = gva!
+        const UNMAPPED_GVA: u64 = 0x20_0000;
+        let fault_prog = CODE + 0x100;
+        g.code(
+            fault_prog,
+            &[
+                0x3dc0_0000, // ldr q0, [x0, #0]  (activates dbt_fp_loaded = 1!)
+                0xf940_0022, // ldr x2, [x1, #0]  (faults at UNMAPPED_GVA!)
+                SVC,
+            ],
+        );
+        unsafe {
+            let p = memfd.page_ptr(0).cast::<u64>();
+            p.write_volatile(0x1234_5678_9abc_def0);
+            p.add(1).write_volatile(0x0fed_cba9_8765_4321);
+        }
+        {
+            let s = g.cpu.state_mut();
+            s.pc = fault_prog;
+            s.sp = DATA_GVA + 3 * PAGE_SIZE;
+            s.nzcv = 0xa000_0000;
+            s.x[0] = DATA_GVA;
+            s.x[1] = UNMAPPED_GVA + 0x38;
+            s.x[11] = 0xdead_beef_1234_5678;
+        }
+        let exit = dbt.run(&mut g.cpu);
+        assert_eq!(
+            exit,
+            Exit::Fault {
+                addr: UNMAPPED_GVA + 0x38,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} direct-arena SIGSEGV must report exact fault_addr"
+        );
+        assert_eq!(
+            g.cpu.state().pc,
+            fault_prog + 4,
+            "{regs:?} exact faulting pc"
+        );
+        assert_eq!(g.cpu.state().nzcv, 0xa000_0000, "{regs:?} nzcv preserved");
+        assert_eq!(
+            g.cpu.state().x[11],
+            0xdead_beef_1234_5678,
+            "{regs:?} GPR preserved"
+        );
+        assert_eq!(
+            g.cpu.state().v[0],
+            [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321],
+            "{regs:?} live SIMD v0 preserved across SIGSEGV"
+        );
+
+        // 3. Hot-trace (dbt_trace) fault recovery regression test (reproduces Geekbench 7 HTML5
+        //    Browser SIGSEGV): a 2-segment hot loop triggers trace compilation, then executes
+        //    `stp q1, q0, [x4, #0]` against UNMAPPED_GVA inside the compiled trace and must
+        //    recover cleanly with exact pc, GPRs, live SIMD v0/v1, and fault address.
+        let trace_prog = CODE + 0x200;
+        g.code(
+            trace_prog,
+            &[
+                0xf100_0421, // subs x1, x1, #1
+                0x5400_00e0, // b.eq +28 (done)
+                0x1400_0002, // b +8 (block_b; forces 2 trace segments)
+                0xd503_201f, // nop
+                0xf101_903f, // cmp x1, #100
+                0x9a80_0044, // csel x4, x2, x0, eq
+                0xad00_0081, // stp q1, q0, [x4, #0]
+                0x17ff_fff9, // b -28 (trace_prog)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = trace_prog;
+            s.sp = DATA_GVA + 3 * PAGE_SIZE;
+            s.x[0] = DATA_GVA;
+            s.x[1] = 5000;
+            s.x[2] = UNMAPPED_GVA;
+            s.v[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+            s.v[1] = [0xaaaa_bbbb_cccc_dddd, 0x9999_8888_7777_6666];
+        }
+        let texit = loop {
+            match dbt.run(&mut g.cpu) {
+                Exit::Kick => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(
+            texit,
+            Exit::Fault {
+                addr: UNMAPPED_GVA,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} hot trace STP Q1, Q0 SIGSEGV must recover cleanly (never HostFault)"
+        );
+        assert!(
+            dbt.stats().traces >= 1,
+            "{regs:?} expected hot trace compilation before fault (traces={})",
+            dbt.stats().traces
+        );
+        assert_eq!(
+            g.cpu.state().pc,
+            trace_prog + 0x18,
+            "{regs:?} exact trace fault pc"
+        );
+        assert_eq!(
+            g.cpu.state().x[1],
+            100,
+            "{regs:?} exact trace iteration count"
+        );
+        assert_eq!(
+            g.cpu.state().v[0],
+            [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+            "{regs:?} v0 preserved across hot-trace fault"
+        );
+        assert_eq!(
+            g.cpu.state().v[1],
+            [0xaaaa_bbbb_cccc_dddd, 0x9999_8888_7777_6666],
+            "{regs:?} v1 preserved across hot-trace fault"
+        );
+
+        // 4. Hardware watchpoint fallback: setting a watchpoint on DATA_GVA must fire Watchpoint!
+        g.cpu
+            .state_mut()
+            .set_hw_debug(&[], &[(DATA_GVA, DATA_GVA + 8, WATCH_LOAD)]);
+        g.cpu.state_mut().pc = prog;
+        g.cpu.state_mut().x[0] = DATA_GVA;
+        let wexit = dbt.run(&mut g.cpu);
+        assert_eq!(
+            wexit,
+            Exit::Fault {
+                addr: DATA_GVA,
+                access: Access::Read,
+                kind: FaultKind::Watchpoint,
+            },
+            "{regs:?} watchpoint must fire even in Direct Arena space"
+        );
+        g.cpu.state_mut().set_hw_debug(&[], &[]);
+    }
+
+    // 5. Multi-threaded 8-thread concurrent LSE atomic LDADDAL on the same Direct Arena slot!
+    let space = unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, arena_base) }
+        .expect("mt arena space");
+    let mmu = Mmu::new();
+    let mut code_page = vec![0u32; PAGE_SIZE as usize / 4];
+    // Loop: x1 iterations of `ldaddal x2, xzr, [x0]`; subs x1, x1, #1; b.ne -8; svc #0
+    code_page[0] = 0xf8e2_001f; // ldaddal x2, xzr, [x0]
+    code_page[1] = 0xf100_0421; // subs x1, x1, #1
+    code_page[2] = 0x54ff_ffc1; // b.ne -8
+    code_page[3] = SVC;
+    let code_host = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE_SIZE as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(code_host, libc::MAP_FAILED);
+    unsafe {
+        std::ptr::copy_nonoverlapping(code_page.as_ptr(), code_host.cast(), code_page.len());
+        mmu.map_shared(
+            CODE,
+            std::ptr::NonNull::new(code_host.cast()).unwrap(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map_shared(
+            DATA_GVA,
+            memfd.page_non_null(0),
+            data_len as u64,
+            prot::READ | prot::WRITE,
+        )
+        .unwrap();
+        memfd.page_ptr(0).cast::<u64>().write_volatile(0);
+    }
+    const THREADS: u64 = 8;
+    const ITERS: u64 = 20_000;
+    std::thread::scope(|sc| {
+        for _ in 0..THREADS {
+            let sp = space.clone();
+            let mmu_ptr = &mmu as *const Mmu as usize;
+            sc.spawn(move || {
+                let mut dbt = Dbt::attach(&sp, 0).unwrap();
+                let mmu_ref = unsafe { &*(mmu_ptr as *const Mmu) };
+                let mut cpu = unsafe { Cpu::new(mmu_ref) };
+                {
+                    let s = cpu.state_mut();
+                    s.pc = CODE;
+                    s.sp = DATA_GVA + 3 * PAGE_SIZE;
+                    s.x[0] = DATA_GVA;
+                    s.x[1] = ITERS;
+                    s.x[2] = 1;
+                }
+                loop {
+                    match dbt.run(&mut cpu) {
+                        Exit::Svc { .. } => break,
+                        Exit::Kick => continue,
+                        other => panic!("unexpected mt exit: {other:?}"),
+                    }
+                }
+            });
+        }
+    });
+    let final_sum = unsafe { memfd.page_ptr(0).cast::<u64>().read_volatile() };
+    assert_eq!(
+        final_sum,
+        THREADS * ITERS,
+        "8-thread direct-arena LDADDAL lost updates"
+    );
+
+    unsafe {
+        libc::munmap(code_host, PAGE_SIZE as usize);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
+
+    const NUM_PAGES: usize = 7;
+    let memfd = SharedMemfd::new(c"direct-arena-edge", NUM_PAGES);
+
+    const LDP_A: u64 = 0x10_0000; // page 0 mapped RW; page 1 unmapped initially then mapped
+    const LDP_B: u64 = 0x12_0000; // page 2 unmapped; page 3 mapped RW
+    const RO_GVA: u64 = 0x14_0000; // page 4 mapped PROT_READ
+    const EXCL_GVA: u64 = 0x16_0000; // page 6 mapped RW (atomics + stack)
+    const HIGH_GVA: u64 = 32u64 << 30; // page 5 mapped ONLY in soft-MMU (upper guard band)
+    const UNMAPPED_GVA: u64 = 0x20_0000;
+
+    // Populate sentinel values via the RW host view of the memfd.
+    unsafe {
+        memfd
+            .page_ptr(0)
+            .add(PAGE_SIZE as usize - 8)
+            .cast::<u64>()
+            .write_volatile(0x1122_3344_5566_7788);
+        memfd
+            .page_ptr(1)
+            .cast::<u64>()
+            .write_volatile(0x99aa_bbcc_ddee_ff00);
+        memfd
+            .page_ptr(3)
+            .cast::<u64>()
+            .write_volatile(0xfeed_face_cafe_beef);
+        memfd
+            .page_ptr(4)
+            .cast::<u64>()
+            .write_volatile(0x0102_0304_0506_0708);
+        memfd
+            .page_ptr(4)
+            .add(0x20)
+            .cast::<u64>()
+            .write_volatile(0xa5a5_5a5a_dead_beef);
+        memfd
+            .page_ptr(5)
+            .add(8)
+            .cast::<u64>()
+            .write_volatile(0x7777_8888_9999_aaaa);
+    }
+
+    memfd.mirror_pages(&arena, LDP_A, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
+    memfd.mirror_pages(
+        &arena,
+        LDP_B + PAGE_SIZE,
+        3,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    memfd.mirror_pages(&arena, RO_GVA, 4, 1, libc::PROT_READ);
+    memfd.mirror_pages(&arena, EXCL_GVA, 6, 1, libc::PROT_READ | libc::PROT_WRITE);
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        // Restore LDP_A + PAGE_SIZE to PROT_NONE before each register-set iteration.
+        arena.reset_prot_none(LDP_A + PAGE_SIZE, PAGE_SIZE as usize);
+
+        let space = unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }
+            .expect("direct arena edge space");
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        let mut g = Guest::new();
+        unsafe {
+            g.mmu
+                .map(
+                    LDP_A,
+                    memfd.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    LDP_B + PAGE_SIZE,
+                    memfd.page_non_null(3),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(RO_GVA, memfd.page_non_null(4), PAGE_SIZE, prot::READ)
+                .unwrap();
+            g.mmu
+                .map(
+                    HIGH_GVA,
+                    memfd.page_non_null(5),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    EXCL_GVA,
+                    memfd.page_non_null(6),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+
+        // 1. Guard-band underflow (`APPINE_ARENA_RECOVER_STEP_TIER0` replay -> exact 64-bit addr).
+        let underflow_pc = CODE;
+        g.code(
+            underflow_pc,
+            &[
+                0xf85f_0002, // ldur x2, [x0, #-16]
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = underflow_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = 0;
+            s.x[2] = 0xbad0;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                // 0u64.wrapping_sub(16) = 0xffff_ffff_ffff_fff0; Tier 0 untags the top byte (TBI0).
+                addr: 0x00ff_ffff_ffff_fff0,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} lower guard-band underflow must replay in Tier 0 with exact untagged addr"
+        );
+        assert_eq!(g.cpu.state().pc, underflow_pc);
+        assert_eq!(g.cpu.state().x[0], 0);
+
+        // 2. Guard-band overflow (`APPINE_ARENA_RECOVER_STEP_TIER0` replay):
+        //    (a) unmapped at 32 GiB + 0x2008 -> exact Fault
+        //    (b) mapped in soft-MMU at 32 GiB + 8 -> succeeds in Tier 0 and resumes to SVC!
+        let overflow_pc = CODE + 0x100;
+        g.code(
+            overflow_pc,
+            &[
+                0xf940_0802, // ldr x2, [x0, #16]
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = overflow_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = HIGH_GVA - 8; // base < 32 GiB; effective addr = HIGH_GVA + 8 (mapped in MMU)
+            s.x[2] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(
+            g.cpu.state().x[2],
+            0x7777_8888_9999_aaaa,
+            "{regs:?} upper guard-band replay must succeed when mapped in soft-MMU"
+        );
+
+        let overflow_fault_pc = CODE + 0x140;
+        // Base = 32 GiB - 0x400 (< 32 GiB); effective addr = 32 GiB + 0x1400 (in 64 KiB guard
+        // band and unmapped in soft-MMU).
+        g.code(
+            overflow_fault_pc,
+            &[
+                0xf94c_0002, // ldr x2, [x0, #0x1800] (uimm12 = 0x300)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = overflow_fault_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = HIGH_GVA - 0x400;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: HIGH_GVA + 0x1400,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} upper guard-band overflow on unmapped page must report exact Fault"
+        );
+        assert_eq!(g.cpu.state().pc, overflow_fault_pc);
+
+        // 3. Page-crossing LDP Rt == Rn / Rt2 == Rn (plus stolen+Rn combos):
+        //    Rn MUST stay intact on Data Abort so restarting after mapping page 1 succeeds.
+        let ldp_cases: &[(u64, u32, &str)] = &[
+            (CODE + 0x200, 0xa940_0400, "ldp x0, x1, [x0, #0]"),
+            (CODE + 0x240, 0xa940_0001, "ldp x1, x0, [x0, #0]"),
+            (CODE + 0x280, 0xa940_4800, "ldp x0, x18, [x0, #0]"),
+            (CODE + 0x2c0, 0xa940_0012, "ldp x18, x0, [x0, #0]"),
+        ];
+        let cross_a = LDP_A + PAGE_SIZE - 8;
+        let cross_b = LDP_B + PAGE_SIZE - 8;
+        for &(pc, insn, label) in ldp_cases {
+            g.code(pc, &[insn, SVC]);
+            {
+                let s = g.cpu.state_mut();
+                s.pc = pc;
+                s.sp = EXCL_GVA + PAGE_SIZE;
+                s.x[0] = cross_a;
+                s.x[1] = 0xdead_0001;
+                s.x[18] = 0xdead_0012;
+            }
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Fault {
+                    addr: LDP_A + PAGE_SIZE,
+                    access: Access::Read,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} {label} must fault on unmapped second page"
+            );
+            assert_eq!(g.cpu.state().pc, pc, "{regs:?} {label} exact fault pc");
+            assert_eq!(
+                g.cpu.state().x[0],
+                cross_a,
+                "{regs:?} {label} must NOT corrupt Rn (x0) on Data Abort"
+            );
+
+            // Also test first half unmapped, second half mapped (LDP_B).
+            {
+                let s = g.cpu.state_mut();
+                s.pc = pc;
+                s.x[0] = cross_b;
+                s.x[1] = 0xdead_0001;
+                s.x[18] = 0xdead_0012;
+            }
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Fault {
+                    addr: cross_b,
+                    access: Access::Read,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} {label} must fault on unmapped first page"
+            );
+            assert_eq!(
+                g.cpu.state().x[0],
+                cross_b,
+                "{regs:?} {label} must NOT corrupt Rn (x0) when first half faults"
+            );
+        }
+
+        // Now map LDP_A + PAGE_SIZE and verify restarting each LDP completes with exact values.
+        memfd.mirror_pages(
+            &arena,
+            LDP_A + PAGE_SIZE,
+            1,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        unsafe {
+            g.mmu
+                .map(
+                    LDP_A + PAGE_SIZE,
+                    memfd.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+        let expected_after: &[(u64, u64, u64, u64)] = &[
+            // (pc, expected x0, expected x1, expected x18)
+            (
+                CODE + 0x200,
+                0x1122_3344_5566_7788,
+                0x99aa_bbcc_ddee_ff00,
+                0xdead_0012,
+            ),
+            (
+                CODE + 0x240,
+                0x99aa_bbcc_ddee_ff00,
+                0x1122_3344_5566_7788,
+                0xdead_0012,
+            ),
+            (
+                CODE + 0x280,
+                0x1122_3344_5566_7788,
+                0xdead_0001,
+                0x99aa_bbcc_ddee_ff00,
+            ),
+            (
+                CODE + 0x2c0,
+                0x99aa_bbcc_ddee_ff00,
+                0xdead_0001,
+                0x1122_3344_5566_7788,
+            ),
+        ];
+        for &(pc, ex0, ex1, ex18) in expected_after {
+            {
+                let s = g.cpu.state_mut();
+                s.pc = pc;
+                s.sp = EXCL_GVA + PAGE_SIZE;
+                s.x[0] = cross_a;
+                s.x[1] = 0xdead_0001;
+                s.x[18] = 0xdead_0012;
+            }
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(g.cpu.state().x[0], ex0, "{regs:?} pc={pc:#x} x0");
+            assert_eq!(g.cpu.state().x[1], ex1, "{regs:?} pc={pc:#x} x1");
+            assert_eq!(g.cpu.state().x[18], ex18, "{regs:?} pc={pc:#x} x18");
+        }
+
+        // 4. Pre-index and post-index fault precision: Rn MUST remain unchanged on fault.
+        let pre_pc = CODE + 0x300;
+        g.code(
+            pre_pc,
+            &[
+                0xf841_0c02, // ldr x2, [x0, #16]!
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = pre_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = UNMAPPED_GVA;
+            s.x[2] = 0x1234;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: UNMAPPED_GVA + 16,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} pre-index fault addr"
+        );
+        assert_eq!(g.cpu.state().pc, pre_pc);
+        assert_eq!(
+            g.cpu.state().x[0],
+            UNMAPPED_GVA,
+            "{regs:?} pre-index must not modify Rn on fault"
+        );
+
+        let post_pc = CODE + 0x340;
+        g.code(
+            post_pc,
+            &[
+                0xf801_0402, // str x2, [x0], #16
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = post_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = UNMAPPED_GVA;
+            s.x[2] = 0x5678;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: UNMAPPED_GVA,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} post-index fault addr"
+        );
+        assert_eq!(g.cpu.state().pc, post_pc);
+        assert_eq!(
+            g.cpu.state().x[0],
+            UNMAPPED_GVA,
+            "{regs:?} post-index must not modify Rn on fault"
+        );
+
+        // 5. LDXR/STXR across guard-band replay (preserves excl_size) vs architectural fault
+        //    (clears excl_size).
+        unsafe {
+            memfd
+                .page_ptr(6)
+                .cast::<u64>()
+                .write_volatile(0x1000_2000_3000_4000);
+        }
+        let excl_replay_pc = CODE + 0x400;
+        g.code(
+            excl_replay_pc,
+            &[
+                0xc85f_7c02, // ldxr x2, [x0]
+                0xf940_0823, // ldr x3, [x1, #16] -> hits upper guard band (STEP_TIER0)
+                0xc804_7c05, // stxr w4, x5, [x0] -> must succeed (w4 == 0)!
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = excl_replay_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = EXCL_GVA;
+            s.x[1] = HIGH_GVA - 8;
+            s.x[4] = 99;
+            s.x[5] = 0x5555_6666_7777_8888;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[2], 0x1000_2000_3000_4000);
+        assert_eq!(g.cpu.state().x[3], 0x7777_8888_9999_aaaa);
+        assert_eq!(
+            g.cpu.state().x[4],
+            0,
+            "{regs:?} guard-band Tier 0 replay must preserve excl_size so STXR succeeds"
+        );
+        assert_eq!(
+            unsafe { memfd.page_ptr(6).cast::<u64>().read_volatile() },
+            0x5555_6666_7777_8888
+        );
+
+        let excl_fault_pc = CODE + 0x440;
+        g.code(
+            excl_fault_pc,
+            &[
+                0xc85f_7c02, // ldxr x2, [x0]
+                0xf940_0023, // ldr x3, [x1, #0] -> architectural page fault clears excl_size
+                0xc804_7c05, // stxr w4, x5, [x0] -> must fail (w4 == 1) after fault
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = excl_fault_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = EXCL_GVA;
+            s.x[1] = UNMAPPED_GVA;
+            s.x[4] = 99;
+            s.x[5] = 0xaaaa_bbbb_cccc_dddd;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: UNMAPPED_GVA,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        g.cpu.state_mut().pc = excl_fault_pc + 8;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(
+            g.cpu.state().x[4],
+            1,
+            "{regs:?} STXR after architectural fault must fail (excl_size cleared)"
+        );
+        assert_eq!(
+            unsafe { memfd.page_ptr(6).cast::<u64>().read_volatile() },
+            0x5555_6666_7777_8888,
+            "{regs:?} failed STXR must not overwrite memory"
+        );
+
+        // 6. PROT_READ write fault (SEGV_ACCERR): read succeeds, store faults with Access::Write.
+        let ro_pc = CODE + 0x500;
+        g.code(
+            ro_pc,
+            &[
+                0xf940_0002, // ldr x2, [x0, #0]
+                0xf900_1003, // str x3, [x0, #0x20]
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = ro_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = RO_GVA;
+            s.x[2] = 0;
+            s.x[3] = 0x1111_1111_1111_1111;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: RO_GVA + 0x20,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} write to PROT_READ arena page must report Write Page fault"
+        );
+        assert_eq!(g.cpu.state().pc, ro_pc + 4);
+        assert_eq!(g.cpu.state().x[2], 0x0102_0304_0506_0708);
+        assert_eq!(
+            unsafe { memfd.page_ptr(4).add(0x20).cast::<u64>().read_volatile() },
+            0xa5a5_5a5a_dead_beef,
+            "{regs:?} PROT_READ data must remain untouched"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_sigbus_past_eof_returns_host_fault() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    if run_isolated_in_subprocess("direct_arena_sigbus_past_eof_returns_host_fault") {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
+
+    const BUS_GVA: u64 = 0x10_0000;
+    let memfd = SharedMemfd::new(c"direct-arena-sigbus", 1);
+    memfd.mirror_pages(&arena, BUS_GVA, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
+    // Truncate to 0 so accessing either the arena mirror or the soft-MMU host page triggers SIGBUS.
+    memfd.truncate(0);
+
+    let space = unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, arena_base) }
+        .expect("direct arena sigbus space");
+    let mut dbt = Dbt::attach(&space, 0).unwrap();
+    let mut g = Guest::new();
+    unsafe {
+        g.mmu
+            .map(
+                BUS_GVA,
+                memfd.page_non_null(0),
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+    }
+    g.code(
+        CODE,
+        &[
+            0xf940_0002, // ldr x2, [x0, #0] -> SIGBUS in arena -> guarded Tier 0 replay -> SIGBUS
+            SVC,
+        ],
+    );
+    {
+        let s = g.cpu.state_mut();
+        s.pc = CODE;
+        s.sp = STACK;
+        s.x[0] = BUS_GVA;
+    }
+    match dbt.run(&mut g.cpu) {
+        Exit::HostFault { signal, .. } => assert_eq!(signal, libc::SIGBUS),
+        other => panic!("expected HostFault(SIGBUS) on truncated memfd, got {other:?}"),
+    }
+}
+
+/// Direct-arena `fast_loop` range hoisting, mid-loop `SIGSEGV` unshift and pinned-register
+/// recovery, negative-stride loops, and repeated `SVC` cached-guard execution.
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_fast_loop_and_fault_recovery() {
+    if !Dbt::is_supported()
+        || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as libc::c_long
+    {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
+
+    const DATA_GVA: u64 = 0x10_0000;
+    const DATA_PAGES: usize = 4;
+    let data_len = DATA_PAGES * PAGE_SIZE as usize;
+    let memfd = SharedMemfd::new(c"direct-arena-fl-test", DATA_PAGES);
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        // Mirror only the first 2 pages RW; pages 2..3 stay PROT_NONE to force a mid-loop SIGSEGV!
+        memfd.mirror_pages(&arena, DATA_GVA, 0, 2, libc::PROT_READ | libc::PROT_WRITE);
+        arena.reset_prot_none(DATA_GVA + 2 * PAGE_SIZE, 2 * PAGE_SIZE as usize);
+        unsafe { std::ptr::write_bytes(memfd.page_ptr(0), 0, data_len) };
+
+        let space =
+            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut g = Guest::new();
+        unsafe {
+            g.mmu
+                .map(
+                    DATA_GVA,
+                    memfd.page_non_null(0),
+                    data_len as u64,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+
+        // 1. Exact mem_seq_32M_x8 loop shape with 3 STOLEN GPRs (ptr, acc, inc) for BOTH register
+        //    sets so pinning uses T0/T1 + a borrowed non-stolen host reg (fx->borrow_mask != 0)
+        //    AND a stolen shifted pointer + written pinned stolen GPR fault mid-loop!
+        //    Default stolen: {x16, x17, x18, x26, x27, x28} -> ptr=x26, acc=x27, inc=x28
+        //    Go stolen:      {x18, x21, x22, x23, x24, x25} -> ptr=x21, acc=x22, inc=x23
+        let (ptr_reg, acc_reg, inc_reg): (usize, usize, usize) = match regs {
+            DbtRegs::Default => (26, 27, 28),
+            DbtRegs::Go => (21, 22, 23),
+        };
+        let fl_prog = CODE;
+        g.code(
+            fl_prog,
+            &[
+                0xad3f_8c02 | ((ptr_reg as u32) << 5), // stp q2, q3, [Xptr, #-0x10]
+                0x9100_8000 | ((ptr_reg as u32) << 5) | (ptr_reg as u32), // add Xptr, Xptr, #0x20
+                0x8b00_0000 | ((inc_reg as u32) << 16) | ((acc_reg as u32) << 5) | (acc_reg as u32), // add Xacc, Xacc, Xinc
+                0xf100_118c, // subs x12, x12, #4
+                0x54ff_ff81, // b.ne -16 (fl_prog)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = fl_prog;
+            s.sp = DATA_GVA + PAGE_SIZE;
+            for r in 0..31 {
+                s.x[r] = 0xdead_0000 | (r as u64);
+            }
+            s.x[ptr_reg] = DATA_GVA + 0x10;
+            s.x[12] = (data_len as u64) / 8; // 2048 u64s = 512 iterations of 32 bytes
+            s.x[acc_reg] = 100;
+            s.x[inc_reg] = 3;
+            s.v[2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+            s.v[3] = [0xaaaa_bbbb_cccc_dddd, 0x9999_8888_7777_6666];
+        }
+        let exit = dbt.run(&mut g.cpu);
+        assert!(
+            dbt.stats().fast_loops >= 1,
+            "{regs:?} Direct Arena must match fast_loop"
+        );
+        assert_eq!(
+            exit,
+            Exit::Fault {
+                addr: DATA_GVA + 2 * PAGE_SIZE,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} mid-fast_loop SIGSEGV must report exact faulting page"
+        );
+        // After 256 iterations (8 KiB = 2 pages), stolen shifted ptr_reg must be UNSHIFTED,
+        // x12 == 1024 remaining u64s, written stolen acc_reg == 100 + 256*3, and all unrelated
+        // non-stolen GPRs (including the borrowed host reg) must keep their sentinel values!
+        assert_eq!(g.cpu.state().pc, fl_prog, "{regs:?} exact faulting pc");
+        assert_eq!(
+            g.cpu.state().x[ptr_reg],
+            DATA_GVA + 2 * PAGE_SIZE + 0x10,
+            "{regs:?} stolen shifted pointer x{ptr_reg} must be unshifted on SIGSEGV"
+        );
+        assert_eq!(g.cpu.state().x[12], 1024, "{regs:?} exact counter x12");
+        assert_eq!(
+            g.cpu.state().x[acc_reg],
+            100 + 256 * 3,
+            "{regs:?} written pinned stolen x{acc_reg} preserved"
+        );
+        assert_eq!(
+            g.cpu.state().x[inc_reg],
+            3,
+            "{regs:?} pinned stolen x{inc_reg} preserved"
+        );
+        for r in 0..31 {
+            if r != ptr_reg && r != acc_reg && r != inc_reg && r != 12 {
+                assert_eq!(
+                    g.cpu.state().x[r],
+                    0xdead_0000 | (r as u64),
+                    "{regs:?} untouched/borrowed GPR x{r} corrupted on SIGSEGV"
+                );
+            }
+        }
+        assert_eq!(
+            g.cpu.state().v[2],
+            [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+            "{regs:?} v2 preserved"
+        );
+        assert_eq!(
+            g.cpu.state().v[3],
+            [0xaaaa_bbbb_cccc_dddd, 0x9999_8888_7777_6666],
+            "{regs:?} v3 preserved"
+        );
+
+        // Demand-map pages 2..3 RW and resume to completion!
+        memfd.mirror_pages(
+            &arena,
+            DATA_GVA + 2 * PAGE_SIZE,
+            2,
+            2,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[ptr_reg], DATA_GVA + data_len as u64 + 0x10);
+        assert_eq!(g.cpu.state().x[12], 0);
+        assert_eq!(g.cpu.state().x[acc_reg], 100 + 512 * 3);
+        let words =
+            unsafe { std::slice::from_raw_parts(memfd.page_ptr(0).cast::<u64>(), data_len / 8) };
+        for chunk in words.chunks_exact(4) {
+            assert_eq!(
+                chunk,
+                &[
+                    0x1111_2222_3333_4444,
+                    0x5555_6666_7777_8888,
+                    0xaaaa_bbbb_cccc_dddd,
+                    0x9999_8888_7777_6666,
+                ]
+            );
+        }
+
+        // 2. Negative-stride sum loop + repeated SVC loop (tests cached guard ctx across SVCs
+        //    and alternating with soft-MMU Dbt on the same thread).
+        let neg_prog = CODE + 0x100;
+        g.code(
+            neg_prog,
+            &[
+                0xf85f_8c02, // ldr x2, [x0, #-8]!
+                0x8b02_0063, // add x3, x3, x2
+                0xf100_0421, // subs x1, x1, #1
+                0x54ff_ffa1, // b.ne -12 (neg_prog)
+                SVC,
+            ],
+        );
+        let before_fl = dbt.stats().fast_loops;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = neg_prog;
+            s.x[0] = DATA_GVA + data_len as u64;
+            s.x[1] = (data_len as u64) / 8;
+            s.x[3] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert!(
+            dbt.stats().fast_loops > before_fl,
+            "{regs:?} negative-stride Direct Arena loop must match fast_loop"
+        );
+        let expected_sum: u64 = words.iter().copied().fold(0u64, u64::wrapping_add);
+        assert_eq!(
+            g.cpu.state().x[3],
+            expected_sum,
+            "{regs:?} negative-stride sum mismatch"
+        );
+        assert_eq!(g.cpu.state().x[0], DATA_GVA);
+
+        // 3. Repeated SVC loop + soft-MMU switch on same thread (guard cache correctness).
+        let svc_prog = CODE + 0x200;
+        g.code(
+            svc_prog,
+            &[
+                0xf100_0421, // subs x1, x1, #1
+                SVC,
+                0x54ff_ffc1, // b.ne -8 (svc_prog)
+                0xd280_0040, // mov x0, #2
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = svc_prog;
+            s.x[0] = 0;
+            s.x[1] = 200;
+        }
+        let mut svc_count = 0u64;
+        loop {
+            match dbt.run(&mut g.cpu) {
+                Exit::Svc { .. } => {
+                    svc_count += 1;
+                    if g.cpu.state().x[0] == 2 {
+                        break;
+                    }
+                }
+                Exit::Kick => continue,
+                other => panic!("unexpected svc loop exit: {other:?}"),
+            }
+        }
+        assert_eq!(svc_count, 201);
+
+        // Run a soft-MMU Dbt on the SAME thread, then back to Direct Arena fault recovery!
+        let soft_space = DbtSpace::new(0, regs).expect("soft space");
+        let mut soft_dbt = Dbt::attach(&soft_space, 0).unwrap();
+        g.cpu.state_mut().pc = svc_prog + 12; // mov x0, #2; svc
+        run_to_svc(&mut soft_dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[0], 2);
+
+        // Back to Direct Arena: unmapped page fault must still recover cleanly!
+        let fault_prog = CODE + 0x300;
+        g.code(fault_prog, &[0xf940_0002, SVC]); // ldr x2, [x0]
+        g.cpu.state_mut().pc = fault_prog;
+        g.cpu.state_mut().x[0] = 0x30_0000; // unmapped PROT_NONE
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x30_0000,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+
+        // 4. Shifted-root alias + SP-based load (bit 31 in shifted_mask) + FL_CMP_INC live NZCV
+        //    on mid-loop SIGSEGV (omit_ctrl must stay false in Direct Arena).
+        //    Remap pages 2..3 back to PROT_NONE first.
+        arena.reset_prot_none(DATA_GVA + 2 * PAGE_SIZE, 2 * PAGE_SIZE as usize);
+        let alias_sp_prog = CODE + 0x400;
+        g.code(
+            alias_sp_prog,
+            &[
+                0x9100_2005, // add x5, x0, #8       (shifted alias of x0)
+                0xf940_00a6, // ldr x6, [x5]         (faults on page 2)
+                0xf940_03e8, // ldr x8, [sp]         (uses_sp -> SP shifted by +arena_base)
+                0x8b06_00e7, // add x7, x7, x6
+                0x8b08_00e7, // add x7, x7, x8
+                0x9100_4000, // add x0, x0, #16
+                0x9100_0442, // add x2, x2, #1
+                0xeb04_005f, // cmp x2, x4           (FL_CMP_INC, must keep live NZCV)
+                0x54ff_ff03, // b.lo -32 (alias_sp_prog)
+                SVC,
+            ],
+        );
+        let before_fl = dbt.stats().fast_loops;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = alias_sp_prog;
+            s.sp = DATA_GVA;
+            s.x[0] = DATA_GVA;
+            s.x[2] = 0;
+            s.x[4] = (data_len as u64) / 16;
+            s.x[7] = 0;
+            s.nzcv = 0x6000_0000; // Z=1, C=1 initially; CMP inside loop must clear both (C=0, Z=0)
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + 2 * PAGE_SIZE + 8,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert!(
+            dbt.stats().fast_loops > before_fl,
+            "{regs:?} alias+SP+FL_CMP_INC loop must match fast_loop"
+        );
+        assert_eq!(g.cpu.state().pc, alias_sp_prog + 4);
+        assert_eq!(
+            g.cpu.state().x[0],
+            DATA_GVA + 2 * PAGE_SIZE,
+            "{regs:?} shifted root x0 must be unshifted"
+        );
+        assert_eq!(
+            g.cpu.state().x[5],
+            DATA_GVA + 2 * PAGE_SIZE + 8,
+            "{regs:?} shifted alias x5 must be unshifted"
+        );
+        assert_eq!(
+            g.cpu.state().sp,
+            DATA_GVA,
+            "{regs:?} shifted SP must be unshifted"
+        );
+        assert_eq!(
+            g.cpu.state().nzcv & 0x6000_0000,
+            0,
+            "{regs:?} live NZCV from CMP must reflect x2 < x4 (Z=0, C=0)"
+        );
+
+        // 5. Page-crossing LDP Rt == Rn inside a loop must be rejected by Direct Arena fast_loop
+        //    so the single-block staged LDP path preserves Rn cleanly on mid-LDP page fault!
+        let ldp_prog = CODE + 0x500;
+        g.code(
+            ldp_prog,
+            &[
+                0x9100_0005, // add x5, x0, #0
+                0xa940_18a5, // ldp x5, x6, [x5]     (page-crossing Rt == Rn!)
+                0x8b05_00e7, // add x7, x7, x5
+                0x8b06_00e7, // add x7, x7, x6
+                0x9100_4000, // add x0, x0, #16
+                0xf100_0421, // subs x1, x1, #1
+                0x54ff_ff41, // b.ne -24 (ldp_prog)
+                SVC,
+            ],
+        );
+        let before_fl = dbt.stats().fast_loops;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = ldp_prog;
+            s.sp = DATA_GVA;
+            // Iteration 0 reads [page 1 end - 8, page 2 start + 8): crosses into PROT_NONE page 2!
+            s.x[0] = DATA_GVA + 2 * PAGE_SIZE - 8;
+            s.x[1] = 4;
+            s.x[7] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + 2 * PAGE_SIZE,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(
+            dbt.stats().fast_loops,
+            before_fl,
+            "{regs:?} Direct Arena fast_loop must reject LDP Rt == Rn for page-crossing restartability"
+        );
+        assert_eq!(g.cpu.state().pc, ldp_prog + 4);
+        assert_eq!(
+            g.cpu.state().x[5],
+            DATA_GVA + 2 * PAGE_SIZE - 8,
+            "{regs:?} LDP Rt == Rn base register x5 must remain intact on page-crossing fault"
+        );
+
+        // 6. Switching between two distinct Direct Arena DbtSpaces on the same thread must
+        //    update the cached guard binding cleanly.
+        let space2 =
+            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space2");
+        let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+        g.cpu.state_mut().pc = fault_prog;
+        g.cpu.state_mut().x[0] = 0x31_0000;
+        assert_eq!(
+            dbt2.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x31_0000,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        drop(dbt2);
+        drop(space2);
+        // Original space must still recover cleanly after space2 detached and freed!
+        g.cpu.state_mut().pc = fault_prog;
+        g.cpu.state_mut().x[0] = 0x32_0000;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x32_0000,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+    }
+}
+
+/// Direct-arena intra-block base-register caching (`arena_ok_mask` + `T2` host-base cache with
+/// bounded `±16 KiB` drift), compile-time `M_LITERAL` folding, fast `SP_HOST` prologues/epilogues,
+/// exhaustive invalidation (pointer chasing, `ldp`, `add`, `fmov`, forward-branch joins, stolen
+/// base regs), upper/lower guard-band edge cases, and JIT code-size reduction verification.
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_base_cache_literal_and_sp() {
+    if !Dbt::is_supported()
+        || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as libc::c_long
+    {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    unsafe extern "C" {
+        fn appine_dbt_code_words_for_test(dbt: *const core::ffi::c_void) -> usize;
+    }
+    let code_words = |space: &DbtSpace| -> usize {
+        unsafe { appine_dbt_code_words_for_test(space.as_raw_ptr()) }
+    };
+
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
+
+    let write_u64s = |base: *mut u8, byte_off: usize, vals: &[u64]| unsafe {
+        let p = base.add(byte_off).cast::<u64>();
+        for (i, &v) in vals.iter().enumerate() {
+            p.add(i).write_volatile(v);
+        }
+    };
+    let write_u32s = |base: *mut u8, byte_off: usize, vals: &[u32]| unsafe {
+        let p = base.add(byte_off).cast::<u32>();
+        for (i, &v) in vals.iter().enumerate() {
+            p.add(i).write_volatile(v);
+        }
+    };
+
+    const DATA_GVA: u64 = 0x10_0000;
+    const DATA_PAGES: usize = 4;
+    let data_len = DATA_PAGES * PAGE_SIZE as usize;
+    let data = SharedMemfd::new(c"direct-arena-cache-test", DATA_PAGES);
+    let host_data = data.page_ptr(0);
+    // 3-page memfd for edge-case mappings (page 0x1000, top page 32 GiB - 4 KiB, literals).
+    let edge = SharedMemfd::new(c"direct-arena-edge-test", 3);
+    // 2 pages mapped ONLY in g.mmu at 32 GiB (0x8_0000_0000) and 64 GiB (0x10_0000_0000)
+    // to verify guard-band / >32 GiB Tier 0 fallback reads exact out-of-arena memory!
+    let high = SharedMemfd::new(c"direct-arena-high-test", 2);
+
+    const LOW_PAGE_GVA: u64 = PAGE_SIZE; // 0x1000
+    const TOP_PAGE_GVA: u64 = (DirectArenaReservation::SIZE as u64) - PAGE_SIZE; // 32 GiB - 4 KiB
+    const LIT_CODE_GVA: u64 = 0x20_0000;
+    const HIGH_OVER_32G: u64 = DirectArenaReservation::SIZE as u64; // 0x8_0000_0000
+    const HIGH_LIT_GVA: u64 = 0x10_0000_0000; // 64 GiB
+
+    data.mirror_pages(
+        &arena,
+        DATA_GVA,
+        0,
+        DATA_PAGES,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        LOW_PAGE_GVA,
+        0,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        TOP_PAGE_GVA,
+        1,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    edge.mirror_pages(
+        &arena,
+        LIT_CODE_GVA,
+        2,
+        1,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let space =
+            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut g = Guest::new();
+        unsafe {
+            g.mmu
+                .map(
+                    DATA_GVA,
+                    data.page_non_null(0),
+                    data_len as u64,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    LOW_PAGE_GVA,
+                    edge.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    TOP_PAGE_GVA,
+                    edge.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    LIT_CODE_GVA,
+                    edge.page_non_null(2),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE | prot::EXEC,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    HIGH_OVER_32G,
+                    high.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    HIGH_LIT_GVA,
+                    high.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE | prot::EXEC,
+                )
+                .unwrap();
+        }
+
+        // 1. Repeated loads off the same base (8x LDR -> T2 hit: 4 + 7 = 11 insns vs uncached 32)
+        //    + demand fault on 3rd cached load crossing into PROT_NONE page 1!
+        unsafe {
+            let p = host_data.cast::<u64>();
+            for i in 0..8usize {
+                p.add(i)
+                    .write_volatile(0x1000_0000_0000_0000u64 + i as u64 * 0x1111);
+            }
+        }
+        write_u64s(data.page_ptr(1), 0, &[0xfeed_face_dead_beef]);
+        let struct_prog = CODE;
+        g.code(
+            struct_prog,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]
+                0xf940_0402, // ldr x2, [x0, #8]
+                0xf940_0803, // ldr x3, [x0, #16]
+                0xf940_0c04, // ldr x4, [x0, #24]
+                0xf940_1005, // ldr x5, [x0, #32]
+                0xf940_1406, // ldr x6, [x0, #40]
+                0xf940_1807, // ldr x7, [x0, #48]
+                0xf940_1c08, // ldr x8, [x0, #56]
+                SVC,
+            ],
+        );
+        let w_before = code_words(&space);
+        g.cpu.state_mut().pc = struct_prog;
+        g.cpu.state_mut().x[0] = DATA_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let w_struct = code_words(&space) - w_before;
+        for i in 0..8usize {
+            assert_eq!(
+                g.cpu.state().x[1 + i],
+                0x1000_0000_0000_0000u64 + i as u64 * 0x1111,
+                "{regs:?} struct load #{i}"
+            );
+        }
+        // Uncached Direct Arena emitted 2(kick) + 8*4(loads) + 4(svc) + 1*4(R_INTERP) = ~42 words;
+        // Base-register caching emits 2(kick) + 4 + 7*1 + 4(svc) + 4(R_INTERP) = ~21 words.
+        assert!(
+            w_struct <= 26,
+            "{regs:?} 8-load struct chain expected <= 26 host words (uncached ~42), got {w_struct}"
+        );
+
+        // Demand fault on 3rd cached load off same base x0 (page 1 PROT_NONE -> recover -> map -> resume).
+        arena.reset_prot_none(DATA_GVA + PAGE_SIZE, PAGE_SIZE as usize);
+        let fault3_prog = CODE + 0x80;
+        g.code(
+            fault3_prog,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]
+                0xf940_0402, // ldr x2, [x0, #8]   (T2 hit)
+                0xf948_0003, // ldr x3, [x0, #4096] (T2 hit -> SIGSEGV on PROT_NONE page 1!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = fault3_prog;
+        g.cpu.state_mut().x[0] = DATA_GVA;
+        g.cpu.state_mut().x[1] = 0;
+        g.cpu.state_mut().x[2] = 0;
+        g.cpu.state_mut().x[3] = 0;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + PAGE_SIZE,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} 3rd cached load demand fault"
+        );
+        assert_eq!(g.cpu.state().pc, fault3_prog + 8);
+        assert_eq!(g.cpu.state().x[1], 0x1000_0000_0000_0000);
+        assert_eq!(g.cpu.state().x[2], 0x1000_0000_0000_1111);
+        data.mirror_pages(
+            &arena,
+            DATA_GVA + PAGE_SIZE,
+            1,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[3], 0xfeed_face_dead_beef);
+
+        // 2. Exhaustive invalidation:
+        //    (a) pointer-chase `ldr x0, [x0, #0]` overwriting base x0,
+        //    (b) `ldp x1, x0, [x0, #0]` overwriting base x0 in rt2,
+        //    (c) `add x0, x0, x5` modifying base,
+        //    (d) `fmov x0, d0` (SIMD->GPR!) overwriting base,
+        //    (e) post-index writeback chain `ldr x1/x2/x3, [x0], #8`,
+        //    (f) forward-branch diamond modifying x0 on only one branch!
+        unsafe {
+            let p = host_data.cast::<u64>();
+            p.write_volatile(DATA_GVA + 0x100); // [DATA+0] -> DATA+0x100
+            p.add(0x100 / 8).write_volatile(0xaa11_bb22_cc33_dd44);
+            p.add(0x108 / 8).write_volatile(DATA_GVA + 0x200); // rt2 -> DATA+0x200
+            p.add(0x200 / 8).write_volatile(0x5566_7788_99aa_bbcc);
+            p.add(0x300 / 8).write_volatile(0x1234_5678_9abc_def0);
+            p.add(0x400 / 8).write_volatile(0x0fed_cba9_8765_4321);
+            p.add(0x408 / 8).write_volatile(0x2222_3333_4444_5555);
+            p.add(0x410 / 8).write_volatile(0x6666_7777_8888_9999);
+            p.add(0x500 / 8).write_volatile(0xdead_beef_cafe_1111);
+            p.add(0x600 / 8).write_volatile(0xdead_beef_cafe_2222);
+        }
+        let inv_prog = CODE + 0x100;
+        g.code(
+            inv_prog,
+            &[
+                0xf940_0000, // ldr x0, [x0, #0]       (x0 = DATA+0x100, invalidates x0!)
+                0xa940_0001, // ldp x1, x0, [x0, #0]   (x1 = 0xaa11.., x0 = DATA+0x200 via rt2!)
+                0xf940_0002, // ldr x2, [x0, #0]       (reads DATA+0x200!)
+                0x8b05_0000, // add x0, x0, x5         (x5 = 0x100 -> x0 = DATA+0x300!)
+                0xf940_0003, // ldr x3, [x0, #0]       (reads DATA+0x300!)
+                0x9e66_0000, // fmov x0, d0            (x0 = DATA+0x400 via SIMD->GPR!)
+                0xf840_8406, // ldr x6, [x0], #8       (post-index chain off DATA+0x400)
+                0xf840_8407, // ldr x7, [x0], #8
+                0xf840_8408, // ldr x8, [x0], #8
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = inv_prog;
+            s.x[0] = DATA_GVA;
+            s.x[5] = 0x100;
+            s.v[0] = [DATA_GVA + 0x400, 0];
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[1], 0xaa11_bb22_cc33_dd44);
+        assert_eq!(g.cpu.state().x[2], 0x5566_7788_99aa_bbcc);
+        assert_eq!(g.cpu.state().x[3], 0x1234_5678_9abc_def0);
+        assert_eq!(g.cpu.state().x[6], 0x0fed_cba9_8765_4321);
+        assert_eq!(g.cpu.state().x[7], 0x2222_3333_4444_5555);
+        assert_eq!(g.cpu.state().x[8], 0x6666_7777_8888_9999);
+        assert_eq!(g.cpu.state().x[0], DATA_GVA + 0x418);
+
+        // Forward-branch diamond: x0 cached before branch, modified ONLY on fallthrough path!
+        let diamond_prog = CODE + 0x180;
+        g.code(
+            diamond_prog,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]       (caches T2 = x0 | H_BASE)
+                0xb400_0045, // cbz x5, +8 (join)
+                0x9104_0000, // add x0, x0, #0x100     (only when x5 != 0)
+                0xf940_0002, // join: ldr x2, [x0, #0]
+                SVC,
+            ],
+        );
+        for (cond, want_x2) in [(0u64, 0xdead_beef_cafe_1111), (1u64, 0xdead_beef_cafe_2222)] {
+            g.cpu.state_mut().pc = diamond_prog;
+            g.cpu.state_mut().x[0] = DATA_GVA + 0x500;
+            g.cpu.state_mut().x[5] = cond;
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(
+                g.cpu.state().x[2],
+                want_x2,
+                "{regs:?} diamond join cond={cond}"
+            );
+        }
+
+        // Forward-branch diamond with T2 unset on branch edge (must not assume T2 valid at join)
+        // and dead fallthrough (`b` before join) propagating branch-edge T2 state cleanly:
+        let join_edge_prog = CODE + 0x1c0;
+        g.code(
+            join_edge_prog,
+            &[
+                0xb400_0045, // [0] cbz x5, +8 -> [2] (T2 == ARENA_T2_NONE on branch edge)
+                0xf940_0001, // [1] ldr x1, [x0, #0] (caches T2 on fallthrough only)
+                0xf940_0002, // [2] join: ldr x2, [x0, #0] (must reload T2 when taken!)
+                0xb400_0065, // [3] cbz x5, +12 -> [6] (carries T2 off = 0)
+                0x9104_0000, // [4] add x0, x0, #0x100 (t2_base_off = +0x100)
+                0x1400_0002, // [5] b +8 -> [7] (dead fallthrough -> prev_dead = true at [6])
+                0xd503_201f, // [6] join_a: nop (prev_dead = true, adopts [3]'s T2 off = 0)
+                0xf940_0004, // [7] join_b: ldr x4, [x0, #0] (meets off=+0x100 vs off=0)
+                SVC,
+            ],
+        );
+        for (cond, want_x4) in [(0u64, 0xdead_beef_cafe_1111), (1u64, 0xdead_beef_cafe_2222)] {
+            g.cpu.state_mut().pc = join_edge_prog;
+            g.cpu.state_mut().x[0] = DATA_GVA + 0x500;
+            g.cpu.state_mut().x[5] = cond;
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(
+                g.cpu.state().x[2],
+                0xdead_beef_cafe_1111,
+                "{regs:?} join_edge x2 cond={cond}"
+            );
+            assert_eq!(
+                g.cpu.state().x[4],
+                want_x4,
+                "{regs:?} join_edge x4 cond={cond}"
+            );
+        }
+
+        // 3. Stolen base register caching + T1 stolen-reg cache preservation!
+        let (stolen_base, stolen_acc): (u32, u32) = match regs {
+            DbtRegs::Default => (26, 17),
+            DbtRegs::Go => (22, 23),
+        };
+        let enc_ldr_uimm = |rt: u32, rn: u32, off_bytes: u32| -> u32 {
+            0xf940_0000u32 | ((off_bytes / 8) << 10) | (rn << 5) | rt
+        };
+        let enc_add_reg =
+            |rd: u32, rn: u32, rm: u32| -> u32 { 0x8b00_0000u32 | (rm << 16) | (rn << 5) | rd };
+        let stolen_prog = CODE + 0x200;
+        g.code(
+            stolen_prog,
+            &[
+                enc_ldr_uimm(1, stolen_base, 0),
+                enc_add_reg(stolen_acc, stolen_acc, 1),
+                enc_ldr_uimm(2, stolen_base, 8),
+                enc_add_reg(stolen_acc, stolen_acc, 2),
+                enc_ldr_uimm(3, stolen_base, 16),
+                enc_add_reg(stolen_acc, stolen_acc, 3),
+                enc_ldr_uimm(4, stolen_base, 24),
+                enc_add_reg(stolen_acc, stolen_acc, 4),
+                SVC,
+            ],
+        );
+        write_u64s(host_data, 0, &[10, 20, 30, 40]);
+        let w_before = code_words(&space);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = stolen_prog;
+            s.x[stolen_base as usize] = DATA_GVA;
+            s.x[stolen_acc as usize] = 5;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let w_stolen = code_words(&space) - w_before;
+        assert_eq!(g.cpu.state().x[stolen_acc as usize], 105);
+        assert!(
+            w_stolen <= 34,
+            "{regs:?} stolen-base 4-load+acc block expected <= 34 host words, got {w_stolen}"
+        );
+
+        // 4. Upper guard-band boundary: base at 32 GiB - 4 KiB, 1st load at +0 succeeds (caching
+        //    T2 = H_BASE + 32 GiB - 4 KiB), 2nd cached load at +4096 crosses into 32 GiB!
+        //    Must trap via upper 64 KiB guard band -> guard.c -> Tier 0 and read high!
+        write_u64s(edge.page_ptr(1), 0, &[0x1111_aaaa_2222_bbbb]);
+        write_u64s(high.page_ptr(0), 0, &[0xdead_cafe_beef_0001]);
+        let upper_prog = CODE + 0x280;
+        g.code(
+            upper_prog,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]     (at 32 GiB - 4 KiB; caches T2!)
+                0xf948_0002, // ldr x2, [x0, #4096]  (T2 hit -> H_BASE + 32 GiB -> guard band -> Tier 0!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = upper_prog;
+        g.cpu.state_mut().x[0] = TOP_PAGE_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[1], 0x1111_aaaa_2222_bbbb);
+        assert_eq!(
+            g.cpu.state().x[2],
+            0xdead_cafe_beef_0001,
+            "{regs:?} upper guard band must fall back cleanly to Tier 0"
+        );
+
+        // 5. Lower guard-band boundary: base at 0, 1st load at +4096 validates base=0 (< 32 GiB)
+        //    and caches T2 = H_BASE + 0; 2nd cached load at #-16 hits lower 64 KiB guard band!
+        //    Also test SP=0 -> ldr [sp, #4096]; sub sp, sp, #16; ldr [sp, #0] (negative drift wrap!).
+        write_u64s(edge.page_ptr(0), 0, &[0x3333_cccc_4444_dddd]);
+        let lower_prog = CODE + 0x300;
+        g.code(
+            lower_prog,
+            &[
+                0xf948_0001, // ldr x1, [x0, #4096]  (x0=0 -> caches T2 = H_BASE + 0)
+                0xf85f_0002, // ldur x2, [x0, #-16]  (T2 hit -> H_BASE - 16 -> lower guard -> Tier 0!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = lower_prog;
+        g.cpu.state_mut().x[0] = 0;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x00ff_ffff_ffff_fff0, // TBI0-untagged (0 - 16)
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} lower guard band must report TBI0-untagged wrapped fault addr, never HostFault"
+        );
+        assert_eq!(g.cpu.state().x[1], 0x3333_cccc_4444_dddd);
+        assert_eq!(g.cpu.state().pc, lower_prog + 4);
+
+        let lower_sp_prog = CODE + 0x340;
+        g.code(
+            lower_sp_prog,
+            &[
+                0xf948_03e1, // ldr x1, [sp, #4096]  (sp=0 -> caches T2 = H_BASE + 0)
+                0xd100_43ff, // sub sp, sp, #16      (sp wraps to 0xffff...fff0, t2_base_off = -16)
+                0xf940_03e2, // ldr x2, [sp, #0]     (T2 hit [T2, #-16] -> lower guard -> Tier 0!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = lower_sp_prog;
+        g.cpu.state_mut().sp = 0;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x00ff_ffff_ffff_fff0, // TBI0-untagged (0 - 16)
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} wrapped SP via t2_base_off must trap cleanly in lower guard band"
+        );
+        assert_eq!(g.cpu.state().x[1], 0x3333_cccc_4444_dddd);
+        assert_eq!(g.cpu.state().sp, 0xffff_ffff_ffff_fff0);
+        assert_eq!(g.cpu.state().pc, lower_sp_prog + 8);
+
+        // 6. Cumulative SP drift exceeding ±16 KiB safety bound forces re-validation!
+        //    Start sp = 4096 (0x1000): ldr [sp, #0] caches T2; 5x `sub sp, sp, #4096` = -20 KiB
+        //    (> 16 KiB cap -> kills T2 & clears arena_ok_mask[31], wrapping sp to 0xffff...c000);
+        //    subsequent `ldr x2, [sp, #0]` MUST re-check SP -> R_INTERP -> exact fault!
+        let drift_prog = CODE + 0x380;
+        g.code(
+            drift_prog,
+            &[
+                0xf940_03e1, // ldr x1, [sp, #0]
+                0xd140_07ff, // sub sp, sp, #4096 (-4 KiB)
+                0xd140_07ff, // sub sp, sp, #4096 (-8 KiB)
+                0xd140_07ff, // sub sp, sp, #4096 (-12 KiB)
+                0xd140_07ff, // sub sp, sp, #4096 (-16 KiB)
+                0xd140_07ff, // sub sp, sp, #4096 (-20 KiB > 16 KiB cap -> kills T2!)
+                0xf940_03e2, // ldr x2, [sp, #0]  (must re-validate -> R_INTERP -> fault!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = drift_prog;
+        g.cpu.state_mut().sp = LOW_PAGE_GVA;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x00ff_ffff_ffff_c000, // TBI0-untagged (4096 - 20480)
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} cumulative SP drift > 16 KiB must force re-validation"
+        );
+        assert_eq!(g.cpu.state().x[1], 0x3333_cccc_4444_dddd);
+        assert_eq!(g.cpu.state().sp, 0xffff_ffff_ffff_c000);
+        assert_eq!(g.cpu.state().pc, drift_prog + 24);
+
+        // Also verify valid bounded SP drift (`sub sp, #64; str [sp]; add sp, #64; ldur [sp, #-64]`):
+        let drift_ok_prog = CODE + 0x3c0;
+        g.code(
+            drift_ok_prog,
+            &[
+                0xf940_03e0, // ldr x0, [sp, #0]
+                0xd101_03ff, // sub sp, sp, #64    (t2_base_off = -64)
+                0xf900_03e1, // str x1, [sp, #0]   (T2 hit: [T2, #-64]!)
+                0x9101_03ff, // add sp, sp, #64    (t2_base_off = 0)
+                0xf85c_03e2, // ldur x2, [sp, #-64] (T2 hit: [T2, #-64]!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = drift_ok_prog;
+        g.cpu.state_mut().sp = DATA_GVA + 2 * PAGE_SIZE;
+        g.cpu.state_mut().x[1] = 0x7777_8888_9999_aaaa;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[2], 0x7777_8888_9999_aaaa);
+        assert_eq!(g.cpu.state().sp, DATA_GVA + 2 * PAGE_SIZE);
+
+        // 7. Prologue/epilogue pre/post-index `stp/ldp [sp, #-64]!` / `[sp], #64` + code size +
+        //    demand fault mid-prologue (verifying SP writeback did NOT run on fault!).
+        let pro_prog = CODE + 0x400;
+        g.code(
+            pro_prog,
+            &[
+                0xa9bc_7bfd, // stp x29, x30, [sp, #-64]!
+                0x9100_03fd, // mov x29, sp
+                0xa901_53f3, // stp x19, x20, [sp, #16]
+                0xa902_5bf5, // stp x21, x22, [sp, #32]
+                0xf900_1bf7, // str x23, [sp, #48]
+                0xa941_53f3, // ldp x19, x20, [sp, #16]
+                0xa942_5bf5, // ldp x21, x22, [sp, #32]
+                0xa8c4_7bfd, // ldp x29, x30, [sp], #64
+                SVC,
+            ],
+        );
+        let w_before = code_words(&space);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = pro_prog;
+            s.sp = DATA_GVA + 3 * PAGE_SIZE;
+            s.x[19] = 0x19;
+            s.x[20] = 0x20;
+            s.x[21] = 0x21;
+            s.x[22] = 0x22;
+            s.x[23] = 0x23;
+            s.x[29] = 0x29;
+            s.x[30] = 0x30;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let w_pro = code_words(&space) - w_before;
+        assert_eq!(g.cpu.state().sp, DATA_GVA + 3 * PAGE_SIZE);
+        assert_eq!(g.cpu.state().x[29], 0x29);
+        assert_eq!(g.cpu.state().x[30], 0x30);
+        assert_eq!(g.cpu.state().x[19], 0x19);
+        assert_eq!(g.cpu.state().x[22], 0x22);
+        // Uncached Direct Arena: 2(kick)+8(stp!)+1(mov)+4+2+2+2+2+3 + 3*4(stubs) = 38..40 words;
+        // Cached SP path: 2(kick)+8(stp!)+1(mov)+1+1+1+1+1+2 + 3*4(stubs) = 30 words in Default.
+        if matches!(regs, DbtRegs::Default) {
+            assert!(
+                w_pro <= 30,
+                "Default prologue+epilogue expected <= 30 host words (uncached ~39), got {w_pro}"
+            );
+        }
+
+        // Demand fault mid-prologue on 2nd chained `stp [sp, #-16]!` (T2 hit with eff_off = -16!):
+        arena.reset_prot_none(DATA_GVA, PAGE_SIZE as usize);
+        let pro_fault_prog = CODE + 0x480;
+        g.code(
+            pro_fault_prog,
+            &[
+                0xa9be_7bfd, // stp x29, x30, [sp, #-32]!  (writes DATA+4096, succeeds!)
+                0xa9bf_53f3, // stp x19, x20, [sp, #-16]!  (T2 hit -> writes DATA+4080 -> SIGSEGV!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = pro_fault_prog;
+            s.sp = DATA_GVA + PAGE_SIZE + 32;
+            s.x[19] = 0xaaaa_1111;
+            s.x[20] = 0xbbbb_2222;
+            s.x[29] = 0xcccc_3333;
+            s.x[30] = 0xdddd_4444;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + PAGE_SIZE - 16,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} mid-prologue chained stp! demand fault"
+        );
+        assert_eq!(g.cpu.state().pc, pro_fault_prog + 4);
+        assert_eq!(
+            g.cpu.state().sp,
+            DATA_GVA + PAGE_SIZE,
+            "{regs:?} SP writeback must NOT have executed on faulting stp!"
+        );
+        data.mirror_pages(&arena, DATA_GVA, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().sp, DATA_GVA + PAGE_SIZE - 16);
+        unsafe {
+            let p = host_data.add(PAGE_SIZE as usize - 16).cast::<u64>();
+            assert_eq!(p.read_volatile(), 0xaaaa_1111);
+            assert_eq!(p.add(1).read_volatile(), 0xbbbb_2222);
+        }
+
+        // 8. `M_LITERAL` folding:
+        //    (a) 4 adjacent literals < 32 GiB (folded at translate time + T2 const reuse: 1 insn each!)
+        //    (b) `M_LITERAL` >= 32 GiB (at HIGH_LIT_GVA = 64 GiB) falls back cleanly via Tier 0!
+        let enc_ldr_lit_x = |rt: u32, off_bytes: i32| -> u32 {
+            0x5800_0000u32 | ((((off_bytes >> 2) as u32) & 0x7ffff) << 5) | rt
+        };
+        let enc_ldr_lit_d = |rt: u32, off_bytes: i32| -> u32 {
+            0x5c00_0000u32 | ((((off_bytes >> 2) as u32) & 0x7ffff) << 5) | rt
+        };
+        write_u32s(
+            edge.page_ptr(2),
+            0,
+            &[
+                enc_ldr_lit_x(1, 0x40), // literal at +0x40
+                enc_ldr_lit_x(2, 0x44), // literal at +0x48 (T2 const hit!)
+                enc_ldr_lit_x(3, 0x48), // literal at +0x50 (T2 const hit!)
+                enc_ldr_lit_d(4, 0x4c), // literal at +0x58 (T2 const hit!)
+                SVC,
+            ],
+        );
+        write_u64s(
+            edge.page_ptr(2),
+            0x40,
+            &[
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_aaaa_bbbb_cccc,
+                0xdddd_eeee_ffff_0123,
+            ],
+        );
+        let w_before = code_words(&space);
+        g.cpu.state_mut().pc = LIT_CODE_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let w_lit = code_words(&space) - w_before;
+        assert_eq!(g.cpu.state().x[1], 0x1111_2222_3333_4444);
+        assert_eq!(g.cpu.state().x[2], 0x5555_6666_7777_8888);
+        assert_eq!(g.cpu.state().x[3], 0x9999_aaaa_bbbb_cccc);
+        assert_eq!(g.cpu.state().v[4][0], 0xdddd_eeee_ffff_0123);
+        // Uncached lowering emitted 4 * ~6 + stubs = ~40+ words; literal folding emits ~3 + 4*1 + entry/stubs <= 24 words.
+        assert!(
+            w_lit <= 24,
+            "{regs:?} 4x M_LITERAL block expected <= 24 host words (uncached ~40+), got {w_lit}"
+        );
+
+        // M_LITERAL >= 32 GiB at HIGH_LIT_GVA (64 GiB):
+        write_u32s(high.page_ptr(1), 0, &[enc_ldr_lit_x(1, 0x40), SVC]);
+        write_u64s(high.page_ptr(1), 0x40, &[0xbeef_cafe_1234_5678]);
+        g.cpu.state_mut().pc = HIGH_LIT_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(
+            g.cpu.state().x[1],
+            0xbeef_cafe_1234_5678,
+            "{regs:?} M_LITERAL >= 32 GiB must fall back cleanly to Tier 0"
+        );
+
+        // 9. Regression for stolen-base M_REG and out-of-range M_OFFSET (`base == T0` aliasing):
+        //    When rn is stolen (e.g. X28 in Default, X25 in Go), `base` is loaded into T0; M_REG
+        //    and out-of-range M_OFFSET overwrite T0 with `base + disp` and must NEVER treat T0 as
+        //    still equal to `base` (neither skipping bounds checks nor caching T2 as `rn`).
+        const FAR_OFF_GVA: u64 = DATA_GVA + 0x9000;
+        data.mirror_pages(
+            &arena,
+            FAR_OFF_GVA,
+            1,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        unsafe {
+            g.mmu
+                .map(
+                    FAR_OFF_GVA,
+                    data.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+        let stolen_b: u32 = match regs {
+            DbtRegs::Default => 28,
+            DbtRegs::Go => 25,
+        };
+        let b_sh = stolen_b << 5;
+        // 9a: CPython ceval SWAP pattern: ldur [xB,#-8], M_REG ldr/str [xB,x0,lsl#3], stur [xB,#-8]
+        write_u64s(
+            host_data,
+            0,
+            &[
+                0xaaaa_0000_0000_0000,
+                0xbbbb_1111_1111_1111, // [xB, #-16]
+                0xcccc_2222_2222_2222, // [xB, #-8]
+                0xdddd_3333_3333_3333,
+            ],
+        );
+        let swap_prog = CODE + 0x500;
+        g.code(
+            swap_prog,
+            &[
+                0xf85f_8004 | b_sh, // ldur x4, [xB, #-8]
+                0xf860_7802 | b_sh, // ldr  x2, [xB, x0, lsl #3]  (M_REG: x0 = -2 -> xB - 16)
+                0xf820_7804 | b_sh, // str  x4, [xB, x0, lsl #3]  (M_REG: must NOT poison T2!)
+                0xf81f_8002 | b_sh, // stur x2, [xB, #-8]         (must write xB - 8, NOT xB - 24!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = swap_prog;
+            s.x[stolen_b as usize] = DATA_GVA + 24;
+            s.x[0] = (-2i64) as u64;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        unsafe {
+            let p = host_data.cast::<u64>();
+            assert_eq!(
+                p.add(0).read_volatile(),
+                0xaaaa_0000_0000_0000,
+                "{regs:?} M_REG on stolen base must not clobber [xB, #-24]"
+            );
+            assert_eq!(
+                p.add(1).read_volatile(),
+                0xcccc_2222_2222_2222,
+                "{regs:?} M_REG str [xB, #-16] mismatch"
+            );
+            assert_eq!(
+                p.add(2).read_volatile(),
+                0xbbbb_1111_1111_1111,
+                "{regs:?} stur [xB, #-8] after M_REG on stolen base mismatch"
+            );
+        }
+
+        // 9b: M_REG on already-validated stolen base crossing >= 32 GiB must NOT skip lsr+cbnz!
+        write_u64s(high.page_ptr(0), 0, &[0xfeed_face_dead_beef]);
+        let high_mreg_prog = CODE + 0x540;
+        g.code(
+            high_mreg_prog,
+            &[
+                0xf940_0004 | b_sh, // ldr x4, [xB, #0]       (marks xB in arena_ok_mask!)
+                0xf860_6805 | b_sh, // ldr x5, [xB, x0]       (xB + x0 == HIGH_OVER_32G -> Tier 0!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = high_mreg_prog;
+            s.x[stolen_b as usize] = DATA_GVA;
+            s.x[0] = HIGH_OVER_32G - DATA_GVA;
+            s.x[5] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(
+            g.cpu.state().x[5],
+            0xfeed_face_dead_beef,
+            "{regs:?} M_REG >= 32 GiB on validated stolen base must fall back to Tier 0"
+        );
+
+        // 9c: Out-of-range M_OFFSET (`#0x9000 > 32768`) on stolen base must NOT poison T2 as `xB`!
+        write_u64s(host_data, 0, &[0x1122_3344_5566_7788]);
+        write_u64s(
+            data.page_ptr(1),
+            0,
+            &[0x99aa_bbcc_ddee_ff00, 0x0102_0304_0506_0708],
+        );
+        let far_off_prog = CODE + 0x580;
+        g.code(
+            far_off_prog,
+            &[
+                0x3de4_0000 | b_sh, // ldr q0, [xB, #0x9000]  (imm > 32768: overwrites T0!)
+                0xf940_0003 | b_sh, // ldr x3, [xB, #0]       (must read DATA_GVA, NOT +0x9000!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = far_off_prog;
+            s.x[stolen_b as usize] = DATA_GVA;
+            s.x[3] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().v[0][0], 0x99aa_bbcc_ddee_ff00);
+        assert_eq!(g.cpu.state().v[0][1], 0x0102_0304_0506_0708);
+        assert_eq!(
+            g.cpu.state().x[3],
+            0x1122_3344_5566_7788,
+            "{regs:?} out-of-range M_OFFSET on stolen base must not poison T2"
+        );
+
+        // 10. Direct Arena hot trace compilation (BL/RET inlining + emit_trace_set_lr X30
+        //     invalidation + intra-trace T2 caching). Put the loop in mirrored `LIT_CODE_GVA` so
+        //     `ldr w6, [x30, #0]` inside the callee executes natively off the arena and fails
+        //     immediately if `emit_trace_set_lr` forgets to invalidate cached `T2` for `x30`.
+        let trace_loop = LIT_CODE_GVA + 0x100;
+        let trace_insns: [u32; 8] = [
+            0xaa00_03fe, // mov x30, x0 (x30 = DATA_GVA)
+            0xf940_03c3, // ldr x3, [x30, #0] (caches T2 = x30 | H_BASE)
+            0x9400_000e, // bl +0x38 (trace_callee = trace_loop + 0x40; overwrites x30!)
+            0x8b03_0042, // add x2, x2, x3 (return word at trace_loop + 0xc)
+            0x8b04_0042, // add x2, x2, x4
+            0xf100_0421, // subs x1, x1, #1
+            0x54ff_ff41, // b.ne -24 (trace_loop)
+            SVC,
+        ];
+        let callee_insns: [u32; 5] = [
+            0xb940_03c6, // ldr w6, [x30, #0] (must read 0x8b03_0042, NOT [DATA_GVA]!)
+            0xf940_0404, // ldr x4, [x0, #8]  (caches T2 = x0 | H_BASE)
+            0xf940_0805, // ldr x5, [x0, #16] (T2 hit inside trace)
+            0x8b05_0084, // add x4, x4, x5
+            0xd65f_03c0, // ret
+        ];
+        write_u64s(host_data, 0, &[3, 5, 7]);
+        write_u32s(edge.page_ptr(2), 0x100, &trace_insns);
+        write_u32s(edge.page_ptr(2), 0x140, &callee_insns);
+        let traces_before = dbt.stats().traces;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = trace_loop;
+            s.x[0] = DATA_GVA;
+            s.x[1] = 5_000;
+            s.x[2] = 0;
+            s.x[6] = 0;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert!(
+            dbt.stats().traces > traces_before,
+            "{regs:?} Direct Arena hot BL/RET loop should compile a trace"
+        );
+        assert_eq!(g.cpu.state().x[2], 5_000 * (3 + 5 + 7));
+        assert_eq!(
+            g.cpu.state().x[6],
+            0x8b03_0042,
+            "{regs:?} emit_trace_set_lr must invalidate cached T2 for x30 inside Direct Arena trace"
+        );
+
+        if matches!(regs, DbtRegs::Default) {
+            eprintln!(
+                "DIRECT_ARENA_JIT_WORDS: struct8={w_struct} stolen4={w_stolen} prologue_epilogue={w_pro} lit4={w_lit}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn direct_arena_trace_hoist_memop_and_leaf_inline() {
+    if !Dbt::is_supported()
+        || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as libc::c_long
+    {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    let arena = DirectArenaReservation::reserve();
+    let arena_base = arena.base;
+
+    const DATA_GVA: u64 = 0x0010_0000;
+    const DATA_PAGES: usize = 24; // 96 KiB for large > 64 KiB memop tests
+    const HIGH_OVER_32G: u64 = 0x10_0000_0000; // 64 GiB (outside 32 GiB arena)
+    let data_len = DATA_PAGES * PAGE_SIZE as usize;
+
+    let data = SharedMemfd::new(c"appine-da-hoist-memop", DATA_PAGES);
+    let high = SharedMemfd::new(c"appine-da-high", 2);
+    let write_u64s = |base: *mut u8, off: usize, vals: &[u64]| unsafe {
+        let p = base.add(off).cast::<u64>();
+        for (i, &v) in vals.iter().enumerate() {
+            p.add(i).write_volatile(v);
+        }
+    };
+
+    let mirror_map = |gva: u64, off: u64, len: usize, prot_flags: i32| {
+        assert_eq!(off % PAGE_SIZE, 0);
+        assert_eq!(len % PAGE_SIZE as usize, 0);
+        data.mirror_pages(
+            &arena,
+            gva,
+            (off / PAGE_SIZE) as usize,
+            len / PAGE_SIZE as usize,
+            prot_flags,
+        );
+    };
+    let mirror_none = |gva: u64, len: usize| {
+        arena.reset_prot_none(gva, len);
+    };
+
+    let b_imm = |from: u64, to: u64| -> u32 { 0x1400_0000 | branch_offset(from, to, 0x3ff_ffff) };
+    let bl_imm = |from: u64, to: u64| -> u32 { 0x9400_0000 | branch_offset(from, to, 0x3ff_ffff) };
+    let b_cond = |from: u64, to: u64, cond: u32| -> u32 { imm19(0x5400_0000, from, to, cond) };
+    let cbz_x = |from: u64, to: u64, rt: u32| -> u32 { imm19(0xb400_0000, from, to, rt) };
+    let cbnz_x = |from: u64, to: u64, rt: u32| -> u32 { imm19(0xb500_0000, from, to, rt) };
+    const RET: u32 = 0xd65f_03c0;
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        mirror_map(DATA_GVA, 0, data_len, libc::PROT_READ | libc::PROT_WRITE);
+        let space =
+            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut g = Guest::new();
+        unsafe {
+            g.mmu
+                .map(
+                    DATA_GVA,
+                    data.page_non_null(0),
+                    data_len as u64,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    HIGH_OVER_32G,
+                    high.page_non_null(0),
+                    2 * PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+
+        // ---- Part A: Direct Arena dbt_trace multi-block hot-loop hoisting + faults + FP ----
+        let stolen_b: u32 = match regs {
+            DbtRegs::Default => 26,
+            DbtRegs::Go => 22,
+        };
+        let b_sh = stolen_b << 5;
+        let head = CODE;
+        let mid = CODE + 0x40;
+        let cold = CODE + 0x80;
+        let latch = CODE + 0xc0;
+        let done = CODE + 0x100;
+
+        // Multi-block loop using:
+        // - normal invariant base X1 (reads [X1, #0] and [X1, #8])
+        // - stolen invariant base xB (reads [xB, #0] and writes [xB, #8], plus M_REG [xB, X4, lsl #3])
+        // - invariant SP (reads [sp, #0])
+        // - FP accumulation `fadd d0, d0, d1` (exercises uses_fp loop_off hoisting!)
+        g.code(
+            head,
+            &[
+                0xf940_0025,              // ldr x5, [x1, #0]
+                0xf940_03e6,              // ldr x6, [sp, #0]
+                cbz_x(head + 8, cold, 3), // cold path when x3 == 0
+                b_imm(head + 12, mid),
+            ],
+        );
+        g.code(
+            mid,
+            &[
+                0xf940_0427,        // ldr x7, [x1, #8]
+                0xf940_0008 | b_sh, // ldr x8, [xB, #0]
+                0xf864_7809 | b_sh, // ldr x9, [xB, x4, lsl #3] (invariant M_REG!)
+                0x8b05_0042,        // add x2, x2, x5
+                0x8b06_0042,        // add x2, x2, x6
+                0x8b07_0042,        // add x2, x2, x7
+                0x8b08_0042,        // add x2, x2, x8
+                0x8b09_0042,        // add x2, x2, x9
+                0x1e61_2800,        // fadd d0, d0, d1
+                b_imm(mid + 36, latch),
+            ],
+        );
+        g.code(
+            cold,
+            &[
+                0x9100_0c42, // add x2, x2, #3
+                b_imm(cold + 4, latch),
+            ],
+        );
+        g.code(
+            latch,
+            &[
+                0xf900_0402 | b_sh,         // str x2, [xB, #8]
+                0xf100_0400,                // subs x0, x0, #1
+                b_cond(latch + 8, head, 1), // b.ne head
+                b_imm(latch + 12, done),
+            ],
+        );
+        g.code(done, &[SVC]);
+
+        write_u64s(data.page_ptr(0), 0, &[10, 20]); // [DATA+0], [DATA+8]
+        write_u64s(data.page_ptr(1), 0, &[30, 0, 40]); // [xB+0], [xB+8] (written), [xB+16] (M_REG x4=2)
+        write_u64s(data.page_ptr(2), 0, &[5]); // [sp+0]
+
+        let traces_before = dbt.stats().traces;
+        let grouped_before = dbt.stats().insns_grouped;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.sp = DATA_GVA + 2 * PAGE_SIZE;
+            s.x[0] = 4300;
+            s.x[1] = DATA_GVA;
+            s.x[2] = 0;
+            s.x[3] = 1; // hot path
+            s.x[4] = 2; // M_REG index -> +16
+            s.x[stolen_b as usize] = DATA_GVA + PAGE_SIZE;
+            s.v[0] = [0.0f64.to_bits(), 0];
+            s.v[1] = [1.5f64.to_bits(), 0];
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        let traces_delta = dbt.stats().traces - traces_before;
+        let grouped_delta = dbt.stats().insns_grouped - grouped_before;
+        assert!(
+            traces_delta >= 1,
+            "{regs:?} Direct Arena multi-block hot loop must compile a trace (got {traces_delta})"
+        );
+        assert!(
+            grouped_delta > 0,
+            "{regs:?} Direct Arena trace must hoist invariant bases (insns_grouped={grouped_delta})"
+        );
+        assert_eq!(g.cpu.state().x[2], 4300 * (10 + 5 + 20 + 30 + 40));
+        assert_eq!(f64::from_bits(g.cpu.state().v[0][0]), 4300.0 * 1.5);
+        assert_eq!(
+            unsafe { data.page_ptr(1).cast::<u64>().add(1).read_volatile() },
+            4300 * (10 + 5 + 20 + 30 + 40)
+        );
+
+        // A2: Side-exit inside compiled Direct Arena trace (x3 == 0 takes cold path!)
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.sp = DATA_GVA + 2 * PAGE_SIZE;
+            s.x[0] = 5;
+            s.x[1] = DATA_GVA;
+            s.x[2] = 100;
+            s.x[3] = 0; // cold path!
+            s.x[4] = 2;
+            s.x[stolen_b as usize] = DATA_GVA + PAGE_SIZE;
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[2], 100 + 5 * 3);
+
+        // A3: Mid-trace PROT_NONE demand-paging read fault on hoisted [xB, #0] + CoW RO write fault on [xB, #8]!
+        mirror_none(DATA_GVA + PAGE_SIZE, PAGE_SIZE as usize);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.sp = DATA_GVA + 2 * PAGE_SIZE;
+            s.x[0] = 3;
+            s.x[1] = DATA_GVA;
+            s.x[2] = 0;
+            s.x[3] = 1;
+            s.x[4] = 2;
+            s.x[stolen_b as usize] = DATA_GVA + PAGE_SIZE;
+            s.v[0] = [0.0f64.to_bits(), 0];
+            s.v[1] = [2.0f64.to_bits(), 0];
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + PAGE_SIZE,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} mid-trace PROT_NONE demand fault on hoisted stolen base"
+        );
+        assert_eq!(g.cpu.state().pc, mid + 4);
+        assert_eq!(g.cpu.state().x[5], 10);
+        assert_eq!(g.cpu.state().x[7], 20);
+        assert_eq!(g.cpu.state().x[stolen_b as usize], DATA_GVA + PAGE_SIZE);
+
+        // Remap xB page READ-ONLY (simulating CoW!) -> read succeeds, store [xB, #8] faults Write!
+        mirror_map(
+            DATA_GVA + PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE as usize,
+            libc::PROT_READ,
+        );
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + PAGE_SIZE + 8,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} mid-trace CoW RO write fault on hoisted stolen base"
+        );
+        assert_eq!(g.cpu.state().pc, latch);
+        assert_eq!(g.cpu.state().x[2], 10 + 5 + 20 + 30 + 40);
+        assert_eq!(f64::from_bits(g.cpu.state().v[0][0]), 2.0);
+
+        // Remap RW and finish remaining iterations cleanly!
+        mirror_map(
+            DATA_GVA + PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[2], 3 * (10 + 5 + 20 + 30 + 40));
+        assert_eq!(f64::from_bits(g.cpu.state().v[0][0]), 6.0);
+
+        // A4: Re-enter compiled trace with base >= 32 GiB (HIGH_OVER_32G): preheader R_UNGROUP
+        //     must exit cleanly and execute via Tier 0 with exact values!
+        write_u64s(high.page_ptr(0), 0, &[7, 8]);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.sp = DATA_GVA + 2 * PAGE_SIZE;
+            s.x[0] = 2;
+            s.x[1] = HIGH_OVER_32G; // >= 32 GiB -> preheader R_UNGROUP!
+            s.x[2] = 0;
+            s.x[3] = 1;
+            s.x[4] = 2;
+            s.x[stolen_b as usize] = DATA_GVA + PAGE_SIZE;
+            s.v[0] = [0.0f64.to_bits(), 0];
+            s.v[1] = [1.0f64.to_bits(), 0];
+        }
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(g.cpu.state().x[2], 2 * (7 + 5 + 8 + 30 + 40));
+
+        // A5: Page-crossing hoisted LDP with Rt == Rn and Rt2 == Rn inside a Direct Arena hot
+        //     trace (including out-of-imm7 offset exercising member_scratch): a demand-paging
+        //     fault on the second 8 bytes must preserve Rn cleanly for restart.
+        for &(rt2_aliases_rn, ldp_base) in &[(false, CODE + 0x780), (true, CODE + 0x800)] {
+            let ldp_head = ldp_base;
+            let ldp_body = ldp_base + 0x20;
+            let ldp_done = ldp_base + 0x60;
+            // Anchor the hoisted x1 group at offset 0 (DATA_GVA + 0xcf0), then place the affine
+            // LDP at offset +0x308 (DATA_GVA + 0xff8, > 504 imm7 limit, crossing into page 1).
+            let add_alias = if rt2_aliases_rn {
+                0x910c_2026 // add x6, x1, #0x308
+            } else {
+                0x910c_2025 // add x5, x1, #0x308
+            };
+            let ldp_insn = if rt2_aliases_rn {
+                0xa940_18c5 // ldp x5, x6, [x6]
+            } else {
+                0xa940_18a5 // ldp x5, x6, [x5]
+            };
+            g.code(
+                ldp_head,
+                &[cbz_x(ldp_head, ldp_done, 0), b_imm(ldp_head + 4, ldp_body)],
+            );
+            g.code(
+                ldp_body,
+                &[
+                    0xf940_0027, // ldr x7, [x1, #0]
+                    add_alias,
+                    ldp_insn,
+                    0x8b05_0042, // add x2, x2, x5
+                    0x8b06_0042, // add x2, x2, x6
+                    0x8b07_0042, // add x2, x2, x7
+                    0xd100_0400, // sub x0, x0, #1
+                    cbnz_x(ldp_body + 28, ldp_head, 0),
+                    b_imm(ldp_body + 32, ldp_done),
+                ],
+            );
+            g.code(ldp_done, &[SVC]);
+            write_u64s(data.page_ptr(0), 0xcf0, &[3]);
+            write_u64s(data.page_ptr(0), 0xff8, &[0x1111_2222_3333_4444]);
+            write_u64s(data.page_ptr(1), 0, &[0x5555_6666_7777_8888]);
+            let traces_before_ldp = dbt.stats().traces;
+            {
+                let s = g.cpu.state_mut();
+                s.pc = ldp_head;
+                s.x[0] = 5000;
+                s.x[1] = DATA_GVA + 0xcf0;
+                s.x[2] = 0;
+            }
+            run_to_svc(&mut dbt, &mut g.cpu);
+            let iter_sum = 3u64
+                .wrapping_add(0x1111_2222_3333_4444)
+                .wrapping_add(0x5555_6666_7777_8888);
+            assert_eq!(g.cpu.state().x[2], iter_sum.wrapping_mul(5000));
+            assert!(
+                dbt.stats().traces > traces_before_ldp,
+                "{regs:?} hoisted LDP loop (rt2={rt2_aliases_rn}) must compile as a trace"
+            );
+
+            // Remap page 1 PROT_NONE so the hoisted page-crossing LDP faults on the second half.
+            mirror_none(DATA_GVA + PAGE_SIZE, PAGE_SIZE as usize);
+            {
+                let s = g.cpu.state_mut();
+                s.pc = ldp_head;
+                s.x[0] = 3;
+                s.x[1] = DATA_GVA + 0xcf0;
+                s.x[2] = 0;
+            }
+            let exit = dbt.run(&mut g.cpu);
+            assert_eq!(
+                exit,
+                Exit::Fault {
+                    addr: DATA_GVA + PAGE_SIZE,
+                    access: Access::Read,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} hoisted page-crossing LDP (rt2={rt2_aliases_rn}) must fault on page 1"
+            );
+            assert_eq!(g.cpu.state().pc, ldp_body + 8);
+            let rn_val = if rt2_aliases_rn {
+                g.cpu.state().x[6]
+            } else {
+                g.cpu.state().x[5]
+            };
+            assert_eq!(
+                rn_val,
+                DATA_GVA + 0xff8,
+                "{regs:?} hoisted LDP (rt2={rt2_aliases_rn}) must not corrupt Rn before page-1 fault"
+            );
+
+            mirror_map(
+                DATA_GVA + PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            );
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(g.cpu.state().x[2], iter_sum.wrapping_mul(3));
+        }
+
+        // ---- Part B: Direct Arena In-Cache Libc memop Accelerators ----
+        // Real minimal ARM64 fallback implementations at distinct PCs so both in-cache hits AND
+        // demand-page / CoW / OOB fallbacks execute architecturally exact guest code!
+        let fn_memset = CODE + 0x200;
+        let fn_memcpy = CODE + 0x240;
+        let fn_memmove = CODE + 0x2a0;
+        let fn_memcmp = CODE + 0x300;
+        let fn_memchr = CODE + 0x360;
+        let fn_strlen = CODE + 0x3c0;
+        let fn_strcmp = CODE + 0x400;
+        let fn_strncmp = CODE + 0x460;
+        let call_site = CODE + 0x500;
+
+        // memset(x0=dst, x1=c, x2=n) -> x0=dst
+        g.code(
+            fn_memset,
+            &[
+                0xaa00_03e9, // mov x9, x0
+                0xaa02_03ea, // mov x10, x2
+                cbz_x(fn_memset + 8, fn_memset + 24, 10),
+                0x3800_1521, // strb w1, [x9], #1
+                0xd100_054a, // sub x10, x10, #1
+                cbnz_x(fn_memset + 20, fn_memset + 12, 10),
+                RET,
+            ],
+        );
+        // memcpy/memmove(x0=dst, x1=src, x2=n) -> x0=dst (overlap-safe!)
+        let emit_memmove_guest = |g: &mut Guest, base: u64| {
+            g.code(
+                base,
+                &[
+                    cbz_x(base, base + 76, 2),        // +0:  cbz x2, done
+                    0xeb01_001f,                      // +4:  cmp x0, x1
+                    b_cond(base + 8, base + 76, 0),   // +8:  b.eq done
+                    b_cond(base + 12, base + 48, 8),  // +12: b.hi bwd
+                    0xaa00_03e9,                      // +16: mov x9, x0
+                    0xaa01_03ea,                      // +20: mov x10, x1
+                    0xaa02_03eb,                      // +24: mov x11, x2
+                    0x3840_154c,                      // +28: ldrb w12, [x10], #1
+                    0x3800_152c,                      // +32: strb w12, [x9], #1
+                    0xd100_056b,                      // +36: sub x11, x11, #1
+                    cbnz_x(base + 40, base + 28, 11), // +40: cbnz x11, fwd
+                    RET,                              // +44: ret
+                    0x8b02_0009,                      // +48: bwd: add x9, x0, x2
+                    0x8b02_002a,                      // +52: add x10, x1, x2
+                    0xaa02_03eb,                      // +56: mov x11, x2
+                    0x385f_fd4c,                      // +60: ldrb w12, [x10, #-1]!
+                    0x381f_fd2c,                      // +64: strb w12, [x9, #-1]!
+                    0xd100_056b,                      // +68: sub x11, x11, #1
+                    cbnz_x(base + 72, base + 60, 11), // +72: cbnz x11, bwd_loop
+                    RET,                              // +76: done: ret
+                ],
+            );
+        };
+        emit_memmove_guest(&mut g, fn_memcpy);
+        emit_memmove_guest(&mut g, fn_memmove);
+
+        // memcmp(x0=a, x1=b, x2=n) -> x0
+        g.code(
+            fn_memcmp,
+            &[
+                cbz_x(fn_memcmp, fn_memcmp + 36, 2),        // +0: cbz x2, eq
+                0x3840_1409,                                // +4: ldrb w9, [x0], #1
+                0x3840_142a,                                // +8: ldrb w10, [x1], #1
+                0xcb0a_012b,                                // +12: sub x11, x9, x10
+                cbnz_x(fn_memcmp + 16, fn_memcmp + 28, 11), // +16: cbnz x11, diff
+                0xd100_0442,                                // +20: sub x2, x2, #1
+                cbnz_x(fn_memcmp + 24, fn_memcmp + 4, 2),   // +24: cbnz x2, loop
+                0xaa0b_03e0,                                // +28: diff: mov x0, x11
+                RET,                                        // +32: ret
+                0xd280_0000,                                // +36: eq: mov x0, #0
+                RET,                                        // +40: ret
+            ],
+        );
+        // memchr(x0=s, x1=c, x2=n) -> x0
+        g.code(
+            fn_memchr,
+            &[
+                0x9240_1c21,                              // +0: and x1, x1, #0xff
+                cbz_x(fn_memchr + 4, fn_memchr + 36, 2),  // +4: cbz x2, notfound
+                0x3840_1409,                              // +8: ldrb w9, [x0], #1
+                0xcb01_0129,                              // +12: sub x9, x9, x1
+                cbz_x(fn_memchr + 16, fn_memchr + 28, 9), // +16: cbz x9, found
+                0xd100_0442,                              // +20: sub x2, x2, #1
+                cbnz_x(fn_memchr + 24, fn_memchr + 8, 2), // +24: cbnz x2, loop
+                0xd100_0400,                              // +28: found: sub x0, x0, #1
+                RET,                                      // +32: ret
+                0xd280_0000,                              // +36: notfound: mov x0, #0
+                RET,                                      // +40: ret
+            ],
+        );
+        // strlen(x0=s) -> x0
+        g.code(
+            fn_strlen,
+            &[
+                0xaa00_03e9,                              // +0: mov x9, x0
+                0x3840_152a,                              // +4: ldrb w10, [x9], #1
+                cbnz_x(fn_strlen + 8, fn_strlen + 4, 10), // +8: cbnz x10, loop
+                0xd100_0529,                              // +12: sub x9, x9, #1
+                0xcb00_0120,                              // +16: sub x0, x9, x0
+                RET,                                      // +20: ret
+            ],
+        );
+        // strcmp(x0=a, x1=b) -> x0
+        g.code(
+            fn_strcmp,
+            &[
+                0x3840_1409,                                // +0: ldrb w9, [x0], #1
+                0x3840_142a,                                // +4: ldrb w10, [x1], #1
+                0xcb0a_012b,                                // +8: sub x11, x9, x10
+                cbnz_x(fn_strcmp + 12, fn_strcmp + 20, 11), // +12: cbnz x11, done
+                cbnz_x(fn_strcmp + 16, fn_strcmp, 9),       // +16: cbnz x9, loop
+                0xaa0b_03e0,                                // +20: done: mov x0, x11
+                RET,                                        // +24: ret
+            ],
+        );
+        // strncmp(x0=a, x1=b, x2=n) -> x0
+        g.code(
+            fn_strncmp,
+            &[
+                cbz_x(fn_strncmp, fn_strncmp + 40, 2),        // +0: cbz x2, eq
+                0x3840_1409,                                  // +4: ldrb w9, [x0], #1
+                0x3840_142a,                                  // +8: ldrb w10, [x1], #1
+                0xcb0a_012b,                                  // +12: sub x11, x9, x10
+                cbnz_x(fn_strncmp + 16, fn_strncmp + 32, 11), // +16: cbnz x11, diff
+                cbz_x(fn_strncmp + 20, fn_strncmp + 32, 9),   // +20: cbz x9, diff
+                0xd100_0442,                                  // +24: sub x2, x2, #1
+                cbnz_x(fn_strncmp + 28, fn_strncmp + 4, 2),   // +28: cbnz x2, loop
+                0xaa0b_03e0,                                  // +32: diff: mov x0, x11
+                RET,                                          // +36: ret
+                0xd280_0000,                                  // +40: eq: mov x0, #0
+                RET,                                          // +44: ret
+            ],
+        );
+
+        space.set_memops(&[
+            DbtMemop {
+                pc: fn_memset,
+                kind: MEMOP_MEMSET,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: fn_memcpy,
+                kind: MEMOP_MEMCPY,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: fn_memmove,
+                kind: MEMOP_MEMMOVE,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: fn_memcmp,
+                kind: MEMOP_MEMCMP,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: fn_memchr,
+                kind: MEMOP_MEMCHR,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: fn_strlen,
+                kind: MEMOP_STRLEN,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: fn_strcmp,
+                kind: MEMOP_STRCMP,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: fn_strncmp,
+                kind: MEMOP_STRNCMP,
+                reserved: 0,
+            },
+        ]);
+
+        // Helper: invoke memop via BL at `call_site`, checking NZCV and X3..X8 preservation!
+        let call_memop =
+            |g: &mut Guest, dbt: &mut Dbt, target: u64, x0: u64, x1: u64, x2: u64| -> (u64, u64) {
+                g.code(call_site, &[bl_imm(call_site, target), SVC]);
+                dbt.invalidate(&g.cpu, call_site, 8);
+                let interp_before = dbt.stats().exits_interp;
+                {
+                    let s = g.cpu.state_mut();
+                    s.pc = call_site;
+                    s.x[0] = x0;
+                    s.x[1] = x1;
+                    s.x[2] = x2;
+                    s.x[3] = 0x3333_0000_0000_0003;
+                    s.x[4] = 0x4444_0000_0000_0004;
+                    s.x[5] = 0x5555_0000_0000_0005;
+                    s.x[6] = 0x6666_0000_0000_0006;
+                    s.x[7] = 0x7777_0000_0000_0007;
+                    s.x[8] = 0x8888_0000_0000_0008;
+                    s.nzcv = 0xa000_0000;
+                }
+                run_to_svc(dbt, &mut g.cpu);
+                let s = g.cpu.state();
+                assert_eq!(s.x[3], 0x3333_0000_0000_0003, "{regs:?} x3 clobbered");
+                assert_eq!(s.x[4], 0x4444_0000_0000_0004, "{regs:?} x4 clobbered");
+                assert_eq!(s.x[5], 0x5555_0000_0000_0005, "{regs:?} x5 clobbered");
+                assert_eq!(s.x[6], 0x6666_0000_0000_0006, "{regs:?} x6 clobbered");
+                assert_eq!(s.x[7], 0x7777_0000_0000_0007, "{regs:?} x7 clobbered");
+                assert_eq!(s.x[8], 0x8888_0000_0000_0008, "{regs:?} x8 clobbered");
+                (s.x[0], dbt.stats().exits_interp - interp_before)
+            };
+
+        let host_slice = |off: usize, len: usize| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(data.host.add(off), len) }
+        };
+        let host_slice_mut = |off: usize, len: usize| -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(data.host.add(off), len) }
+        };
+
+        // B1: memset (tiny 0/17, in-cache 32/33/4096 cross-page, large 8192 via exec_memop)
+        for &(off, len, byte, expect_in_cache) in &[
+            (0usize, 0usize, 0x11u8, false),
+            (5, 17, 0x22, false),
+            (1, 32, 0x33, true),
+            (3, 33, 0x44, true),
+            (4080, 4096, 0x55, true), // crosses page 0 -> page 1!
+            (0, 8192, 0x66, false),   // > 4 KiB -> exec_memop host NEON!
+        ] {
+            host_slice_mut(0, 12288).fill(0xee);
+            let (ret, interps) = call_memop(
+                &mut g,
+                &mut dbt,
+                fn_memset,
+                DATA_GVA + off as u64,
+                byte as u64,
+                len as u64,
+            );
+            assert_eq!(ret, DATA_GVA + off as u64, "{regs:?} memset ret len={len}");
+            if expect_in_cache {
+                assert_eq!(
+                    interps, 0,
+                    "{regs:?} memset len={len} must hit in-cache helper"
+                );
+                assert_eq!(g.cpu.state().nzcv, 0xa000_0000, "{regs:?} memset NZCV");
+            }
+            assert!(host_slice(off, len).iter().all(|&b| b == byte));
+            if off > 0 {
+                assert_eq!(host_slice(off - 1, 1)[0], 0xee);
+            }
+            assert_eq!(host_slice(off + len, 1)[0], 0xee);
+        }
+
+        // B2: memcpy / memmove (unaligned, cross-page, large > 4 KiB, forward & backward overlap)
+        for &(dst_off, src_off, len, expect_in_cache) in &[
+            (200usize, 0usize, 0usize, false),
+            (201, 3, 19, false),
+            (203, 5, 32, true),
+            (4085, 7, 137, true), // unaligned cross-page!
+            (4096, 0, 4096, true),
+            (16384, 0, 16384, false), // > 4 KiB -> exec_memop!
+            (100, 116, 128, true),    // forward overlap (dst < src)
+            (116, 100, 128, true),    // backward overlap (dst > src)
+            (100, 100, 128, true),    // identical dst == src
+        ] {
+            let mut expected = vec![0u8; 32768];
+            for (i, b) in expected.iter_mut().enumerate() {
+                *b = ((i * 73 + 19) & 0xff) as u8;
+            }
+            host_slice_mut(0, 32768).copy_from_slice(&expected);
+            expected.copy_within(src_off..src_off + len, dst_off);
+            let target = if dst_off > src_off && dst_off < src_off + len {
+                fn_memmove
+            } else {
+                fn_memcpy
+            };
+            let (ret, interps) = call_memop(
+                &mut g,
+                &mut dbt,
+                target,
+                DATA_GVA + dst_off as u64,
+                DATA_GVA + src_off as u64,
+                len as u64,
+            );
+            assert_eq!(ret, DATA_GVA + dst_off as u64);
+            if expect_in_cache {
+                assert_eq!(
+                    interps, 0,
+                    "{regs:?} memmove len={len} must hit in-cache helper"
+                );
+                assert_eq!(g.cpu.state().nzcv, 0xa000_0000);
+            }
+            assert_eq!(
+                host_slice(0, 32768),
+                expected.as_slice(),
+                "{regs:?} memmove len={len}"
+            );
+        }
+
+        // B3: Overlapping backward memmove crossing into a PROT_NONE demand-paged page + CoW RO dst:
+        //     PROVES zero corruption of src before fault and 100% exact copy after demand-page!
+        {
+            let mut expected = vec![0u8; 8192];
+            for (i, b) in expected.iter_mut().enumerate() {
+                *b = ((i * 37 + 5) & 0xff) as u8;
+            }
+            host_slice_mut(0, 8192).copy_from_slice(&expected);
+            let src_off = 3000usize;
+            let dst_off = 3100usize;
+            let len = 2000usize; // dst spans page 0 (3100..4096) -> page 1 (4096..5100)
+            let before_fault_snap = expected.clone();
+            expected.copy_within(src_off..src_off + len, dst_off);
+
+            // Make page 1 PROT_NONE!
+            mirror_none(DATA_GVA + PAGE_SIZE, PAGE_SIZE as usize);
+            g.code(call_site, &[bl_imm(call_site, fn_memmove), SVC]);
+            dbt.invalidate(&g.cpu, call_site, 8);
+            {
+                let s = g.cpu.state_mut();
+                s.pc = call_site;
+                s.x[0] = DATA_GVA + dst_off as u64;
+                s.x[1] = DATA_GVA + src_off as u64;
+                s.x[2] = len as u64;
+            }
+            // In-cache probe faults on page 1 -> guard.c returns 2 -> guest memmove runs ->
+            // guest bwd loop reads src[len-1] on page 1 FIRST -> page 0 must be 100% untouched!
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Fault {
+                    addr: DATA_GVA + (src_off + len - 1) as u64,
+                    access: Access::Read,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} overlapping memmove PROT_NONE demand fault"
+            );
+            assert_eq!(
+                host_slice(0, 4096),
+                &before_fault_snap[..4096],
+                "{regs:?} overlapping memmove must NOT corrupt page 0 before page 1 fault!"
+            );
+
+            // Remap page 1 READ-ONLY (CoW) -> still faults Write with zero corruption!
+            mirror_map(
+                DATA_GVA + PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE as usize,
+                libc::PROT_READ,
+            );
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Fault {
+                    addr: DATA_GVA + (dst_off + len - 1) as u64,
+                    access: Access::Write,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} overlapping memmove CoW RO write fault"
+            );
+            assert_eq!(host_slice(0, 4096), &before_fault_snap[..4096]);
+
+            // Remap page 1 RW and resume -> exact overlapping copy!
+            mirror_map(
+                DATA_GVA + PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            );
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(g.cpu.state().x[0], DATA_GVA + dst_off as u64);
+            assert_eq!(host_slice(0, 8192), expected.as_slice());
+        }
+
+        // B4: memcmp (equal, diff, unsigned 0xff vs 0x01, > 64 KiB exec_memop)
+        {
+            host_slice_mut(0, 8192).fill(0x41);
+            host_slice_mut(8192, 8192).fill(0x41);
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_memcmp, DATA_GVA, DATA_GVA + 8192, 4100);
+            assert_eq!(r, 0);
+            assert_eq!(interps, 0);
+
+            host_slice_mut(35, 1)[0] = 0xff;
+            host_slice_mut(8192 + 35, 1)[0] = 0x01;
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_memcmp, DATA_GVA, DATA_GVA + 8192, 37);
+            assert!(
+                (r as i64) > 0,
+                "{regs:?} memcmp 0xff vs 0x01 must be positive, got {}",
+                r as i64
+            );
+            assert_eq!(interps, 0);
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_memcmp, DATA_GVA + 8192, DATA_GVA, 37);
+            assert!(
+                (r as i64) < 0,
+                "{regs:?} memcmp 0x01 vs 0xff must be negative, got {}",
+                r as i64
+            );
+            assert_eq!(interps, 0);
+
+            // > 64 KiB -> exec_memop
+            host_slice_mut(0, 70000).fill(0x2a);
+            host_slice_mut(70000, 4).fill(0x2a);
+            let (r, _) = call_memop(&mut g, &mut dbt, fn_memcmp, DATA_GVA, DATA_GVA + 4, 68000);
+            assert_eq!(r, 0);
+        }
+
+        // B5: strlen, memchr, strcmp, strncmp (unaligned 0..7, cross-page, PROT_NONE guard right
+        //     after NUL, PROT_NONE demand-page mid-string, strlen(NULL) exact fault!)
+        {
+            // Unaligned strlen (offsets 0..7) + cross-page strlen (5000 B)
+            for align in 0usize..8 {
+                let len = 13 + align * 3;
+                host_slice_mut(0, 64).fill(0);
+                host_slice_mut(align, len).fill(b'a');
+                let (r, interps) =
+                    call_memop(&mut g, &mut dbt, fn_strlen, DATA_GVA + align as u64, 0, 0);
+                assert_eq!(r, len as u64, "{regs:?} strlen align={align}");
+                assert_eq!(interps, 0);
+            }
+            host_slice_mut(0, 6000).fill(b'x');
+            host_slice_mut(5000, 1)[0] = 0;
+            let (r, interps) = call_memop(&mut g, &mut dbt, fn_strlen, DATA_GVA, 0, 0);
+            assert_eq!(r, 5000);
+            assert_eq!(interps, 0);
+
+            // String ending 2 bytes before a PROT_NONE guard page:
+            mirror_none(DATA_GVA + PAGE_SIZE, PAGE_SIZE as usize);
+            host_slice_mut(4093, 3).copy_from_slice(b"hi\0");
+            let (r, interps) = call_memop(&mut g, &mut dbt, fn_strlen, DATA_GVA + 4093, 0, 0);
+            assert_eq!(r, 2, "{regs:?} strlen 2B before PROT_NONE page");
+            assert_eq!(
+                interps, 0,
+                "{regs:?} aligned strlen must NOT fault at page end"
+            );
+
+            // strcmp / strncmp with 2B string right before a PROT_NONE page: page-safe chunking
+            // must complete in-cache without faulting on page 1 or falling back to guest code!
+            host_slice_mut(0, 3).copy_from_slice(b"hi\0");
+            // Warm fn_strcmp / fn_strncmp memop entry blocks first so any fallback to fn_strcmp+4
+            // would translate an extra block.
+            let (r, interps) = call_memop(&mut g, &mut dbt, fn_strcmp, DATA_GVA, DATA_GVA, 0);
+            assert_eq!(r, 0);
+            assert_eq!(interps, 0);
+            let (r, interps) = call_memop(&mut g, &mut dbt, fn_strncmp, DATA_GVA, DATA_GVA, 100);
+            assert_eq!(r, 0);
+            assert_eq!(interps, 0);
+            let blocks_before_tail_cmp = dbt.stats().blocks;
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_strcmp, DATA_GVA + 4093, DATA_GVA, 0);
+            assert_eq!(r, 0, "{regs:?} strcmp 2B before PROT_NONE page");
+            assert_eq!(interps, 0);
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_strncmp, DATA_GVA + 4093, DATA_GVA, 100);
+            assert_eq!(r, 0, "{regs:?} strncmp 2B before PROT_NONE page");
+            assert_eq!(interps, 0);
+            // call_site is invalidated twice (2 blocks); guest fn_strcmp+4 / fn_strncmp+4 must NOT
+            // have been translated (no SIGSEGV fallback into guest libc).
+            assert_eq!(
+                dbt.stats().blocks - blocks_before_tail_cmp,
+                2,
+                "{regs:?} page-tail strcmp/strncmp must stay in-cache without SIGSEGV fallback"
+            );
+
+            // strlen crossing into PROT_NONE demand-paged page -> exact Read fault -> map -> exact len!
+            host_slice_mut(4090, 6).fill(b'z');
+            host_slice_mut(4096, 10).fill(b'z');
+            host_slice_mut(4106, 1)[0] = 0;
+            g.code(call_site, &[bl_imm(call_site, fn_strlen), SVC]);
+            dbt.invalidate(&g.cpu, call_site, 8);
+            g.cpu.state_mut().pc = call_site;
+            g.cpu.state_mut().x[0] = DATA_GVA + 4090;
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Fault {
+                    addr: DATA_GVA + PAGE_SIZE,
+                    access: Access::Read,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} strlen crossing into PROT_NONE demand page"
+            );
+            mirror_map(
+                DATA_GVA + PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            );
+            run_to_svc(&mut dbt, &mut g.cpu);
+            assert_eq!(g.cpu.state().x[0], 16);
+
+            // strlen(NULL) -> exact guest Fault at addr 0 (never HostFault!)
+            g.code(call_site, &[bl_imm(call_site, fn_strlen), SVC]);
+            dbt.invalidate(&g.cpu, call_site, 8);
+            g.cpu.state_mut().pc = call_site;
+            g.cpu.state_mut().x[0] = 0;
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Fault {
+                    addr: 0,
+                    access: Access::Read,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} strlen(NULL) must report exact guest fault at 0"
+            );
+
+            // memchr (pre-aligned, word hit, tail hit, not-found, n=u64::MAX)
+            host_slice_mut(0, 256).fill(b'A');
+            host_slice_mut(1, 1)[0] = b'!';
+            host_slice_mut(19, 1)[0] = b'?';
+            host_slice_mut(67, 1)[0] = b'#';
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_memchr, DATA_GVA + 1, b'!' as u64, 100);
+            assert_eq!(r, DATA_GVA + 1);
+            assert_eq!(interps, 0);
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_memchr, DATA_GVA + 2, b'?' as u64, 100);
+            assert_eq!(r, DATA_GVA + 19);
+            assert_eq!(interps, 0);
+            let (r, interps) = call_memop(
+                &mut g,
+                &mut dbt,
+                fn_memchr,
+                DATA_GVA + 3,
+                b'#' as u64,
+                u64::MAX,
+            );
+            assert_eq!(r, DATA_GVA + 67);
+            assert_eq!(interps, 0);
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_memchr, DATA_GVA + 3, b'$' as u64, 50);
+            assert_eq!(r, 0);
+            assert_eq!(interps, 0);
+
+            // strcmp & strncmp (equal, diff, unsigned 0xfe vs 0x02, bounded n)
+            host_slice_mut(0, 32).copy_from_slice(b"hello_world_0123456789_abcdef00\0");
+            host_slice_mut(64, 32).copy_from_slice(b"hello_world_0123456789_abcdef00\0");
+            let (r, interps) = call_memop(&mut g, &mut dbt, fn_strcmp, DATA_GVA, DATA_GVA + 64, 0);
+            assert_eq!(r, 0);
+            assert_eq!(interps, 0);
+            host_slice_mut(20, 1)[0] = 0xfe;
+            host_slice_mut(64 + 20, 1)[0] = 0x02;
+            let (r, interps) = call_memop(&mut g, &mut dbt, fn_strcmp, DATA_GVA, DATA_GVA + 64, 0);
+            assert!((r as i64) > 0);
+            assert_eq!(interps, 0);
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_strncmp, DATA_GVA, DATA_GVA + 64, 20);
+            assert_eq!(r, 0);
+            assert_eq!(interps, 0);
+            let (r, interps) =
+                call_memop(&mut g, &mut dbt, fn_strncmp, DATA_GVA, DATA_GVA + 64, 21);
+            assert!((r as i64) > 0);
+            assert_eq!(interps, 0);
+
+            // Cross-page equal and differing strcmp / strncmp (spanning 5000 B across 2 pages)
+            host_slice_mut(0, 5001).fill(b'm');
+            host_slice_mut(5000, 1)[0] = 0;
+            host_slice_mut(8192 + 5, 5001).fill(b'm');
+            host_slice_mut(8192 + 5 + 5000, 1)[0] = 0;
+            let (r, interps) = call_memop(
+                &mut g,
+                &mut dbt,
+                fn_strcmp,
+                DATA_GVA,
+                DATA_GVA + 8192 + 5,
+                0,
+            );
+            assert_eq!(r, 0);
+            assert_eq!(interps, 0);
+            let (r, interps) = call_memop(
+                &mut g,
+                &mut dbt,
+                fn_strncmp,
+                DATA_GVA,
+                DATA_GVA + 8192 + 5,
+                5000,
+            );
+            assert_eq!(r, 0);
+            assert_eq!(interps, 0);
+            host_slice_mut(4095, 1)[0] = b'z';
+            let (r, interps) = call_memop(
+                &mut g,
+                &mut dbt,
+                fn_strcmp,
+                DATA_GVA,
+                DATA_GVA + 8192 + 5,
+                0,
+            );
+            assert_eq!(r as i64, (b'z' as i64) - (b'm' as i64));
+            assert_eq!(interps, 0);
+
+            // B6: OOB >= 32 GiB (HIGH_OVER_32G) succeeds via exec_memop fallback!
+            unsafe {
+                std::ptr::write_bytes(high.page_ptr(0), 0x77, 256);
+            }
+            let (ret, _) = call_memop(&mut g, &mut dbt, fn_memset, HIGH_OVER_32G, 0x99, 256);
+            assert_eq!(ret, HIGH_OVER_32G);
+            unsafe {
+                let s = std::slice::from_raw_parts(high.page_ptr(0), 256);
+                assert!(s.iter().all(|&b| b == 0x99));
+            }
+            // 64-bit wraparound dst = u64::MAX - 15, n = 64 -> must fault cleanly (never HostFault!)
+            g.code(call_site, &[bl_imm(call_site, fn_memset), SVC]);
+            dbt.invalidate(&g.cpu, call_site, 8);
+            {
+                let s = g.cpu.state_mut();
+                s.pc = call_site;
+                s.x[0] = u64::MAX - 15;
+                s.x[1] = 0xaa;
+                s.x[2] = 64;
+            }
+            assert!(
+                matches!(dbt.run(&mut g.cpu), Exit::Fault { .. }),
+                "{regs:?} wraparound memset must report guest Fault, never HostFault"
+            );
+
+            // B7: Exclusive reservation (LDXR) must survive a memop_ranges STEP_TIER0 handoff
+            //     when self-copy memmove(p, p, 64) on a PROT_READ page traps on the pre-mutation
+            //     write probe and guest memmove returns immediately without faulting.
+            let excl_site = CODE + 0x880;
+            g.code(
+                excl_site,
+                &[
+                    0xc85f_7dee, // ldxr x14, [x15]
+                    bl_imm(excl_site + 4, fn_memmove),
+                    0xc80c_7ded, // stxr w12, x13, [x15]
+                    SVC,
+                ],
+            );
+            write_u64s(data.page_ptr(0), 0x200, &[0x1122_3344_5566_7788]);
+            mirror_map(
+                DATA_GVA + PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE as usize,
+                libc::PROT_READ,
+            );
+            {
+                let s = g.cpu.state_mut();
+                s.pc = excl_site;
+                s.x[0] = DATA_GVA + PAGE_SIZE;
+                s.x[1] = DATA_GVA + PAGE_SIZE;
+                s.x[2] = 64;
+                s.x[15] = DATA_GVA + 0x200;
+                s.x[12] = 1;
+                s.x[13] = 0x99aa_bbcc_ddee_ff00;
+            }
+            run_to_svc(&mut dbt, &mut g.cpu);
+            mirror_map(
+                DATA_GVA + PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            );
+            assert_eq!(g.cpu.state().x[0], DATA_GVA + PAGE_SIZE);
+            assert_eq!(g.cpu.state().x[14], 0x1122_3344_5566_7788);
+            assert_eq!(
+                g.cpu.state().x[12],
+                0,
+                "{regs:?} LDXR/STXR reservation must survive memop_ranges STEP_TIER0 handoff"
+            );
+            assert_eq!(
+                unsafe { data.page_ptr(0).add(0x200).cast::<u64>().read_volatile() },
+                0x99aa_bbcc_ddee_ff00
+            );
+        }
+
+        // ---- Part C: Direct Arena leaf inlining (12 insns, 3 memops) + nested FP call/ret ----
+        // Register immutable + ro_immutable covering CODE page so try_inline_leaf_bl activates!
+        let src = DbtSource {
+            start: CODE,
+            len: PAGE_SIZE,
+            id: [0x11, 0x22, 0, 0x44, PAGE_SIZE],
+        };
+        space.set_immutable_sources(&[src]);
+        space.set_ro_sources(&[src]);
+
+        let leaf_fn = CODE + 0x600;
+        let leaf_caller = CODE + 0x660;
+        // 11-insn, 3-memop leaf (> soft-MMU 8-insn/1-memop cap, <= DA 16-insn/4-memop cap!)
+        g.code(
+            leaf_fn,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]
+                0xf940_0402, // ldr x2, [x0, #8]
+                0xf940_0803, // ldr x3, [x0, #16]
+                0x8b02_0021, // add x1, x1, x2
+                0x8b03_0021, // add x1, x1, x3
+                0x9100_0421, // add x1, x1, #1
+                0x9100_0821, // add x1, x1, #2
+                0x9100_0c21, // add x1, x1, #3
+                0x9100_1021, // add x1, x1, #4
+                0xaa01_03e0, // mov x0, x1
+                RET,
+            ],
+        );
+        g.code(leaf_caller, &[bl_imm(leaf_caller, leaf_fn), SVC]);
+        write_u64s(data.page_ptr(0), 0, &[100, 200, 300]);
+        let blocks_before_leaf = dbt.stats().blocks;
+        g.cpu.state_mut().pc = leaf_caller;
+        g.cpu.state_mut().x[0] = DATA_GVA;
+        run_to_svc(&mut dbt, &mut g.cpu);
+        assert_eq!(
+            g.cpu.state().x[0],
+            610,
+            "{regs:?} Direct Arena 11-insn 3-memop leaf inline"
+        );
+        // Caller (inlining leaf_fn) + continuation SVC = 2 blocks (without inlining: 3 blocks!).
+        assert_eq!(
+            dbt.stats().blocks - blocks_before_leaf,
+            2,
+            "{regs:?} Direct Arena 11-insn 3-memop leaf must inline into caller"
+        );
+
+        // Nested FP caller -> non-inlined callee with SVC (clears dbt_fp_loaded = 0!) -> returns
+        // via integer-only block to FP continuation: verifies call return pad preserves FP state!
+        let fp_callee = CODE + 0x700;
+        let fp_caller = CODE + 0x740;
+        g.code(
+            fp_callee,
+            &[
+                0xd400_0021, // svc #1 (exits Tier 1 -> clears dbt_fp_loaded = 0!)
+                0x9100_0400, // add x0, x0, #1 (integer-only block -> dbt_fp_loaded stays 0!)
+                RET,         // pops shadow stack -> jumps to fp_caller landing pad!
+            ],
+        );
+        g.code(
+            fp_caller,
+            &[
+                0x1e61_2800, // fadd d0, d0, d1 (activates dbt_fp_loaded = 1)
+                bl_imm(fp_caller + 4, fp_callee),
+                0x1e61_2800, // fadd d0, d0, d1 (continuation MUST reload FP!)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = fp_caller;
+            s.x[0] = 41;
+            s.v[0] = [12.0f64.to_bits(), 0];
+            s.v[1] = [2.5f64.to_bits(), 0];
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 1 });
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 42);
+        assert_eq!(
+            f64::from_bits(g.cpu.state().v[0][0]),
+            17.0,
+            "{regs:?} FP state across SVC-exiting callee return pad must remain exact"
+        );
+    }
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

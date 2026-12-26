@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mm"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D17 were seeded by hand from the retired design
+> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D17 were seeded by hand from the retired design
 > doc §5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -182,6 +182,30 @@
 - **Tradeoffs**: Adds one cached metadata lookup (and a 4 KiB stack `pread` on first miss) to unhinted offset-0 `MAP_PRIVATE` regular-file `mmap`s, and trims contiguous top-down anonymous `mmap` headroom above `CANONICAL_LIB_END` to `2 TiB`.
 - **Watch out**: Processes whose huge `RLIMIT_STACK` pushes `mmap_top` below `0x6000_0000_0000` fall back to `find_free` without canonical sharing, and workloads requiring a single `> 2 TiB` contiguous unhinted anonymous mapping below `STACK_TOP` should be monitored.
 - **Source**: 56b0c450
+
+### D71: Glibc aligned anonymous library reservations route to canonical Build-ID slots
+
+- **What**: For unhinted non-fixed `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE` requests, `syscall::mem::mmap` consumes the per-thread `Task::last_ro_regular_fd` hint, validates it as an open non-pseudo, non-tmpfs, readable, non-writable, non-`noexec` regular file via `Mm::canonical_reserve_key_for_fd`, and passes the key to `Mm::map_with_canonical_key` so `find_canonical_free` returns a 2 MiB-aligned canonical slot.
+- **Why**: glibc 2.41 `ld-linux-aarch64` reserves 64 KiB-aligned shared libraries with an anonymous `PROT_NONE | MAP_DENYWRITE` mapping before overlaying the file via `MAP_FIXED`, bypassing file-backed `canonical_key_for_map` and dropping Debian canonical placement to 0%.
+- **Tradeoffs**: Relies on the dynamic linker issuing the reservation while the opened library descriptor remains the thread's most recent open read-only regular file, falling back harmlessly to `find_free` otherwise.
+- **Watch out**: Future glibc versions that drop `MAP_DENYWRITE` on aligned reservations or open another read-only regular file before reserving would silently lose canonical placement and fall back to top-down `find_free`.
+- **Source**: 06556564
+
+### D72: Per-`Mm` `EphemeralInos` index accelerates ephemeral store inode sweeps
+
+- **What**: Maintain a reference-counted `EphemeralInos(BTreeMap<u64, u32>)` on `Mm` through `Mm::put_vma`, `Mm::take_vma`, and `Mm::label` for non-FUSE (`v.fill.is_none()`) `is_ephemeral_ino(v.ino)` VMAs to serve ephemeral `maps_ino`/`visit_mapped_inos` queries and `Drop for Mm`'s `EPHEMERAL_CLOSED` check without scanning `self.vmas`, falling back to `self.vmas` when a query includes persistent store inodes.
+- **Why**: Unlinked `/dev/shm` sweeps previously scanned every process's full `vmas` map under the global BKL, spending over 20% of scroll `syscall::dispatch` CPU across multi-process workloads such as VS Code.
+- **Tradeoffs**: Queries mixing persistent and ephemeral inodes still scan `self.vmas` until persistent candidates are resolved, and `BTreeMap` frees and reallocates its root node when an address space toggles between zero and one ephemeral mapping.
+- **Watch out**: Every path mutating `self.vmas`, `v.ino`, or `v.fill` must go through `put_vma`/`take_vma`/`label`, and removing the `v.fill.is_none()` guard would misclassify FUSE VMAs whose daemon-chosen inode numbers fall in `[1 << 61, 1 << 62)`.
+- **Source**: 322045e6
+
+### D73: `Render`, `DmaBuf`, and `AlsaPcm` share one `mmap` admission arm
+
+- **What**: Consolidate `FileKind::Render`, `FileKind::DmaBuf`, and `FileKind::AlsaPcm` into a single `mmap` arm in `syscall/mem.rs` with a narrow inner match selecting `(mapping, label, set_mnt)`.
+- **Why**: Sharing the outer admission arm removes triplicated permission, flag, and `deny_write` checks across the three device-backed shared mapping kinds.
+- **Tradeoffs**: Adds slight nesting for per-variant mapping and label selection to keep access, execute, and grows-down validation synchronized.
+- **Watch out**: Preserve `file_mnt = None` for `DmaBuf` while keeping `Some(f.mnt)` for non-pseudo `Render` and `AlsaPcm` mappings.
+- **Source**: 9c63d02b
 
 ## Superseded
 

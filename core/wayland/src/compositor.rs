@@ -1,14 +1,15 @@
 //! Public Wayland [`Compositor`] facade implementing [`DisplayBackend`] with an off-BKL worker
 //! thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use appine_kernel::display::{DisplayBackend, DisplayConnection};
 use appine_kernel::errno::Errno;
 
-use crate::scene::{DisplaySink, OutputConfig, SceneSnapshot, WindowSummary};
+use crate::dmabuf::DmabufPlatform;
+use crate::scene::{DisplaySink, OutputConfig, PresentTime, SceneSnapshot, WindowSummary};
 use crate::state::data_device::{
     block_sigpipe_on_thread, finish_write_clipboard_pipe, read_guest_clipboard_pipe,
     try_write_clipboard_now,
@@ -44,6 +45,7 @@ struct CompositorInner {
     guest_clipboard_gen: Arc<AtomicU64>,
     clipboard_threads: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
+    worker_tid: AtomicI32,
     worker_wake: Arc<WorkerWake>,
     sink: Arc<dyn DisplaySink>,
 }
@@ -125,6 +127,16 @@ impl Compositor {
     /// Creates a compositor with the given virtual output configuration and host [`DisplaySink`],
     /// spawning the off-BKL `appine-wayland` worker thread.
     pub fn new(output: OutputConfig, sink: Arc<dyn DisplaySink>) -> Arc<Self> {
+        Self::new_with_dmabuf(output, sink, None)
+    }
+
+    /// Like [`Self::new`], and with a `dmabuf` platform also advertises `zwp_linux_dmabuf_v1`
+    /// (the host passes one only with the GPU's dma-buf switch on and a GPU renderer).
+    pub fn new_with_dmabuf(
+        output: OutputConfig,
+        sink: Arc<dyn DisplaySink>,
+        dmabuf: Option<Arc<dyn DmabufPlatform>>,
+    ) -> Arc<Self> {
         let worker_wake = WorkerWake::new();
         let guest_clipboard_gen = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -132,12 +144,14 @@ impl Compositor {
             state: Mutex::new(CompositorState::new(
                 output,
                 Arc::clone(&guest_clipboard_gen),
+                dmabuf,
             )),
             pending_accepts: Mutex::new(Vec::new()),
             next_client_id: AtomicU64::new(1),
             guest_clipboard_gen,
             clipboard_threads: Arc::new(AtomicUsize::new(0)),
             stopped,
+            worker_tid: AtomicI32::new(0),
             worker_wake: Arc::clone(&worker_wake),
             sink,
         });
@@ -147,6 +161,10 @@ impl Compositor {
             .name("appine-wayland".to_owned())
             .spawn(move || {
                 appine_hal::set_thread_name("appine-wayland");
+                let tid = appine_hal::gettid();
+                if tid > 0 {
+                    thread_inner.worker_tid.store(tid, Ordering::Release);
+                }
                 block_sigpipe_on_thread();
                 loop {
                     thread_inner.process_once();
@@ -156,6 +174,7 @@ impl Compositor {
                         break;
                     }
                 }
+                thread_inner.worker_tid.store(0, Ordering::Release);
             })
             .expect("failed to spawn appine-wayland thread");
 
@@ -170,6 +189,12 @@ impl Compositor {
     pub fn set_output(&self, output: OutputConfig) {
         let effects = lock_unpoisoned(&self.inner.state).set_output(output);
         self.inner.deliver_effects(effects);
+    }
+
+    /// Updates the virtual output refresh rate in millihertz (ignoring `0` or unchanged values),
+    /// emitting `wl_output.mode` + `wl_output.done` to all bound `wl_output` globals.
+    pub fn set_output_refresh_mhz(&self, refresh_mhz: u32) {
+        lock_unpoisoned(&self.inner.state).set_output_refresh_mhz(refresh_mhz);
     }
 
     /// Captures an immutable snapshot of all currently visible committed layers in back-to-front
@@ -236,6 +261,51 @@ impl Compositor {
         lock_unpoisoned(&self.inner.state).on_vsync(timestamp_ms);
     }
 
+    /// Reports the fate of the frame built from a snapshot with [`SceneSnapshot::commit_seq`]
+    /// `commit_seq`: `Some(time)` once it is on screen (swapped, or identical to the frame already
+    /// shown), `None` when it never reached the screen. Every `wp_presentation_feedback` committed
+    /// up to that snapshot is answered: the newest content update of each visible surface with
+    /// `presented`, the rest with `discarded`.
+    pub fn frame_presented(&self, commit_seq: u64, time: Option<PresentTime>) {
+        lock_unpoisoned(&self.inner.state).frame_presented(commit_seq, time);
+    }
+
+    /// Tells the compositor whether the host can currently show frames. While it cannot (the
+    /// initial state; Android: no attached surface because the display is hidden, in the
+    /// background or locked) every queued and newly committed `wp_presentation_feedback` is
+    /// `discarded` at once, so clients such as a nested KWin never wait on a frame.
+    pub fn set_presenting(&self, presenting: bool) {
+        lock_unpoisoned(&self.inner.state).set_presenting(presenting);
+    }
+
+    /// Returns whether committed content still waits for `wp_presentation_feedback`; hosts should
+    /// then compose a frame (and call [`Self::frame_presented`]) at the next VSync even when no
+    /// layer is dirty.
+    pub fn presentation_pending(&self) -> bool {
+        lock_unpoisoned(&self.inner.state).presentation_pending()
+    }
+
+    /// Returns whether any committed visible mapped surface has queued `wl_surface.frame`
+    /// callbacks waiting for the next VSync tick.
+    pub fn has_pending_frame_callbacks(&self) -> bool {
+        lock_unpoisoned(&self.inner.state).has_pending_frame_callbacks()
+    }
+
+    /// Returns whether any committed surface has pending `wp_presentation_feedback` or visible
+    /// queued `wl_surface.frame` callbacks waiting for the next VSync tick, under a single state
+    /// lock acquisition.
+    pub fn has_vsync_work(&self) -> bool {
+        let state = lock_unpoisoned(&self.inner.state);
+        state.presentation_pending() || state.has_pending_frame_callbacks()
+    }
+
+    /// Returns the Linux/Android thread ID (`gettid`) of the `appine-wayland` protocol worker
+    /// thread, for registering with Android ADPF `PerformanceHintManager`.
+    pub fn worker_tid(&self) -> Option<i32> {
+        let tid = self.inner.worker_tid.load(Ordering::Acquire);
+        (tid > 0).then_some(tid)
+    }
+
     /// Returns the list of currently mapped `xdg_toplevel` windows.
     pub fn windows(&self) -> Vec<WindowSummary> {
         lock_unpoisoned(&self.inner.state).window_summaries().0
@@ -252,7 +322,9 @@ impl Compositor {
         lock_unpoisoned(&self.inner.state).close_window(window_id);
     }
 
-    /// Injects pointer movement in logical output coordinates.
+    /// Injects pointer movement in logical output coordinates. While a client holds an active
+    /// `zwp_locked_pointer_v1` the cursor stays put and the movement only reaches the client as
+    /// `zwp_relative_pointer_v1` motion; an active `zwp_confined_pointer_v1` clamps it.
     pub fn pointer_motion(&self, x: f64, y: f64, time_ms: u32) {
         let effects = lock_unpoisoned(&self.inner.state).pointer_motion(x, y, time_ms);
         self.inner.deliver_effects(effects);
